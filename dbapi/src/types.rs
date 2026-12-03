@@ -188,8 +188,14 @@ impl fmt::Display for DbTimestampTz {
 }
 
 /// Validated base-10 SQL `DECIMAL` / `NUMERIC` string wrapper.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DbDecimal(String);
+
+impl fmt::Debug for DbDecimal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DbDecimal([redacted; len={}])", self.0.len())
+    }
+}
 
 impl DbDecimal {
     /// Validates and wraps a canonical decimal string.
@@ -231,8 +237,14 @@ impl fmt::Display for DbDecimal {
 }
 
 /// Validated RFC 8259 SQL `JSON` / `JSONB` string wrapper.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct DbJson(String);
+
+impl fmt::Debug for DbJson {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DbJson([redacted; len={}])", self.0.len())
+    }
+}
 
 impl DbJson {
     /// Validates and wraps a JSON payload string.

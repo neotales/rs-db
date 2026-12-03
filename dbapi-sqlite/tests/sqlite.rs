@@ -1175,3 +1175,100 @@ async fn portable_named_indexed_and_untyped_null_parameters_work() {
     assert_eq!(row.read::<String>("name").unwrap(), "Ada");
     assert_eq!(row.read::<Option<String>>("note").unwrap(), None);
 }
+
+#[tokio::test]
+async fn transaction_rejects_tx_control_and_detects_on_conflict_rollback_and_script_tx_leak() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tx-safety.sqlite");
+    let provider = provider(&path).await;
+    provider
+        .execute_async(
+            "CREATE TABLE strict_items (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK)",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Async & sync transactions reject transaction-control statements before dispatch.
+    {
+        let mut session = provider.acquire_async().await.unwrap();
+        let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+        for sql in ["COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT s1", "RELEASE s1"] {
+            let err = tx
+                .execute_async(sql, QueryOptions::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidArgument,
+                "async execute `{sql}`"
+            );
+            let err = tx
+                .fetch_all_async(sql, QueryOptions::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidArgument,
+                "async fetch `{sql}`"
+            );
+        }
+        tx.rollback_async().await.unwrap();
+    }
+    {
+        let sync_provider = SqlitePoolProvider::connect_sync(SqliteConfig::new(&path)).unwrap();
+        let mut session = sync_provider.acquire_sync_sqlite().unwrap();
+        let mut tx = SyncSession::begin(&mut session, TxOptions::default()).unwrap();
+        for sql in ["COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT s1"] {
+            let err = tx.execute(sql, QueryOptions::new()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidArgument,
+                "sync execute `{sql}`"
+            );
+        }
+        tx.rollback().unwrap();
+        drop(session);
+        sync_provider.close();
+    }
+
+    // 2. ON CONFLICT ROLLBACK inside with_savepoint exits SQLite's tx; worker must poison session.
+    {
+        let mut session = provider.acquire_async().await.unwrap();
+        session
+            .execute_async("INSERT INTO strict_items VALUES (1)", QueryOptions::new())
+            .await
+            .unwrap();
+        let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+        let sp_err = tx
+            .with_savepoint("sp_rollback", async |tx| {
+                tx.execute_async("INSERT INTO strict_items VALUES (1)", QueryOptions::new())
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(sp_err.kind(), ErrorKind::Connection);
+        // Outer transaction was poisoned because SQLite exited autocommit=0 mid-tx.
+        let commit_err = tx.commit_async().await.unwrap_err();
+        assert_eq!(commit_err.kind(), ErrorKind::Connection);
+    }
+
+    // 3. Standalone trusted script leaving an open BEGIN must fail and discard the worker.
+    {
+        let mut session = provider.acquire_async().await.unwrap();
+        let err = session
+            .execute_trusted_script_async(
+                "BEGIN; INSERT INTO strict_items VALUES (2);",
+                QueryOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Connection);
+        let follow = session
+            .fetch_scalar_async("SELECT count(*) FROM strict_items", QueryOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(follow.kind(), ErrorKind::Connection);
+    }
+}

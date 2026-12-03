@@ -650,6 +650,19 @@ async fn round_trip_rich_types(port: u16, password: &str) {
     assert_eq!(rows[0].get::<DbTimestampTz>("tstz_col").unwrap(), tstz);
     assert_eq!(rows[0].get::<DbDecimal>("dec_col").unwrap(), dec);
 
+    // Non-UTC DATETIMEOFFSET literal written via T-SQL must decode its UTC instant without
+    // double-applying the timezone offset.
+    let offset_rows = fetch(
+        session.as_mut(),
+        "SELECT CAST('2024-02-29 15:14:56.125000 +03:00' AS DATETIMEOFFSET(6)) AS dto_utc",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        offset_rows[0].get::<DbTimestampTz>("dto_utc").unwrap(),
+        DbTimestampTz::parse("2024-02-29T12:14:56.125000Z").unwrap()
+    );
+
     drop_table(session.as_mut(), table).await;
     drop(session);
     provider.close().await;

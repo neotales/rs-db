@@ -307,4 +307,8 @@ impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
     fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
         self.0.rollback_to_savepoint_async(name)
     }
+
+    fn poison(&mut self) {
+        self.0.poison();
+    }
 }

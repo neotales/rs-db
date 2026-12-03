@@ -187,15 +187,12 @@ impl SqliteSession {
         &self,
         options: &QueryOptions,
         sql: &str,
-        transaction_statement: bool,
     ) -> Result<(String, Vec<Value>, bool), DbError> {
         let (resolved_sql, resolved_params) = options.resolve_for_dialect(sql, Dialect::Sqlite)?;
         let resolved_sql_str = resolved_sql.as_ref();
         sql::check_sql(resolved_sql_str)?;
         sql::check_one_statement(resolved_sql_str)?;
-        if !transaction_statement {
-            sql::check_not_transaction_control(resolved_sql_str)?;
-        }
+        sql::check_not_transaction_control(resolved_sql_str)?;
         let durable = self.is_durable();
         if durable {
             sql::check_durable_command(resolved_sql_str)?;
@@ -226,12 +223,14 @@ impl SqliteSession {
         sql: String,
         parameters: Vec<Value>,
         durable: bool,
+        in_transaction: bool,
     ) -> Result<u64, DbError> {
         self.dispatch_async(
             move |reply| Command::Execute {
                 sql,
                 parameters,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
@@ -245,6 +244,7 @@ impl SqliteSession {
         parameters: Vec<Value>,
         limit: RowLimit,
         durable: bool,
+        in_transaction: bool,
     ) -> Result<Vec<Row>, DbError> {
         self.dispatch_async(
             move |reply| Command::Fetch {
@@ -252,6 +252,7 @@ impl SqliteSession {
                 parameters,
                 limit,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
@@ -259,11 +260,17 @@ impl SqliteSession {
         .await
     }
 
-    async fn dispatch_script(&mut self, sql: String, durable: bool) -> Result<(), DbError> {
+    async fn dispatch_script(
+        &mut self,
+        sql: String,
+        durable: bool,
+        in_transaction: bool,
+    ) -> Result<(), DbError> {
         self.dispatch_async(
             move |reply| Command::Script {
                 sql,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
@@ -276,12 +283,14 @@ impl SqliteSession {
         sql: String,
         parameters: Vec<Value>,
         durable: bool,
+        in_transaction: bool,
     ) -> Result<u64, DbError> {
         self.dispatch_sync(
             move |reply| Command::Execute {
                 sql,
                 parameters,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
@@ -294,6 +303,7 @@ impl SqliteSession {
         parameters: Vec<Value>,
         limit: RowLimit,
         durable: bool,
+        in_transaction: bool,
     ) -> Result<Vec<Row>, DbError> {
         self.dispatch_sync(
             move |reply| Command::Fetch {
@@ -301,17 +311,24 @@ impl SqliteSession {
                 parameters,
                 limit,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
         )
     }
 
-    fn dispatch_script_sync(&mut self, sql: String, durable: bool) -> Result<(), DbError> {
+    fn dispatch_script_sync(
+        &mut self,
+        sql: String,
+        durable: bool,
+        in_transaction: bool,
+    ) -> Result<(), DbError> {
         self.dispatch_sync(
             move |reply| Command::Script {
                 sql,
                 durable,
+                in_transaction,
                 reply,
             },
             ErrorKind::WriteOutcomeUnknown,
@@ -480,8 +497,8 @@ impl Session for SqliteSession {
     ) -> DbFuture<'a, u64> {
         Box::pin(async move {
             prepare_execute(&mut options)?;
-            let (sql, parameters, durable) = self.prepare_statement(&options, sql, false)?;
-            let result = self.dispatch_execute(sql, parameters, durable).await;
+            let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
+            let result = self.dispatch_execute(sql, parameters, durable, false).await;
             if result.is_err() {
                 self.invalidate();
             }
@@ -496,8 +513,11 @@ impl Session for SqliteSession {
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
             let limit = prepare_fetch(&mut options)?;
-            let (sql, parameters, durable) = self.prepare_statement(&options, sql, false)?;
-            match self.dispatch_fetch(sql, parameters, limit, durable).await {
+            let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
+            match self
+                .dispatch_fetch(sql, parameters, limit, durable, false)
+                .await
+            {
                 Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
                 Err(error) => {
                     self.invalidate();
@@ -515,7 +535,7 @@ impl Session for SqliteSession {
         Box::pin(async move {
             prepare_script(&mut options)?;
             let (sql, durable) = self.prepare_script(sql)?;
-            let result = self.dispatch_script(sql, durable).await;
+            let result = self.dispatch_script(sql, durable, false).await;
             if result.is_err() {
                 self.invalidate();
             }
@@ -579,8 +599,8 @@ impl SyncSession for SqliteSession {
 
     fn execute(&mut self, sql: &str, mut options: QueryOptions) -> Result<u64, DbError> {
         prepare_execute(&mut options)?;
-        let (sql, parameters, durable) = self.prepare_statement(&options, sql, false)?;
-        let result = self.dispatch_execute_sync(sql, parameters, durable);
+        let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
+        let result = self.dispatch_execute_sync(sql, parameters, durable, false);
         if result.is_err() {
             self.invalidate();
         }
@@ -593,8 +613,8 @@ impl SyncSession for SqliteSession {
         mut options: QueryOptions,
     ) -> Result<Box<dyn SyncReader + '_>, DbError> {
         let limit = prepare_fetch(&mut options)?;
-        let (sql, parameters, durable) = self.prepare_statement(&options, sql, false)?;
-        match self.dispatch_fetch_sync(sql, parameters, limit, durable) {
+        let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
+        match self.dispatch_fetch_sync(sql, parameters, limit, durable, false) {
             Ok(rows) => Ok(Box::new(SyncBufferedReader::new(rows))),
             Err(error) => {
                 self.invalidate();
@@ -610,7 +630,7 @@ impl SyncSession for SqliteSession {
     ) -> Result<(), DbError> {
         prepare_script(&mut options)?;
         let (sql, durable) = self.prepare_script(sql)?;
-        let result = self.dispatch_script_sync(sql, durable);
+        let result = self.dispatch_script_sync(sql, durable, false);
         if result.is_err() {
             self.invalidate();
         }
@@ -651,10 +671,10 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
     ) -> DbFuture<'a, u64> {
         Box::pin(async move {
             prepare_execute(&mut options)?;
-            let (sql, parameters, durable) = self.session.prepare_statement(&options, sql, true)?;
+            let (sql, parameters, durable) = self.session.prepare_statement(&options, sql)?;
             let result = self
                 .session
-                .dispatch_execute(sql, parameters, durable)
+                .dispatch_execute(sql, parameters, durable, true)
                 .await;
             if let Err(ref error) = result
                 && !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint)
@@ -672,10 +692,10 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
             let limit = prepare_fetch(&mut options)?;
-            let (sql, parameters, durable) = self.session.prepare_statement(&options, sql, true)?;
+            let (sql, parameters, durable) = self.session.prepare_statement(&options, sql)?;
             match self
                 .session
-                .dispatch_fetch(sql, parameters, limit, durable)
+                .dispatch_fetch(sql, parameters, limit, durable, true)
                 .await
             {
                 Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
@@ -697,7 +717,7 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
         Box::pin(async move {
             prepare_script(&mut options)?;
             let (sql, durable) = self.session.prepare_script(sql)?;
-            let result = self.session.dispatch_script(sql, durable).await;
+            let result = self.session.dispatch_script(sql, durable, true).await;
             if result.is_err() {
                 self.session.invalidate();
             }
@@ -730,7 +750,7 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
             let durable = self.session.is_durable();
             let result = self
                 .session
-                .dispatch_execute(sql, Vec::new(), durable)
+                .dispatch_execute(sql, Vec::new(), durable, true)
                 .await;
             match result {
                 Ok(_) => {
@@ -753,7 +773,7 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
             let durable = self.session.is_durable();
             let result = self
                 .session
-                .dispatch_execute(sql, Vec::new(), durable)
+                .dispatch_execute(sql, Vec::new(), durable, true)
                 .await;
             match result {
                 Ok(_) => {
@@ -775,7 +795,7 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
             let durable = self.session.is_durable();
             let result = self
                 .session
-                .dispatch_execute(rollback_sql, Vec::new(), durable)
+                .dispatch_execute(rollback_sql, Vec::new(), durable, true)
                 .await;
             match result {
                 Ok(_) => Ok(()),
@@ -785,6 +805,10 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
                 }
             }
         })
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
     }
 }
 
@@ -809,8 +833,10 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
 
     fn execute(&mut self, sql: &str, mut options: QueryOptions) -> Result<u64, DbError> {
         prepare_execute(&mut options)?;
-        let (sql, parameters, durable) = self.session.prepare_statement(&options, sql, true)?;
-        let result = self.session.dispatch_execute_sync(sql, parameters, durable);
+        let (sql, parameters, durable) = self.session.prepare_statement(&options, sql)?;
+        let result = self
+            .session
+            .dispatch_execute_sync(sql, parameters, durable, true);
         if let Err(ref error) = result
             && !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint)
         {
@@ -825,10 +851,10 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         mut options: QueryOptions,
     ) -> Result<Box<dyn SyncReader + '_>, DbError> {
         let limit = prepare_fetch(&mut options)?;
-        let (sql, parameters, durable) = self.session.prepare_statement(&options, sql, true)?;
+        let (sql, parameters, durable) = self.session.prepare_statement(&options, sql)?;
         match self
             .session
-            .dispatch_fetch_sync(sql, parameters, limit, durable)
+            .dispatch_fetch_sync(sql, parameters, limit, durable, true)
         {
             Ok(rows) => Ok(Box::new(SyncBufferedReader::new(rows))),
             Err(error) => {
@@ -847,7 +873,7 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
     ) -> Result<(), DbError> {
         prepare_script(&mut options)?;
         let (sql, durable) = self.session.prepare_script(sql)?;
-        let result = self.session.dispatch_script_sync(sql, durable);
+        let result = self.session.dispatch_script_sync(sql, durable, true);
         if result.is_err() {
             self.session.invalidate();
         }
@@ -872,7 +898,9 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         let ident = Ident::new(name)?;
         let (sql, _, _) = savepoint_statements(Dialect::Sqlite, &ident)?;
         let durable = self.session.is_durable();
-        let result = self.session.dispatch_execute_sync(sql, Vec::new(), durable);
+        let result = self
+            .session
+            .dispatch_execute_sync(sql, Vec::new(), durable, true);
         match result {
             Ok(_) => {
                 self.savepoint_depth += 1;
@@ -890,7 +918,9 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         let (_, release_sql, _) = savepoint_statements(Dialect::Sqlite, &ident)?;
         let sql = release_sql.ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
         let durable = self.session.is_durable();
-        let result = self.session.dispatch_execute_sync(sql, Vec::new(), durable);
+        let result = self
+            .session
+            .dispatch_execute_sync(sql, Vec::new(), durable, true);
         match result {
             Ok(_) => {
                 self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
@@ -909,7 +939,7 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         let durable = self.session.is_durable();
         let result = self
             .session
-            .dispatch_execute_sync(rollback_sql, Vec::new(), durable);
+            .dispatch_execute_sync(rollback_sql, Vec::new(), durable, true);
         match result {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -917,6 +947,10 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
                 Err(error)
             }
         }
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
     }
 }
 

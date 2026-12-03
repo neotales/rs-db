@@ -946,3 +946,134 @@ fn convenience_cardinality_and_late_errors_are_reported() {
     .unwrap();
     assert_eq!(first.read::<i64>("value").unwrap(), 7);
 }
+
+struct SavepointProbeTx<'session> {
+    fail_rollback: bool,
+    poisoned: bool,
+    rollback_calls: usize,
+    _borrow: PhantomData<&'session mut ()>,
+}
+
+impl<'session> Transaction<'session> for SavepointProbeTx<'session> {
+    fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        Box::pin(async { Ok(1) })
+    }
+    fn fetch_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        Box::pin(async { Ok(Box::new(BufferedReader::new(Vec::new())) as Box<dyn Reader>) })
+    }
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback_to_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        self.rollback_calls += 1;
+        let fail = self.fail_rollback;
+        Box::pin(async move {
+            if fail {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn poison(&mut self) {
+        self.poisoned = true;
+    }
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        let poisoned = self.poisoned;
+        Box::pin(async move {
+            if poisoned {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn with_savepoint_poisons_on_drop_and_propagates_rollback_failure() {
+    use neotales_dbapi::TransactionQueryExt;
+
+    // 1. Rollback failure propagates Connection error instead of masking with closure Busy error,
+    // and poisons the outer transaction.
+    let mut tx = SavepointProbeTx {
+        fail_rollback: true,
+        poisoned: false,
+        rollback_calls: 0,
+        _borrow: PhantomData,
+    };
+    let err = block_on(tx.with_savepoint("sp1", async |_inner| {
+        Err::<(), _>(DbError::new(ErrorKind::Busy))
+    }))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connection);
+    assert_eq!(tx.rollback_calls, 1);
+    assert!(tx.poisoned);
+    assert_eq!(
+        block_on(Box::new(tx).commit_async()).unwrap_err().kind(),
+        ErrorKind::Connection
+    );
+
+    // 2. Dropping the savepoint future mid-flight after SAVEPOINT runs poisons the outer transaction.
+    let mut tx2 = SavepointProbeTx {
+        fail_rollback: false,
+        poisoned: false,
+        rollback_calls: 0,
+        _borrow: PhantomData,
+    };
+    {
+        let mut fut = Box::pin(
+            tx2.with_savepoint("sp2", async |_inner| pending::<Result<(), DbError>>().await),
+        );
+        let waker = Waker::noop();
+        let mut ctx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut ctx), Poll::Pending));
+        // Future is dropped here before completion.
+    }
+    assert!(tx2.poisoned);
+    assert_eq!(
+        block_on(Box::new(tx2).commit_async()).unwrap_err().kind(),
+        ErrorKind::Connection
+    );
+}
+
+#[test]
+fn value_row_decimal_and_json_debug_redact_sensitive_payloads() {
+    use neotales_dbapi::types::{DbDecimal, DbJson};
+
+    let text_val = Value::Text("super-secret-value".to_owned());
+    let dec = DbDecimal::new("12345.6789").unwrap();
+    let json = DbJson::new("{\"secret\":\"super-secret-token\"}").unwrap();
+    let row = Row::new(vec![
+        ("secret_col".to_owned(), text_val.clone()),
+        (
+            "dec_col".to_owned(),
+            Value::Decimal(dec.as_str().to_owned()),
+        ),
+    ])
+    .unwrap();
+
+    assert!(!format!("{text_val:?}").contains("super-secret-value"));
+    assert!(!format!("{dec:?}").contains("12345.6789"));
+    assert!(!format!("{json:?}").contains("super-secret-token"));
+    assert!(!format!("{row:?}").contains("super-secret-value"));
+    assert!(!format!("{row:?}").contains("12345.6789"));
+    assert!(format!("{row:?}").contains("column_count"));
+}

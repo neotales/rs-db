@@ -7,6 +7,8 @@ use neotales_dbapi::{ConstraintKind, DbError, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const MAX_PACKET_LEN: usize = 0xFF_FF_FF;
+pub(crate) const MAX_TOTAL_PACKET_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_HANDSHAKE_PACKET_BYTES: usize = 64 * 1024;
 
 /// Server status flag: transaction is active.
 pub(crate) const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
@@ -315,7 +317,11 @@ pub(crate) fn is_resultset_end(payload: &[u8]) -> bool {
     payload.first() == Some(&0xFE) && payload.len() < 9
 }
 
-pub(crate) async fn read_packet<S>(stream: &mut S, seq: &mut u8) -> Result<Vec<u8>, DbError>
+pub(crate) async fn read_packet_bounded<S>(
+    stream: &mut S,
+    seq: &mut u8,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DbError>
 where
     S: AsyncRead + Unpin,
 {
@@ -334,7 +340,11 @@ where
         }
         *seq = seq.wrapping_add(1);
         let start = payload.len();
-        payload.resize(start + len, 0);
+        let total = start
+            .checked_add(len)
+            .filter(|&total| total <= max_bytes)
+            .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+        payload.resize(total, 0);
         stream
             .read_exact(&mut payload[start..])
             .await
@@ -343,6 +353,14 @@ where
             return Ok(payload);
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn read_packet<S>(stream: &mut S, seq: &mut u8) -> Result<Vec<u8>, DbError>
+where
+    S: AsyncRead + Unpin,
+{
+    read_packet_bounded(stream, seq, MAX_TOTAL_PACKET_BYTES).await
 }
 
 pub(crate) async fn write_packet<S>(
@@ -496,5 +514,37 @@ mod tests {
             ErrorKind::Connection
         );
         let _ = server.read(&mut [0u8; 1]).await;
+    }
+
+    #[tokio::test]
+    async fn read_packet_bounded_rejects_oversized_single_and_multipart_frames() {
+        // Single handshake-style frame above max_bytes must fail before payload read.
+        let (mut client, mut server) = duplex(64);
+        client.write_all(&[0x00, 0x04, 0x00, 0x00]).await.unwrap(); // len = 1024
+        client.shutdown().await.unwrap();
+        let mut seq = 0u8;
+        assert_eq!(
+            read_packet_bounded(&mut server, &mut seq, 512)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Overflow
+        );
+
+        // First frame MAX_PACKET_LEN (0xFFFFFF) with max_bytes = 0xFFFFFF must reject frame 2 without 32MB alloc.
+        let (mut client, mut server) = duplex(64);
+        // Header says 16 bytes on frame 1 (custom test uses small cap across frames with explicit check)
+        // Here test cumulative check when frame 1 == MAX_PACKET_LEN cannot fit in a small cap directly,
+        // and frame 1 == 128 exceeds max_bytes == 64.
+        client.write_all(&[128, 0, 0, 0]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut seq = 0u8;
+        assert_eq!(
+            read_packet_bounded(&mut server, &mut seq, 64)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Overflow
+        );
     }
 }

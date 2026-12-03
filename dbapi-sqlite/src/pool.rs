@@ -103,6 +103,7 @@ pub(crate) enum Command {
         sql: String,
         parameters: Vec<Value>,
         durable: bool,
+        in_transaction: bool,
         reply: Reply<Result<u64, DbError>>,
     },
     /// Materialize one bounded result set.
@@ -111,12 +112,14 @@ pub(crate) enum Command {
         parameters: Vec<Value>,
         limit: RowLimit,
         durable: bool,
+        in_transaction: bool,
         reply: Reply<Result<Vec<Row>, DbError>>,
     },
     /// Execute a trusted, unparameterized script.
     Script {
         sql: String,
         durable: bool,
+        in_transaction: bool,
         reply: Reply<Result<(), DbError>>,
     },
     /// Begin a deferred or immediate transaction.
@@ -655,13 +658,22 @@ fn execute_command(
             sql,
             parameters,
             durable,
+            in_transaction,
             reply,
-        } => reply.send(run_execute(connection, config, &sql, &parameters, durable)),
+        } => reply.send(run_execute(
+            connection,
+            config,
+            &sql,
+            &parameters,
+            durable,
+            in_transaction,
+        )),
         Command::Fetch {
             sql,
             parameters,
             limit,
             durable,
+            in_transaction,
             reply,
         } => reply.send(run_fetch(
             connection,
@@ -670,12 +682,21 @@ fn execute_command(
             &parameters,
             limit,
             durable,
+            in_transaction,
         )),
         Command::Script {
             sql,
             durable,
+            in_transaction,
             reply,
-        } => reply.send(run_script(connection, config, &sql, durable, cancelled)),
+        } => reply.send(run_script(
+            connection,
+            config,
+            &sql,
+            durable,
+            in_transaction,
+            cancelled,
+        )),
         Command::Begin {
             immediate,
             durable,
@@ -739,7 +760,8 @@ fn run_paused_script(
 }
 
 fn open_connection(config: &WorkerConfig) -> Result<Connection, DbError> {
-    let connection = Connection::open_with_flags(&config.path, OpenFlags::default())
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_URI;
+    let connection = Connection::open_with_flags(&config.path, flags)
         .map_err(|error| map_sqlite_error(&error))?;
     connection
         .busy_timeout(config.busy_timeout)
@@ -863,24 +885,33 @@ fn run_execute(
     sql: &str,
     parameters: &[Value],
     durable: bool,
+    in_transaction: bool,
 ) -> Result<u64, DbError> {
     if durable {
         verify_durable(connection, &config.durability)?;
     }
-    if parameters.is_empty() && is_busy_timeout_assignment(sql) {
+    let result = if parameters.is_empty() && is_busy_timeout_assignment(sql) {
         connection
             .execute_batch(sql)
-            .map_err(|error| map_write_error(&error))?;
-        return Ok(0);
+            .map_err(|error| map_write_error(&error))
+            .map(|()| 0)
+    } else {
+        (|| {
+            let mut statement = connection
+                .prepare_cached(sql)
+                .map_err(|error| map_write_error(&error))?;
+            bind_parameters(&mut statement, parameters)?;
+            let changed = statement
+                .raw_execute()
+                .map_err(|error| map_write_error(&error))?;
+            u64::try_from(changed).map_err(|_| DbError::new(ErrorKind::Overflow))
+        })()
+    };
+    // Detect implicit rollback (for example `ON CONFLICT ROLLBACK`) even under savepoints.
+    if in_transaction && connection.is_autocommit() {
+        return Err(DbError::new(ErrorKind::Connection));
     }
-    let mut statement = connection
-        .prepare_cached(sql)
-        .map_err(|error| map_write_error(&error))?;
-    bind_parameters(&mut statement, parameters)?;
-    let changed = statement
-        .raw_execute()
-        .map_err(|error| map_write_error(&error))?;
-    u64::try_from(changed).map_err(|_| DbError::new(ErrorKind::Overflow))
+    result
 }
 
 /// SQLite's busy-timeout assignment returns a row, so execute it as a drained one-statement batch.
@@ -900,40 +931,47 @@ fn run_fetch(
     parameters: &[Value],
     limit: RowLimit,
     durable: bool,
+    in_transaction: bool,
 ) -> Result<Vec<Row>, DbError> {
     if durable {
         verify_durable(connection, &config.durability)?;
     }
-    let mut statement = connection
-        .prepare_cached(sql)
-        .map_err(|error| map_write_error(&error))?;
-    bind_parameters(&mut statement, parameters)?;
-    let columns: Vec<(String, DbType)> = statement
-        .columns()
-        .map(|column| (column.name().to_owned(), null_type(column.decl_type())))
-        .collect();
-    let column_name_bytes = columns
-        .iter()
-        .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
-        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+    let result = (|| {
+        let mut statement = connection
+            .prepare_cached(sql)
+            .map_err(|error| map_write_error(&error))?;
+        bind_parameters(&mut statement, parameters)?;
+        let columns: Vec<(String, DbType)> = statement
+            .columns()
+            .map(|column| (column.name().to_owned(), null_type(column.decl_type())))
+            .collect();
+        let column_name_bytes = columns
+            .iter()
+            .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
+            .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
 
-    let mut rows = statement.raw_query();
-    let mut result = Vec::new();
-    let mut bytes = 0usize;
-    while let Some(row) = rows.next().map_err(|error| map_write_error(&error))? {
-        if result.len() == limit.rows() {
-            return Err(DbError::new(ErrorKind::Overflow));
+        let mut rows = statement.raw_query();
+        let mut result = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(|error| map_write_error(&error))? {
+            if result.len() == limit.rows() {
+                return Err(DbError::new(ErrorKind::Overflow));
+            }
+            result.push(materialize_row(
+                row,
+                &columns,
+                column_name_bytes,
+                &mut bytes,
+                limit.bytes(),
+                decode_value,
+            )?);
         }
-        result.push(materialize_row(
-            row,
-            &columns,
-            column_name_bytes,
-            &mut bytes,
-            limit.bytes(),
-            decode_value,
-        )?);
+        Ok(result)
+    })();
+    if in_transaction && connection.is_autocommit() {
+        return Err(DbError::new(ErrorKind::Connection));
     }
-    Ok(result)
+    result
 }
 
 fn run_script(
@@ -941,12 +979,19 @@ fn run_script(
     config: &WorkerConfig,
     sql: &str,
     durable: bool,
+    in_transaction: bool,
     cancelled: &AtomicBool,
 ) -> Result<(), DbError> {
     if durable {
         verify_durable(connection, &config.durability)?;
     }
-    run_script_boundaries(connection, sql, cancelled, |_| {})
+    run_script_boundaries(connection, sql, cancelled, |_| {})?;
+    if (!in_transaction && !connection.is_autocommit())
+        || (in_transaction && connection.is_autocommit())
+    {
+        return Err(DbError::new(ErrorKind::Connection));
+    }
+    Ok(())
 }
 
 /// Use SQLite's parser (including trigger bodies), not a semicolon split. Like rusqlite's

@@ -24,10 +24,14 @@ use crate::{
         build_stmt_execute_packet, decode_binary_row, decode_text_row,
     },
     packet::{
-        Cursor, SERVER_MORE_RESULTS_EXISTS, SERVER_STATUS_IN_TRANS, is_resultset_end,
-        parse_eof_packet, parse_err_packet, parse_ok_packet, read_packet, write_packet,
+        Cursor, MAX_HANDSHAKE_PACKET_BYTES, MAX_TOTAL_PACKET_BYTES, SERVER_MORE_RESULTS_EXISTS,
+        SERVER_STATUS_IN_TRANS, is_resultset_end, parse_eof_packet, parse_err_packet,
+        parse_ok_packet, read_packet_bounded, write_packet,
     },
 };
+
+const COM_RESET_CONNECTION: u8 = 0x1F;
+const MAX_RESULT_COLUMNS: usize = 4096;
 
 const CLIENT_LONG_PASSWORD: u32 = 1 << 0;
 const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
@@ -268,7 +272,8 @@ impl WireConn {
         let mut stream = WireStream::Plain(tcp);
         let mut seq = 0u8;
 
-        let greeting = read_packet(&mut stream, &mut seq).await?;
+        let greeting =
+            read_packet_bounded(&mut stream, &mut seq, MAX_HANDSHAKE_PACKET_BYTES).await?;
         let handshake = HandshakeV10::parse(&greeting)?;
 
         let mut client_caps = CLIENT_LONG_PASSWORD
@@ -293,25 +298,15 @@ impl WireConn {
         };
 
         if let Some(connector) = connector {
-            if (handshake.capabilities & CLIENT_SSL) == 0 {
-                return Err(DbError::new(ErrorKind::Connection));
-            }
-            client_caps |= CLIENT_SSL;
-            let mut ssl_req = BytesMut::with_capacity(32);
-            ssl_req.put_u32_le(client_caps);
-            ssl_req.put_u32_le(MAX_WIRE_PACKET_LIMIT);
-            ssl_req.put_u8(CHARSET_UTF8MB4_GENERAL_CI);
-            ssl_req.put_bytes(0, 23);
-            write_packet(&mut stream, &ssl_req, &mut seq).await?;
-
-            let WireStream::Plain(plain_tcp) = stream else {
-                return Err(DbError::new(ErrorKind::Connection));
-            };
-            let tls_stream = connector
-                .connect(plain_tcp, &config.host)
-                .await
-                .map_err(DbError::from)?;
-            stream = WireStream::Tls(Box::new(tls_stream));
+            stream = Self::upgrade_tls(
+                stream,
+                connector,
+                &handshake,
+                &mut client_caps,
+                &mut seq,
+                &config.host,
+            )
+            .await?;
         }
 
         let initial_auth = auth_response_for_plugin(
@@ -354,13 +349,54 @@ impl WireConn {
         )
         .await?;
 
-        Ok(Self {
+        let mut conn = Self {
             stream,
             deprecate_eof,
             server_status: status,
             broken: false,
             decode_policy: config.decode_policy,
-        })
+        };
+        conn.init_session().await?;
+        Ok(conn)
+    }
+
+    async fn upgrade_tls(
+        mut stream: WireStream,
+        connector: TlsConnector,
+        handshake: &HandshakeV10,
+        client_caps: &mut u32,
+        seq: &mut u8,
+        host: &str,
+    ) -> Result<WireStream, DbError> {
+        if (handshake.capabilities & CLIENT_SSL) == 0 {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        *client_caps |= CLIENT_SSL;
+        let mut ssl_req = BytesMut::with_capacity(32);
+        ssl_req.put_u32_le(*client_caps);
+        ssl_req.put_u32_le(MAX_WIRE_PACKET_LIMIT);
+        ssl_req.put_u8(CHARSET_UTF8MB4_GENERAL_CI);
+        ssl_req.put_bytes(0, 23);
+        write_packet(&mut stream, &ssl_req, seq).await?;
+
+        let WireStream::Plain(plain_tcp) = stream else {
+            return Err(DbError::new(ErrorKind::Connection));
+        };
+        let tls_stream = connector
+            .connect(plain_tcp, host)
+            .await
+            .map_err(DbError::from)?;
+        Ok(WireStream::Tls(Box::new(tls_stream)))
+    }
+
+    async fn init_session(&mut self) -> Result<(), DbError> {
+        if self.decode_policy == DecodePolicy::Extended
+            && let Err(err) = self.execute_text("SET SESSION time_zone = '+00:00'").await
+        {
+            self.broken = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn complete_auth(
@@ -373,7 +409,7 @@ impl WireConn {
     ) -> Result<u16, DbError> {
         let mut current_seed = Zeroizing::new(initial_seed.to_vec());
         loop {
-            let pkt = read_packet(stream, seq).await?;
+            let pkt = read_packet_bounded(stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await?;
             match pkt.first() {
                 Some(&0x00) => {
                     let ok = parse_ok_packet(&pkt)?;
@@ -411,7 +447,9 @@ impl WireConn {
                                 // Request server's RSA public key for caching_sha2_password over
                                 // loopback plaintext (`RequestPublicKey = 0x02`); never send cleartext.
                                 write_packet(stream, &[0x02], seq).await?;
-                                let pk_pkt = read_packet(stream, seq).await?;
+                                let pk_pkt =
+                                    read_packet_bounded(stream, seq, MAX_HANDSHAKE_PACKET_BYTES)
+                                        .await?;
                                 match pk_pkt.first() {
                                     Some(&0x01) => {
                                         let cipher = Zeroizing::new(encrypt_caching_sha2_rsa(
@@ -470,7 +508,9 @@ impl WireConn {
             self.broken = true;
             return Err(err);
         }
-        let pkt = match read_packet(&mut self.stream, &mut seq).await {
+        let pkt = match read_packet_bounded(&mut self.stream, &mut seq, MAX_HANDSHAKE_PACKET_BYTES)
+            .await
+        {
             Ok(p) => p,
             Err(err) => {
                 self.broken = true;
@@ -487,6 +527,44 @@ impl WireConn {
             self.broken = true;
             Err(DbError::new(ErrorKind::Connection))
         }
+    }
+
+    /// Sends `COM_RESET_CONNECTION` to clear session-scoped state (transactions, variables,
+    /// temporary tables) and re-applies connection-level settings before pool reuse.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Connection`], [`ErrorKind::Timeout`], or a server error, and marks
+    /// the connection broken on failure so the pool discards it.
+    pub async fn reset_connection(&mut self) -> Result<(), DbError> {
+        let mut seq = 0u8;
+        if let Err(err) = write_packet(&mut self.stream, &[COM_RESET_CONNECTION], &mut seq).await {
+            self.broken = true;
+            return Err(err);
+        }
+        let pkt = match read_packet_bounded(&mut self.stream, &mut seq, MAX_HANDSHAKE_PACKET_BYTES)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.broken = true;
+                return Err(err);
+            }
+        };
+        match pkt.first() {
+            Some(&0x00) => {
+                let ok = parse_ok_packet(&pkt)?;
+                self.server_status = ok.status_flags;
+            }
+            Some(&0xFF) => {
+                self.broken = true;
+                return Err(parse_err_packet(&pkt)?.into_db_error());
+            }
+            _ => {
+                self.broken = true;
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+        }
+        self.init_session().await
     }
 
     /// Sends a best-effort `COM_QUIT` without waiting for a response.
@@ -510,7 +588,9 @@ impl WireConn {
         }
         let mut total_affected = 0u64;
         loop {
-            let pkt = match read_packet(&mut self.stream, &mut seq).await {
+            let pkt = match read_packet_bounded(&mut self.stream, &mut seq, MAX_TOTAL_PACKET_BYTES)
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.broken = true;
@@ -564,7 +644,11 @@ impl WireConn {
             return Err(err);
         }
         let mut collector = BoundedRowCollector::new(limit);
-        self.collect_result_sets(&mut seq, false, &mut collector)
+        let max_row_bytes = limit
+            .bytes()
+            .saturating_add(64 * 1024)
+            .min(MAX_TOTAL_PACKET_BYTES);
+        self.collect_result_sets(&mut seq, false, &mut collector, max_row_bytes)
             .await?;
         Ok(collector.into_sets())
     }
@@ -619,7 +703,9 @@ impl WireConn {
             self.broken = true;
             return Err(err);
         }
-        let pkt = match read_packet(&mut self.stream, &mut seq).await {
+        let pkt = match read_packet_bounded(&mut self.stream, &mut seq, MAX_HANDSHAKE_PACKET_BYTES)
+            .await
+        {
             Ok(p) => p,
             Err(err) => {
                 self.broken = true;
@@ -658,13 +744,15 @@ impl WireConn {
 
     async fn skip_prepare_defs(&mut self, count: usize, seq: &mut u8) -> Result<(), DbError> {
         for _ in 0..count {
-            if let Err(err) = read_packet(&mut self.stream, seq).await {
+            if let Err(err) =
+                read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await
+            {
                 self.broken = true;
                 return Err(err);
             }
         }
         if !self.deprecate_eof {
-            match read_packet(&mut self.stream, seq).await {
+            match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await {
                 Ok(pkt) if pkt.first() == Some(&0xFE) => {}
                 _ => {
                     self.broken = true;
@@ -701,7 +789,9 @@ impl WireConn {
         }
         let mut total_affected = 0u64;
         loop {
-            let pkt = match read_packet(&mut self.stream, &mut seq).await {
+            let pkt = match read_packet_bounded(&mut self.stream, &mut seq, MAX_TOTAL_PACKET_BYTES)
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.broken = true;
@@ -752,7 +842,11 @@ impl WireConn {
             return Err(err);
         }
         let mut collector = BoundedRowCollector::new(limit);
-        self.collect_result_sets(&mut seq, true, &mut collector)
+        let max_row_bytes = limit
+            .bytes()
+            .saturating_add(64 * 1024)
+            .min(MAX_TOTAL_PACKET_BYTES);
+        self.collect_result_sets(&mut seq, true, &mut collector, max_row_bytes)
             .await?;
         Ok(collector.into_sets())
     }
@@ -762,10 +856,13 @@ impl WireConn {
         seq: &mut u8,
         binary: bool,
         collector: &mut BoundedRowCollector,
+        max_row_packet_bytes: usize,
     ) -> Result<(), DbError> {
         let mut deferred_error: Option<DbError> = None;
         loop {
-            let pkt = match read_packet(&mut self.stream, seq).await {
+            let pkt = match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES)
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.broken = true;
@@ -797,13 +894,16 @@ impl WireConn {
                         deferred_error = Some(err);
                     }
                     let status = loop {
-                        let row_pkt = match read_packet(&mut self.stream, seq).await {
-                            Ok(p) => p,
-                            Err(err) => {
-                                self.broken = true;
-                                return Err(err);
-                            }
-                        };
+                        let row_pkt =
+                            match read_packet_bounded(&mut self.stream, seq, max_row_packet_bytes)
+                                .await
+                            {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    self.broken = true;
+                                    return Err(err);
+                                }
+                            };
                         if row_pkt.first() == Some(&0xFF) {
                             return Err(parse_err_packet(&row_pkt)?.into_write_error());
                         }
@@ -849,9 +949,15 @@ impl WireConn {
         col_count: usize,
         seq: &mut u8,
     ) -> Result<Vec<ColumnDef>, DbError> {
-        let mut cols = Vec::with_capacity(col_count);
+        if col_count > MAX_RESULT_COLUMNS {
+            self.broken = true;
+            return Err(DbError::new(ErrorKind::Overflow));
+        }
+        let mut cols = Vec::with_capacity(col_count.min(64));
         for _ in 0..col_count {
-            let pkt = match read_packet(&mut self.stream, seq).await {
+            let pkt = match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES)
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.broken = true;
@@ -861,7 +967,7 @@ impl WireConn {
             cols.push(ColumnDef::parse(&pkt)?);
         }
         if !self.deprecate_eof {
-            match read_packet(&mut self.stream, seq).await {
+            match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await {
                 Ok(pkt) if pkt.first() == Some(&0xFE) => {}
                 _ => {
                     self.broken = true;
@@ -874,7 +980,8 @@ impl WireConn {
 
     async fn drain_rows(&mut self, seq: &mut u8) -> Result<u16, DbError> {
         loop {
-            let pkt = match read_packet(&mut self.stream, seq).await {
+            let pkt = match read_packet_bounded(&mut self.stream, seq, MAX_TOTAL_PACKET_BYTES).await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.broken = true;
@@ -904,8 +1011,9 @@ mod tests {
     use super::*;
     use crate::auth::{scramble_caching_sha2, scramble_native_password};
     use crate::codec::{MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING};
-    use crate::packet::write_lenenc_bytes;
+    use crate::packet::{read_packet, write_lenenc_bytes};
     use neotales_dbapi::{DbType, Value};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     fn build_handshake_v10(plugin: &str, seed: &[u8; 20]) -> Vec<u8> {
@@ -1211,6 +1319,148 @@ mod tests {
         };
         let err = WireConn::connect(&cfg).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn excessive_column_count_is_rejected_before_allocation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seed = *b"01234567890123456789";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seq = 0u8;
+            write_packet(
+                &mut sock,
+                &build_handshake_v10("mysql_native_password", &seed),
+                &mut seq,
+            )
+            .await
+            .unwrap();
+            let _ = read_packet(&mut sock, &mut seq).await.unwrap();
+            write_packet(&mut sock, &ok_packet_bytes(0, 0x0002), &mut seq)
+                .await
+                .unwrap();
+
+            seq = 0;
+            let _ = read_packet(&mut sock, &mut seq).await.unwrap();
+            let mut col_count_pkt = BytesMut::new();
+            crate::packet::write_lenenc_int(&mut col_count_pkt, u64::MAX / 2);
+            write_packet(&mut sock, &col_count_pkt, &mut seq)
+                .await
+                .unwrap();
+        });
+
+        let cfg = WireConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "app".into(),
+            password: None,
+            database: "appdb".into(),
+            tls: TlsMode::PlaintextLoopbackOnly,
+            connect_timeout: Duration::from_secs(2),
+            decode_policy: DecodePolicy::StrictDbapi,
+        };
+        let mut conn = WireConn::connect(&cfg).await.unwrap();
+        let err = conn
+            .fetch_text("SELECT 1", RowLimit::new(4, 1024).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Overflow);
+        assert!(!conn.is_healthy());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_handshake_greeting_fails_with_overflow() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Length = MAX_HANDSHAKE_PACKET_BYTES + 1 with seq 0; client must reject before reading body.
+            let over = u32::try_from(MAX_HANDSHAKE_PACKET_BYTES + 1)
+                .unwrap()
+                .to_le_bytes();
+            let header = [over[0], over[1], over[2], 0];
+            let _ = sock.write_all(&header).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let cfg = WireConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "app".into(),
+            password: None,
+            database: "appdb".into(),
+            tls: TlsMode::PlaintextLoopbackOnly,
+            connect_timeout: Duration::from_secs(2),
+            decode_policy: DecodePolicy::StrictDbapi,
+        };
+        let err = WireConn::connect(&cfg).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Overflow);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn extended_policy_pins_utc_timezone_on_connect_and_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seed = *b"01234567890123456789";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seq = 0u8;
+            write_packet(
+                &mut sock,
+                &build_handshake_v10("mysql_native_password", &seed),
+                &mut seq,
+            )
+            .await
+            .unwrap();
+            let _ = read_packet(&mut sock, &mut seq).await.unwrap();
+            write_packet(&mut sock, &ok_packet_bytes(0, 0x0002), &mut seq)
+                .await
+                .unwrap();
+
+            // Connect-time SET SESSION time_zone = '+00:00'
+            seq = 0;
+            let tz1 = read_packet(&mut sock, &mut seq).await.unwrap();
+            assert_eq!(tz1[0], 0x03);
+            assert_eq!(&tz1[1..], b"SET SESSION time_zone = '+00:00'");
+            write_packet(&mut sock, &ok_packet_bytes(0, 0x0002), &mut seq)
+                .await
+                .unwrap();
+
+            // COM_RESET_CONNECTION
+            seq = 0;
+            let reset_pkt = read_packet(&mut sock, &mut seq).await.unwrap();
+            assert_eq!(reset_pkt, vec![COM_RESET_CONNECTION]);
+            write_packet(&mut sock, &ok_packet_bytes(0, 0x0002), &mut seq)
+                .await
+                .unwrap();
+
+            // Post-reset SET SESSION time_zone = '+00:00'
+            seq = 0;
+            let tz2 = read_packet(&mut sock, &mut seq).await.unwrap();
+            assert_eq!(tz2[0], 0x03);
+            assert_eq!(&tz2[1..], b"SET SESSION time_zone = '+00:00'");
+            write_packet(&mut sock, &ok_packet_bytes(0, 0x0002), &mut seq)
+                .await
+                .unwrap();
+        });
+
+        let cfg = WireConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "app".into(),
+            password: None,
+            database: "appdb".into(),
+            tls: TlsMode::PlaintextLoopbackOnly,
+            connect_timeout: Duration::from_secs(2),
+            decode_policy: DecodePolicy::Extended,
+        };
+        let mut conn = WireConn::connect(&cfg).await.unwrap();
+        conn.reset_connection().await.unwrap();
+        assert!(conn.is_healthy());
         server.await.unwrap();
     }
 }

@@ -1271,6 +1271,10 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
             self.run_savepoint_sql(&rollback_sql).await
         })
     }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
+    }
 }
 
 impl MssqlTransaction<'_> {
@@ -2438,12 +2442,11 @@ fn decode_column_data(data: ColumnData<'static>, extended_types: bool) -> Result
             Ok(Value::Timestamp(tds_datetime2_micros(dt)?))
         }
         ColumnData::DateTimeOffset(Some(dto)) if extended_types => {
-            let local_micros = tds_datetime2_micros(dto.datetime2())?;
-            let offset_micros = i64::from(dto.offset()) * 60_000_000;
-            let utc_micros = local_micros
-                .checked_sub(offset_micros)
-                .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
-            Ok(Value::TimestampTz(utc_micros))
+            if !(-840..=840).contains(&dto.offset()) {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            // TDS already encodes the `DateTime2` component of `DATETIMEOFFSET` in UTC.
+            Ok(Value::TimestampTz(tds_datetime2_micros(dto.datetime2())?))
         }
         ColumnData::Guid(None) if extended_types => Ok(Value::Null(DbType::Uuid)),
         ColumnData::Numeric(None) if extended_types => Ok(Value::Null(DbType::Decimal)),
@@ -2631,7 +2634,24 @@ mod tests {
                 true
             )
             .unwrap(),
-            Value::TimestampTz(1_709_210_096_125_000 - 120 * 60_000_000)
+            Value::TimestampTz(1_709_210_096_125_000)
+        );
+        assert_eq!(
+            decode_column_data(
+                ColumnData::DateTimeOffset(Some(tiberius::time::DateTimeOffset::new(dt2, -300))),
+                true
+            )
+            .unwrap(),
+            Value::TimestampTz(1_709_210_096_125_000)
+        );
+        assert_eq!(
+            decode_column_data(
+                ColumnData::DateTimeOffset(Some(tiberius::time::DateTimeOffset::new(dt2, 900))),
+                true
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Decode
         );
     }
 

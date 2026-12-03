@@ -294,6 +294,28 @@ impl SqlDialect for SqliteDialect {
             _ => Ok(None),
         }
     }
+
+    fn write_limit_offset(
+        &self,
+        out: &mut String,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        _has_order_by: bool,
+    ) -> Result<(), DbError> {
+        match (limit, offset) {
+            (Some(l), Some(o)) => {
+                let _ = write!(out, " LIMIT {l} OFFSET {o}");
+            }
+            (Some(l), None) => {
+                let _ = write!(out, " LIMIT {l}");
+            }
+            (None, Some(o)) => {
+                let _ = write!(out, " LIMIT -1 OFFSET {o}");
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
 }
 
 /// PostgreSQL SQL dialect renderer.
@@ -677,6 +699,16 @@ impl SqlDialect for LibSqlDialect {
     fn bitwise_style(&self, op: BinOp) -> Result<Option<&'static str>, DbError> {
         SqliteDialect.bitwise_style(op)
     }
+
+    fn write_limit_offset(
+        &self,
+        out: &mut String,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        has_order_by: bool,
+    ) -> Result<(), DbError> {
+        SqliteDialect.write_limit_offset(out, limit, offset, has_order_by)
+    }
 }
 
 /// Cloudflare D1 dialect renderer.
@@ -727,6 +759,16 @@ impl SqlDialect for D1Dialect {
 
     fn bitwise_style(&self, op: BinOp) -> Result<Option<&'static str>, DbError> {
         SqliteDialect.bitwise_style(op)
+    }
+
+    fn write_limit_offset(
+        &self,
+        out: &mut String,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        has_order_by: bool,
+    ) -> Result<(), DbError> {
+        SqliteDialect.write_limit_offset(out, limit, offset, has_order_by)
     }
 }
 

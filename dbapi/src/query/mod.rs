@@ -765,6 +765,9 @@ mod tests {
             "1 = 1 /* unclosed",
             "$1 = 1",
             "? = ?",
+            "1) OR 1=1 OR (1",
+            "(a + b",
+            "a + b)",
         ] {
             let err = Select::new()
                 .select("id")
@@ -773,6 +776,36 @@ mod tests {
                 .render(Dialect::Postgres)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidArgument, "sql `{bad}`");
+        }
+        // Zero-param balanced parentheses with ')' inside string literal/comment succeed.
+        assert!(
+            Select::new()
+                .select("id")
+                .from("t")
+                .where_expr(raw("COALESCE(a, ')') = ?", vec![Value::I64(1)]))
+                .render(Dialect::Postgres)
+                .is_ok()
+        );
+        assert!(
+            Select::new()
+                .select("id")
+                .from("t")
+                .where_expr(raw(
+                    "(a + ?) * 2 /* ) */ = ?",
+                    vec![Value::I64(1), Value::I64(2)]
+                ))
+                .render(Dialect::Postgres)
+                .is_ok()
+        );
+        // Unbalanced parentheses fail even when parameters are empty.
+        for bad_zero in ["1) OR (1=1", "(1 = 1", "1 = 1)"] {
+            let err = Select::new()
+                .select("id")
+                .from("t")
+                .where_expr(raw(bad_zero, vec![]))
+                .render(Dialect::Postgres)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidArgument, "sql `{bad_zero}`");
         }
     }
 
@@ -1068,5 +1101,15 @@ mod tests {
         assert_eq!(uniq.kind(), crate::ErrorKind::Constraint);
         assert_eq!(uniq.constraint_kind(), Some(crate::ConstraintKind::Unique));
         assert_eq!(uniq.to_string(), "database constraint failed (Unique)");
+
+        // M25: SQLite family renders LIMIT -1 OFFSET n when offset is set without limit.
+        for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+            let built = Select::from_table("t")
+                .select("id")
+                .offset(20)
+                .render(dialect)
+                .unwrap();
+            assert_eq!(built.sql(), "SELECT \"id\" FROM \"t\" LIMIT -1 OFFSET 20");
+        }
     }
 }

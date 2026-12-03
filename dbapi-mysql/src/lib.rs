@@ -30,8 +30,9 @@ pub enum MySqlTls {
     VerifyIdentity,
     /// Encrypt the connection without verifying the server certificate or host name.
     ///
-    /// This accepts an attacker who can intercept the connection. It is an explicit downgrade and
-    /// is never selected automatically.
+    /// This accepts an attacker who can intercept the connection, exposing both session traffic
+    /// and any TLS-permitted password authentication exchange. It is an explicit downgrade and is
+    /// never selected automatically.
     Insecure,
 }
 
@@ -250,6 +251,7 @@ fn valid_text(value: &str, maximum: usize) -> bool {
 
 struct MySqlManagedConn {
     wire: WireConn,
+    decode_policy: DecodePolicy,
 }
 
 impl ManagedConnection for MySqlManagedConn {
@@ -266,10 +268,7 @@ impl ManagedConnection for MySqlManagedConn {
             if !self.wire.is_healthy() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
-            if self.wire.in_transaction() {
-                let _ = self.wire.execute_text("ROLLBACK").await?;
-            }
-            Ok(())
+            self.wire.reset_connection().await
         })
     }
 }
@@ -285,7 +284,10 @@ impl ConnectionManager for MySqlManager {
     fn connect(&self) -> DbFuture<'_, Self::Conn> {
         Box::pin(async move {
             let wire = WireConn::connect(&self.wire_config).await?;
-            Ok(MySqlManagedConn { wire })
+            Ok(MySqlManagedConn {
+                wire,
+                decode_policy: self.wire_config.decode_policy,
+            })
         })
     }
 }
@@ -409,6 +411,7 @@ pub struct MySqlSession {
     interrupted: Arc<AtomicBool>,
     in_transaction: bool,
     dialect: Dialect,
+    decode_policy: DecodePolicy,
 }
 
 impl fmt::Debug for MySqlSession {
@@ -422,7 +425,17 @@ impl fmt::Debug for MySqlSession {
 
 impl MySqlSession {
     async fn acquire(pool: &AsyncPool<MySqlManager>, dialect: Dialect) -> Result<Self, DbError> {
-        let mut connection = pool.acquire().await?;
+        let connection = pool.acquire().await?;
+        Self::from_lease(connection, dialect).await
+    }
+
+    async fn from_lease(
+        mut connection: Lease<MySqlManager>,
+        dialect: Dialect,
+    ) -> Result<Self, DbError> {
+        let decode_policy = connection
+            .conn()
+            .map_or(DecodePolicy::StrictDbapi, |conn| conn.decode_policy);
         let verify_limit = RowLimit::new(4, 16 * 1024)?;
         {
             let mut guard = connection.guard()?;
@@ -480,6 +493,7 @@ impl MySqlSession {
             interrupted: Arc::new(AtomicBool::new(false)),
             in_transaction: false,
             dialect,
+            decode_policy,
         })
     }
 
@@ -642,7 +656,7 @@ impl Session for MySqlSession {
             check_one_statement(&scan)?;
             check_arity(&scan, &parameters)?;
             check_no_transaction_control(&resolved_sql, &scan)?;
-            check_no_session_state_change(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.decode_policy)?;
             check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
@@ -673,7 +687,7 @@ impl Session for MySqlSession {
             check_one_statement(&scan)?;
             check_arity(&scan, &parameters)?;
             check_no_transaction_control(&resolved_sql, &scan)?;
-            check_no_session_state_change(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.decode_policy)?;
             check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
@@ -715,7 +729,7 @@ impl Session for MySqlSession {
             let budget = budget(options.provider_execute_options())?;
             let scan = scan_sql(sql)?;
             check_no_transaction_control(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
+            check_no_session_state_change(sql, &scan, self.decode_policy)?;
             check_no_indirect_execution(sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
@@ -778,7 +792,7 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
             check_arity(&scan, &parameters)?;
             check_no_transaction_control(&resolved_sql, &scan)?;
             check_no_implicit_commit(&resolved_sql, &scan)?;
-            check_no_session_state_change(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.session.decode_policy)?;
             check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
@@ -815,7 +829,7 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
             check_arity(&scan, &parameters)?;
             check_no_transaction_control(&resolved_sql, &scan)?;
             check_no_implicit_commit(&resolved_sql, &scan)?;
-            check_no_session_state_change(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.session.decode_policy)?;
             check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
@@ -862,7 +876,7 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
             let scan = scan_sql(sql)?;
             check_no_transaction_control(sql, &scan)?;
             check_no_implicit_commit(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
+            check_no_session_state_change(sql, &scan, self.session.decode_policy)?;
             check_no_indirect_execution(sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
@@ -966,6 +980,10 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
             let (_, _, rollback_sql) = savepoint_statements(self.session.dialect, &ident)?;
             self.run_savepoint_sql(&rollback_sql).await
         })
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
     }
 }
 
@@ -1314,7 +1332,11 @@ fn check_no_implicit_commit(sql: &str, scan: &Scan) -> Result<(), DbError> {
     Ok(())
 }
 
-fn check_no_session_state_change(sql: &str, scan: &Scan) -> Result<(), DbError> {
+fn check_no_session_state_change(
+    sql: &str,
+    scan: &Scan,
+    decode_policy: DecodePolicy,
+) -> Result<(), DbError> {
     if scan.statements.iter().any(|start| {
         leading_token(sql, *start).is_some_and(|token| token.eq_ignore_ascii_case(b"USE"))
     }) {
@@ -1323,18 +1345,21 @@ fn check_no_session_state_change(sql: &str, scan: &Scan) -> Result<(), DbError> 
     let sets_a_variable = scan.statements.iter().any(|start| {
         leading_token(sql, *start).is_some_and(|token| token.eq_ignore_ascii_case(b"SET"))
     });
+    let blocks_timezone = decode_policy == DecodePolicy::Extended
+        && contains_ascii_case_insensitive(sql.as_bytes(), b"time_zone");
     if sets_a_variable
-        && [
-            b"autocommit".as_slice(),
-            b"sql_mode",
-            b"transaction",
-            b"names",
-            b"character",
-            b"charset",
-            b"collation",
-        ]
-        .iter()
-        .any(|needle| contains_ascii_case_insensitive(sql.as_bytes(), needle))
+        && (blocks_timezone
+            || [
+                b"autocommit".as_slice(),
+                b"sql_mode",
+                b"transaction",
+                b"names",
+                b"character",
+                b"charset",
+                b"collation",
+            ]
+            .iter()
+            .any(|needle| contains_ascii_case_insensitive(sql.as_bytes(), needle)))
     {
         Err(DbError::new(ErrorKind::Unsupported))
     } else {
@@ -1376,9 +1401,9 @@ mod checkout_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        MySqlConfig, MySqlTls, check_arity, check_no_executable_comment, check_no_implicit_commit,
-        check_no_indirect_execution, check_no_session_state_change, check_no_transaction_control,
-        check_one_statement, scan_sql,
+        DecodePolicy, MySqlConfig, MySqlTls, check_arity, check_no_executable_comment,
+        check_no_implicit_commit, check_no_indirect_execution, check_no_session_state_change,
+        check_no_transaction_control, check_one_statement, scan_sql,
     };
     use neotales_dbapi::{DbType, ErrorKind, Parameter, Value};
 
@@ -1516,7 +1541,7 @@ mod tests {
         ] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported,
@@ -1524,9 +1549,33 @@ mod tests {
             );
         }
         let scan = scan_sql("SELECT 'autocommit' AS word").unwrap();
-        assert!(check_no_session_state_change("SELECT 'autocommit' AS word", &scan).is_ok());
+        assert!(
+            check_no_session_state_change(
+                "SELECT 'autocommit' AS word",
+                &scan,
+                DecodePolicy::StrictDbapi,
+            )
+            .is_ok()
+        );
         let scan = scan_sql("SET SESSION time_zone = '+00:00'").unwrap();
-        assert!(check_no_session_state_change("SET SESSION time_zone = '+00:00'", &scan).is_ok());
+        assert!(
+            check_no_session_state_change(
+                "SET SESSION time_zone = '+00:00'",
+                &scan,
+                DecodePolicy::StrictDbapi,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_no_session_state_change(
+                "SET SESSION time_zone = '+02:00'",
+                &scan,
+                DecodePolicy::Extended,
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Unsupported
+        );
     }
 
     #[test]
@@ -1534,7 +1583,7 @@ mod tests {
         for sql in ["USE other_db", "SELECT 1; /* comment */ uSe `other_db`"] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported
@@ -1556,7 +1605,7 @@ mod tests {
         ] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported,

@@ -290,7 +290,7 @@ Dense, machine-scannable specification for code generation and review.
 | --- | --- | --- |
 | Everyday CRUD, handlers, transactions | Direct fluent builders: `target.from(t)`, `target.insert_into(t)`, `target.update(t)`, `target.delete_from(t)` | `use neotales_dbapi::query::prelude::*;` |
 | Reusable / conditionally composed ASTs, multi-dialect rendering, subqueries, CTEs | Standalone AST: `Select::from_table(t)`, `Select::new()`, `Insert::into(t)`, `Update::table(t)`, `Delete::from(t)` + `target.query(&ast)` | `use neotales_dbapi::query::prelude::*;` |
-| Static hot-path SQL or vendor-only syntax | `query::override_dialect(...)` / `query::override_raw(...)` or `Session::fetch_async` with `QueryOptions` | `neotales_dbapi::*` |
+| Static hot-path SQL or vendor-only syntax | `Select::override_dialect(...)` / `Select::override_raw(...)` (and `Insert`/`Update`/`Delete` equivalents) or `Session::fetch_async` with `QueryOptions` | `neotales_dbapi::*` |
 
 `target` can be any concrete `Pool` (via `PoolQueryExt`), `&dyn Pool`, concrete `Session` (via
 `SessionQueryExt`), `&mut dyn Session`, concrete `Transaction` (via `TransactionQueryExt`), or
@@ -394,7 +394,7 @@ let updated: i64 = pool
     .transaction(TxOptions::default(), async |tx| {
         tx.with_savepoint("attempt_step", async |tx| {
             // Rolled back to savepoint automatically if this closure returns Err
-            tx.update("users").set("name", "Updated").where_eq("id", 1_i64).exec().await
+            tx.update("users").set("name", "Updated").where_eq("id", 1_i64).execute().await
         })
         .await?;
         Ok(1)
@@ -402,7 +402,7 @@ let updated: i64 = pool
     .await?;
 ```
 
-Database constraint errors carry a sanitized `error.constraint()` -> `Option<ConstraintKind>`
+Database constraint errors carry a sanitized `error.constraint_kind()` -> `Option<ConstraintKind>`
 (`Unique`, `ForeignKey`, `NotNull`, `Check`) without exposing raw SQLSTATE text or payloads.
 
 #### Proc Macros (`neotales-dbapi/macros`) (P1)
@@ -416,14 +416,14 @@ use neotales_dbapi::query::prelude::*;
 #[derive(Table, FromRow, Debug, PartialEq)]
 #[db(table = "users")]
 struct User {
-    #[db(pk)]
+    #[db(primary_key)]
     id: i64,
     name: String,
     #[db(default)]
     nick: Option<String>,
 }
 
-let q = User::select()
+let q = Select::from_table(User::TABLE)
     .filter(User::id.gt(0_i64) & User::name.eq("Ada"))
     .order_asc(User::id);
 let rows: Vec<User> = pool.query(&q).all_as().await?;
@@ -432,8 +432,8 @@ let roles = ["admin", "editor"];
 let q2 = sql!("SELECT id, name, nick FROM users WHERE name = {target_name} AND role IN ({...roles})");
 ```
 
-`sql!` validates fragment safety at expansion time and fails closed with
-`InvalidArgumentReason::EmptyListParameter` when a `{...slice}` list parameter is empty.
+`sql!` interpolates expressions into `SqlQuery` at compile time and validates fragment syntax,
+parenthesis balance, placeholders, and `InvalidArgumentReason::EmptyListParameter` on render.
 
 #### Rich Typed SQL Values (P2)
 

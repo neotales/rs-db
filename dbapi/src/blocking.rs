@@ -157,6 +157,7 @@ enum TransactionCommand {
         name: String,
         reply: Reply<()>,
     },
+    Poison,
     Commit(Reply<()>),
     Rollback(Reply<()>),
     Close(SyncSender<()>),
@@ -683,6 +684,7 @@ pub struct BlockingTransaction<'session> {
     dialect: Option<Dialect>,
     commands: UnboundedSender<TransactionCommand>,
     finished: bool,
+    poisoned: bool,
     _borrow: PhantomData<&'session mut ()>,
 }
 
@@ -706,6 +708,7 @@ impl BlockingTransaction<'_> {
             defaults,
             dialect,
             finished: false,
+            poisoned: false,
             _borrow: PhantomData,
         }
     }
@@ -735,6 +738,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
         self.defaults
     }
     fn execute(&mut self, sql: &str, options: QueryOptions) -> Result<u64, DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         options.validate_execute()?;
         send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Execute {
@@ -750,6 +756,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Box<dyn sync::Reader + '_>, DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         let commands = send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Fetch {
                 sql: sql.to_owned(),
@@ -761,6 +770,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
     }
 
     fn execute_trusted_script(&mut self, sql: &str, options: QueryOptions) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Script {
                 sql: sql.to_owned(),
@@ -772,6 +784,10 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
 
     fn commit(mut self: Box<Self>) -> Result<(), DbError> {
         self.finished = true;
+        if self.poisoned {
+            self.close();
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         send_transaction(
             &self.commands,
             ErrorKind::CommitOutcomeUnknown,
@@ -780,6 +796,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
     }
 
     fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         let name = name.to_owned();
         send_transaction(&self.commands, ErrorKind::Connection, |reply| {
             TransactionCommand::Savepoint { name, reply }
@@ -787,6 +806,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
     }
 
     fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         let name = name.to_owned();
         send_transaction(&self.commands, ErrorKind::Connection, |reply| {
             TransactionCommand::ReleaseSavepoint { name, reply }
@@ -794,10 +816,18 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
     }
 
     fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         let name = name.to_owned();
         send_transaction(&self.commands, ErrorKind::Connection, |reply| {
             TransactionCommand::RollbackToSavepoint { name, reply }
         })
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.commands.send(TransactionCommand::Poison);
     }
 
     fn rollback(mut self: Box<Self>) -> Result<(), DbError> {
@@ -1010,6 +1040,10 @@ async fn dispatch_tx_command<'session>(
                 .send(result)
                 .is_err()
                 .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::Poison => {
+            transaction.poison();
+            None
         }
         TransactionCommand::Commit(_)
         | TransactionCommand::Rollback(_)

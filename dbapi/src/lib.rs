@@ -145,7 +145,7 @@ pub enum DbType {
 }
 
 /// A supported, owned parameter or cell value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Value {
     /// Null with an explicit (or `Untyped`) SQL type.
     Null(DbType),
@@ -171,6 +171,24 @@ pub enum Value {
     Decimal(String),
     /// Validated RFC 8259 JSON payload string.
     Json(String),
+}
+impl fmt::Debug for Value {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null(db_type) => formatter.debug_tuple("Null").field(db_type).finish(),
+            Self::Bool(_) => formatter.write_str("Bool([redacted])"),
+            Self::I64(_) => formatter.write_str("I64([redacted])"),
+            Self::F64(_) => formatter.write_str("F64([redacted])"),
+            Self::Text(v) => write!(formatter, "Text([redacted; len={}])", v.len()),
+            Self::Bytes(v) => write!(formatter, "Bytes([redacted; len={}])", v.len()),
+            Self::Uuid(_) => formatter.write_str("Uuid([redacted])"),
+            Self::Date(_) => formatter.write_str("Date([redacted])"),
+            Self::Timestamp(_) => formatter.write_str("Timestamp([redacted])"),
+            Self::TimestampTz(_) => formatter.write_str("TimestampTz([redacted])"),
+            Self::Decimal(v) => write!(formatter, "Decimal([redacted; len={}])", v.len()),
+            Self::Json(v) => write!(formatter, "Json([redacted; len={}])", v.len()),
+        }
+    }
 }
 impl Value {
     /// Rejects non-finite floats, invalid decimals/JSON strings, or out-of-range dates/timestamps;
@@ -1732,10 +1750,18 @@ impl fmt::Display for DbError {
 impl Error for DbError {}
 
 /// A detached row of owned values in ordinal order with provider-supplied names.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     names: Arc<[Arc<str>]>,
     values: Vec<Value>,
+}
+impl fmt::Debug for Row {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Row")
+            .field("column_count", &self.values.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Column selector for [`Row::at`] (`&str` name lookup or `usize` ordinal lookup).
@@ -2800,6 +2826,9 @@ pub trait Transaction<'session>: Send {
     fn rollback_to_savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
         Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
     }
+    /// Marks this transaction unusable so subsequent operations and commits fail closed and
+    /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    fn poison(&mut self) {}
     /// Commits and consumes this transaction. Before reuse, the provider must establish transaction
     /// closure and cleanup or discard the connection, including if this future is interrupted. If
     /// commit was dispatched but success is unknown, return `CommitOutcomeUnknown`; this does not
@@ -3497,6 +3526,9 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
     }
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
     fn with_savepoint<F, T>(
         &mut self,
         name: &str,
@@ -3553,8 +3585,11 @@ impl<'session> dyn Transaction<'session> + 'session {
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    ///
     /// # Errors
-    /// Returns any error from savepoint creation, `work`, or release on success.
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
     pub async fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
     where
         F: for<'tx> AsyncFnOnce(
@@ -3562,6 +3597,19 @@ impl<'session> dyn Transaction<'session> + 'session {
         ) -> Result<T, DbError>,
     {
         run_savepoint(self, name, work).await
+    }
+}
+
+struct SavepointGuard<'a, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.poison();
+        }
     }
 }
 
@@ -3574,16 +3622,22 @@ where
     F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
 {
     tx.savepoint_async(name).await?;
-    let outcome = work(tx).await;
+    let mut guard = SavepointGuard { tx, armed: true };
+    let outcome = work(guard.tx).await;
     match outcome {
         Ok(value) => {
-            tx.release_savepoint_async(name).await?;
+            guard.tx.release_savepoint_async(name).await?;
+            guard.armed = false;
             Ok(value)
         }
         Err(err) => {
-            if tx.rollback_to_savepoint_async(name).await.is_ok() {
-                let _ = tx.release_savepoint_async(name).await;
+            guard.tx.rollback_to_savepoint_async(name).await?;
+            if let Err(release_err) = guard.tx.release_savepoint_async(name).await
+                && release_err.kind() != ErrorKind::Unsupported
+            {
+                return Err(release_err);
             }
+            guard.armed = false;
             Err(err)
         }
     }
@@ -4437,6 +4491,10 @@ impl<'session> Transaction<'session> for PolicyTransaction<'session> {
 
     fn rollback_to_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
         self.transaction.rollback_to_savepoint_async(name)
+    }
+
+    fn poison(&mut self) {
+        self.transaction.poison();
     }
 
     fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {

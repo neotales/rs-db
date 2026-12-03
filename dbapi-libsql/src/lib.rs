@@ -778,6 +778,12 @@ impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
             self.run_savepoint_sql(&rollback_sql).await
         })
     }
+
+    fn poison(&mut self) {
+        self.done = true;
+        self.tx.take();
+        self.session.discard();
+    }
 }
 
 impl LibsqlTransaction<'_> {

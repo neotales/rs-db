@@ -109,6 +109,7 @@ pub fn compile(sql: &str, params: &Params<'_>, dialect: Dialect) -> Result<Compi
         has_code: false,
         allow_semicolon: true,
         allow_postgres_positional: false,
+        paren_depth: None,
         start_index: 0,
     };
     compiler.run()?;
@@ -150,6 +151,7 @@ pub(crate) fn compile_raw_fragment(
         has_code: false,
         allow_semicolon: false,
         allow_postgres_positional: true,
+        paren_depth: Some(0),
         start_index,
     };
     compiler.run()?;
@@ -182,6 +184,7 @@ struct Compiler<'a> {
     has_code: bool,
     allow_semicolon: bool,
     allow_postgres_positional: bool,
+    paren_depth: Option<usize>,
     start_index: usize,
 }
 
@@ -274,6 +277,22 @@ impl Compiler<'_> {
                 }
                 b'@' => index = self.handle_at(index)?,
                 b'?' => index = self.handle_question(index)?,
+                b'(' => {
+                    if let Some(depth) = self.paren_depth.as_mut() {
+                        *depth = depth.checked_add(1).ok_or_else(invalid)?;
+                    }
+                    self.out.push('(');
+                    self.has_code = true;
+                    index += 1;
+                }
+                b')' => {
+                    if let Some(depth) = self.paren_depth.as_mut() {
+                        *depth = depth.checked_sub(1).ok_or_else(invalid)?;
+                    }
+                    self.out.push(')');
+                    self.has_code = true;
+                    index += 1;
+                }
                 b';' => {
                     if self.allow_semicolon && self.rest_is_terminator(index + 1)? {
                         self.out.push_str(&self.sql[index..]);
@@ -321,7 +340,7 @@ impl Compiler<'_> {
     }
 
     fn finish(&mut self) -> Result<(), DbError> {
-        if !self.has_code {
+        if !self.has_code || self.paren_depth.is_some_and(|depth| depth != 0) {
             return Err(invalid());
         }
         match self.params {
@@ -836,6 +855,8 @@ const fn is_special(byte: u8) -> bool {
             | b'"'
             | b'`'
             | b'['
+            | b'('
+            | b')'
             | b'<'
             | b'-'
             | b'/'

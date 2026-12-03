@@ -252,5 +252,15 @@ fn sql_macro_interpolates_scalars_lists_and_rejects_unsafe_inputs() {
         ErrorKind::InvalidArgument
     );
 
+    // `sql!(crate = path, "...")` parses the Rust keyword `crate` properly.
+    let via_crate = sql!(
+        crate = neotales_dbapi,
+        "SELECT id FROM users WHERE role = {role}"
+    );
+    let pg_crate = via_crate
+        .render(Dialect::Postgres)
+        .expect("render pg via crate");
+    assert_eq!(pg_crate.sql(), "SELECT id FROM users WHERE role = $1");
+
     let _: Result<_, DbError> = Ok::<_, DbError>(pg);
 }

@@ -657,6 +657,10 @@ pub trait Transaction<'session> {
         Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
     }
 
+    /// Marks this transaction unusable so subsequent operations and commits fail closed and
+    /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    fn poison(&mut self) {}
+
     /// Commits and consumes this transaction.
     ///
     /// If the commit future is dropped after dispatch, the outcome is still unknown; dropping it
@@ -1086,6 +1090,9 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
     }
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
     fn with_savepoint<F, T>(
         &mut self,
         name: &str,
@@ -1113,8 +1120,11 @@ impl<'session> dyn Transaction<'session> + 'session {
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    ///
     /// # Errors
-    /// Returns any error from savepoint creation, `work`, or release on success.
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
     pub async fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
     where
         F: for<'tx> AsyncFnOnce(
@@ -1122,6 +1132,19 @@ impl<'session> dyn Transaction<'session> + 'session {
         ) -> Result<T, DbError>,
     {
         run_savepoint(self, name, work).await
+    }
+}
+
+struct SavepointGuard<'a, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.poison();
+        }
     }
 }
 
@@ -1134,16 +1157,22 @@ where
     F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
 {
     tx.savepoint_async(name).await?;
-    let outcome = work(tx).await;
+    let mut guard = SavepointGuard { tx, armed: true };
+    let outcome = work(guard.tx).await;
     match outcome {
         Ok(value) => {
-            tx.release_savepoint_async(name).await?;
+            guard.tx.release_savepoint_async(name).await?;
+            guard.armed = false;
             Ok(value)
         }
         Err(err) => {
-            if tx.rollback_to_savepoint_async(name).await.is_ok() {
-                let _ = tx.release_savepoint_async(name).await;
+            guard.tx.rollback_to_savepoint_async(name).await?;
+            if let Err(release_err) = guard.tx.release_savepoint_async(name).await
+                && release_err.kind() != ErrorKind::Unsupported
+            {
+                return Err(release_err);
             }
+            guard.armed = false;
             Err(err)
         }
     }

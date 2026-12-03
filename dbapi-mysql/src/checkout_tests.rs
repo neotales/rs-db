@@ -70,6 +70,15 @@ async fn connection_id(
     pool: &neotales_dbapi::pool::AsyncPool<super::MySqlManager>,
     set_cmd: Option<&str>,
 ) -> i64 {
+    let (id, lease) = dirty_connection_lease(pool, set_cmd).await;
+    drop(lease);
+    id
+}
+
+async fn dirty_connection_lease(
+    pool: &neotales_dbapi::pool::AsyncPool<super::MySqlManager>,
+    set_cmd: Option<&str>,
+) -> (i64, neotales_dbapi::pool::Lease<super::MySqlManager>) {
     let mut lease = pool.acquire().await.unwrap();
     let mut guard = lease.guard().unwrap();
     let rows = guard
@@ -86,7 +95,7 @@ async fn connection_id(
         guard.conn_mut().wire.execute_text(cmd).await.unwrap();
     }
     guard.finish(true);
-    id
+    (id, lease)
 }
 
 async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &str) {
@@ -159,9 +168,21 @@ async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &st
             "SET SESSION character_set_results = gbk",
         ),
     ] {
-        let old_id = connection_id(&provider.pool, Some(command)).await;
+        // Returning a mutated lease to the pool must reset session state via COM_RESET_CONNECTION.
+        let reset_id = connection_id(&provider.pool, Some(command)).await;
+        let clean = MySqlSession::acquire(&provider.pool, Dialect::MySql)
+            .await
+            .unwrap();
+        drop(clean);
+        let reused_id = connection_id(&provider.pool, None).await;
+        assert_eq!(
+            reset_id, reused_id,
+            "{variable}: COM_RESET_CONNECTION should safely allow reuse"
+        );
 
-        let error = MySqlSession::acquire(&provider.pool, Dialect::MySql)
+        // If a lease enters checkout already in an unsafe charset, checkout fails closed and discards it.
+        let (old_id, dirty_lease) = dirty_connection_lease(&provider.pool, Some(command)).await;
+        let error = MySqlSession::from_lease(dirty_lease, Dialect::MySql)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{variable}");

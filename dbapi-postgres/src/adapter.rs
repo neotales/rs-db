@@ -561,4 +561,7 @@ impl<'session> Transaction<'session> for PgTransaction<'session> {
     fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
         Box::pin(async move { self.transaction()?.rollback_to_savepoint(name).await })
     }
+    fn poison(&mut self) {
+        self.transaction = None;
+    }
 }

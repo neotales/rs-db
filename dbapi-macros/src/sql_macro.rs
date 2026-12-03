@@ -13,17 +13,17 @@ struct SqlInput {
 impl Parse for SqlInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut crate_path: Path = syn::parse_quote!(::neotales_dbapi);
-        if input.peek(Ident) {
-            let key: Ident = input.parse()?;
-            if key != "crate" {
-                return Err(syn::Error::new_spanned(
-                    key,
-                    "expected `sql!(\"...\")` or `sql!(crate = path, \"...\")`",
-                ));
-            }
+        if input.peek(Token![crate]) {
+            let _: Token![crate] = input.parse()?;
             let _: Token![=] = input.parse()?;
             crate_path = input.parse()?;
             let _: Token![,] = input.parse()?;
+        } else if input.peek(Ident) {
+            let key: Ident = input.parse()?;
+            return Err(syn::Error::new_spanned(
+                key,
+                "expected `sql!(\"...\")` or `sql!(crate = path, \"...\")`",
+            ));
         }
         let template: LitStr = input.parse()?;
         if !input.is_empty() {
