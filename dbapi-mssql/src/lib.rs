@@ -1,66 +1,133 @@
 #![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 
 use futures_util::TryStreamExt;
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, DbType, ErrorKind, ExecuteOptions,
-    IsolationLevel, Parameter, Pool, PoolDefaults, QueryOptions, Reader, Row, RowLimit, Session,
-    Transaction, TxOptions, Value,
-};
-use sqlx::{
-    Column, ConnectOptions, Error as SqlxError, Row as SqlxRow, ValueRef, pool::PoolConnection,
-};
-use sqlx_mssql_rs_core::{
-    Mssql, MssqlConnectOptions, MssqlConnection, MssqlEncryption, MssqlPool, MssqlPoolOptions,
-    MssqlResultEvent, MssqlRow,
+    BufferedReader, Capabilities, ConstraintKind, DbError, DbFuture, DbType, Dialect, ErrorKind,
+    ExecuteOptions, IsolationLevel, Parameter, Pool, PoolDefaults, QueryOptions, Reader, Row,
+    RowLimit, Session, Transaction, TxOptions, Value,
+    collect::BoundedRowCollector,
+    pool::{AsyncPool, ConnectionManager, Lease, ManagedConnection, PoolConfig},
+    query::{Ident, savepoint_statements},
 };
 use std::{
-    fmt,
-    path::PathBuf,
+    fmt::{self, Write as _},
+    io::Read as _,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use url::Url;
+
+const MAX_CA_FILE_BYTES: u64 = 4 * 1024 * 1024;
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Query, QueryItem};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use tracing::{Dispatch, instrument::WithSubscriber};
 use zeroize::Zeroizing;
 
-macro_rules! bind_query {
-    ($sql:expr, $parameters:expr) => {{
-        let mut query = sqlx::query(sqlx::AssertSqlSafe($sql));
-        for parameter in $parameters {
-            query = match parameter.value() {
-                Value::Null(DbType::Bool) => query.bind(Option::<bool>::None),
-                Value::Null(DbType::I64) => query.bind(Option::<i64>::None),
-                Value::Null(DbType::F64) => query.bind(Option::<f64>::None),
-                Value::Null(DbType::Text) => query.bind(Option::<String>::None),
-                Value::Null(DbType::Bytes) => query.bind(Option::<Vec<u8>>::None),
-                Value::Bool(value) => query.bind(*value),
-                Value::I64(value) => query.bind(*value),
-                Value::F64(value) => query.bind(*value),
-                Value::Text(value) => query.bind(value.as_str()),
-                Value::Bytes(value) => query.bind(value.as_slice()),
-            };
+/// Days between `0001-01-01` and Unix epoch (`1970-01-01`).
+const YEAR_1_TO_UNIX_DAYS: i64 = 719_162;
+/// Days between `1900-01-01` and Unix epoch (`1970-01-01`).
+const YEAR_1900_TO_UNIX_DAYS: i64 = 25_567;
+
+type MssqlTcpClient = Client<Compat<TcpStream>>;
+
+fn silence_dispatch() -> Dispatch {
+    Dispatch::none()
+}
+
+fn build_tiberius_query<'q>(
+    sql: &'q str,
+    parameters: &'q [Parameter],
+) -> Result<Query<'q>, DbError> {
+    let mut query = Query::new(sql);
+    for parameter in parameters {
+        match parameter.value() {
+            Value::Null(DbType::Bool) => query.bind(ColumnData::Bit(None)),
+            Value::Null(DbType::I64) => query.bind(ColumnData::I64(None)),
+            Value::Null(DbType::F64) => query.bind(ColumnData::F64(None)),
+            Value::Null(DbType::Text | DbType::Decimal | DbType::Json | DbType::Untyped) => {
+                query.bind(ColumnData::String(None));
+            }
+            Value::Null(DbType::Bytes) => query.bind(ColumnData::Binary(None)),
+            Value::Null(DbType::Uuid) => query.bind(ColumnData::Guid(None)),
+            Value::Null(DbType::Date) => query.bind(ColumnData::Date(None)),
+            Value::Null(DbType::Timestamp) => query.bind(ColumnData::DateTime2(None)),
+            Value::Null(DbType::TimestampTz) => query.bind(ColumnData::DateTimeOffset(None)),
+            Value::Bool(value) => query.bind(*value),
+            Value::I64(value) => query.bind(*value),
+            Value::F64(value) => {
+                if !value.is_finite() {
+                    return Err(invalid());
+                }
+                query.bind(*value);
+            }
+            Value::Text(value) | Value::Decimal(value) | Value::Json(value) => {
+                query.bind(value.as_str());
+            }
+            Value::Bytes(value) => query.bind(value.as_slice()),
+            Value::Uuid(bytes) => query.bind(tiberius::Uuid::from_bytes(*bytes)),
+            Value::Date(days) => {
+                let tds_days =
+                    u32::try_from(i64::from(*days) + YEAR_1_TO_UNIX_DAYS).map_err(|_| invalid())?;
+                query.bind(ColumnData::Date(Some(tiberius::time::Date::new(tds_days))));
+            }
+            Value::Timestamp(micros) => {
+                query.bind(ColumnData::DateTime2(Some(unix_micros_to_datetime2(
+                    *micros,
+                )?)));
+            }
+            Value::TimestampTz(micros) => {
+                query.bind(ColumnData::DateTimeOffset(Some(
+                    tiberius::time::DateTimeOffset::new(unix_micros_to_datetime2(*micros)?, 0),
+                )));
+            }
         }
-        query
-    }};
+    }
+    Ok(query)
+}
+
+fn unix_micros_to_datetime2(micros: i64) -> Result<tiberius::time::DateTime2, DbError> {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    let unix_days = micros.div_euclid(MICROS_PER_DAY);
+    let rem_micros = micros.rem_euclid(MICROS_PER_DAY);
+    let tds_days = u32::try_from(unix_days + YEAR_1_TO_UNIX_DAYS).map_err(|_| invalid())?;
+    let time = tiberius::time::Time::new(u64::try_from(rem_micros).map_err(|_| invalid())?, 6);
+    Ok(tiberius::time::DateTime2::new(
+        tiberius::time::Date::new(tds_days),
+        time,
+    ))
 }
 
 /// TLS policy for [`MssqlConfig`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MssqlTls {
-    /// Require encryption and verify the server certificate chain and host name against system
+    /// Require encryption and verify the server certificate chain and host name against `WebPKI`
     /// roots.
     VerifyIdentity,
-    /// Require encryption and pin the server certificate by exact DER/PEM match.
+    /// Require encryption and pin the server certificate or trust CA bundle by DER/PEM file path.
     ///
-    /// Pinning bypasses the system CA chain but still requires the exact configured certificate,
-    /// so it is suitable for a private server with a self-signed certificate.
+    /// Note: passes the file to Tiberius as a CA certificate trust bundle (`trust_cert_ca_bundle`)
+    /// rather than raw SPKI leaf pinning; hostname/SAN verification still applies against that
+    /// trust root. Suitable for private servers or custom internal CAs.
     PinnedCertificate(PathBuf),
     /// Require encryption but do not verify the server certificate or host name.
     ///
     /// This accepts an attacker who can intercept the connection and is an explicit downgrade.
     Insecure,
+    /// Connect without TLS transport encryption only when the configured host is loopback
+    /// (`localhost`, `127.0.0.0/8`, or `::1`).
+    ///
+    /// Sets `EncryptionLevel::NotSupported` in Tiberius. Validation rejects non-loopback hosts.
+    PlaintextLoopbackOnly,
+    /// Connect without TLS transport encryption for any host.
+    ///
+    /// Sets `EncryptionLevel::NotSupported` in Tiberius. Intended only for controlled local or
+    /// private environments.
+    Plaintext,
 }
 
 /// Validated SQL Server pool configuration.
@@ -75,13 +142,14 @@ pub struct MssqlConfig {
     tls: MssqlTls,
     max_connections: u32,
     acquire_timeout: Duration,
+    extended_types: bool,
 }
 
 impl MssqlConfig {
     /// Creates a configuration that requires verified TLS.
     ///
-    /// The host, user, password, and database must be non-empty UTF-8 without NUL bytes; the port
-    /// must be nonzero.
+    /// The host, user, and database must be non-empty UTF-8 without NUL bytes; password must not
+    /// contain NUL bytes; the port must be nonzero.
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -99,6 +167,7 @@ impl MssqlConfig {
             tls: MssqlTls::VerifyIdentity,
             max_connections: 5,
             acquire_timeout: Duration::from_secs(5),
+            extended_types: false,
         }
     }
 
@@ -124,12 +193,20 @@ impl MssqlConfig {
         self
     }
 
+    /// Enables decoding of extended SQL Server types (`DECIMAL`, `UNIQUEIDENTIFIER`, temporal
+    /// columns) as UTF-8 text instead of returning [`ErrorKind::Decode`]. Disabled by default for
+    /// strict `neotales-dbapi` parity.
+    #[must_use]
+    pub fn extended_types(mut self, enabled: bool) -> Self {
+        self.extended_types = enabled;
+        self
+    }
+
     fn validate(&self) -> Result<(), DbError> {
         let millis = self.acquire_timeout.as_millis();
         if !valid_text(&self.host, 255)
             || self.port == 0
             || !valid_text(&self.user, 255)
-            || self.password.is_empty()
             || self.password.as_bytes().contains(&0)
             || !valid_text(&self.database, 128)
             || self.max_connections == 0
@@ -137,7 +214,8 @@ impl MssqlConfig {
             || millis > i32::MAX as u128
             || match &self.tls {
                 MssqlTls::PinnedCertificate(path) => path.as_os_str().is_empty(),
-                MssqlTls::VerifyIdentity | MssqlTls::Insecure => false,
+                MssqlTls::PlaintextLoopbackOnly => !is_loopback_host(&self.host),
+                MssqlTls::VerifyIdentity | MssqlTls::Insecure | MssqlTls::Plaintext => false,
             }
         {
             return Err(invalid());
@@ -145,47 +223,53 @@ impl MssqlConfig {
         Ok(())
     }
 
-    fn connection_url(&self) -> Result<String, DbError> {
-        let mut url = Url::parse("mssql://localhost")
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        url.set_username(&self.user)
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        url.set_password(Some(self.password.as_str()))
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        url.set_host(Some(&self.host))
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        url.set_port(Some(self.port))
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        url.set_path(&format!("/{}", self.database));
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("encrypt", "required");
-            match &self.tls {
-                MssqlTls::VerifyIdentity => {}
-                MssqlTls::PinnedCertificate(path) => {
-                    let path = path
-                        .to_str()
-                        .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
-                    query.append_pair("server_certificate", path);
-                }
-                MssqlTls::Insecure => {
-                    query.append_pair("trust_certificate", "true");
-                }
+    async fn tiberius_config(&self) -> Result<Config, DbError> {
+        let mut cfg = Config::new();
+        let host = self
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host);
+        cfg.host(host);
+        cfg.port(self.port);
+        cfg.database(&self.database);
+        cfg.authentication(AuthMethod::sql_server(&self.user, self.password.as_str()));
+        cfg.application_name("neotales-dbapi-mssql");
+        cfg.handshake_timeout(Some(self.acquire_timeout));
+        match &self.tls {
+            MssqlTls::VerifyIdentity => {
+                cfg.encryption(EncryptionLevel::Required);
+                cfg.trust_webpki_roots();
             }
-            query.append_pair("application_name", "neotales-dbapi-mssql");
+            MssqlTls::PinnedCertificate(path) => {
+                cfg.encryption(EncryptionLevel::Required);
+                let path = path.clone();
+                let bytes = tokio::task::spawn_blocking(move || read_ca_bundle_bounded(&path))
+                    .await
+                    .map_err(|_| invalid())??;
+                cfg.trust_cert_ca_bundle(bytes);
+            }
+            MssqlTls::Insecure => {
+                cfg.encryption(EncryptionLevel::Required);
+                cfg.trust_cert();
+            }
+            MssqlTls::PlaintextLoopbackOnly | MssqlTls::Plaintext => {
+                cfg.encryption(EncryptionLevel::NotSupported);
+            }
         }
-        Ok(url.as_str().to_owned())
+        Ok(cfg)
     }
+}
 
-    fn connect_options(&self) -> Result<MssqlConnectOptions, DbError> {
-        let url = self.connection_url()?;
-        let mut options: MssqlConnectOptions = url
-            .parse()
-            .map_err(|_error| DbError::new(ErrorKind::InvalidArgument))?;
-        options.encryption(MssqlEncryption::Required);
-        options.connect_timeout(self.acquire_timeout);
-        Ok(options.disable_statement_logging())
-    }
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.eq_ignore_ascii_case("localhost")
+        || stripped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
 }
 
 impl fmt::Debug for MssqlConfig {
@@ -200,6 +284,7 @@ impl fmt::Debug for MssqlConfig {
             .field("tls", &self.tls)
             .field("max_connections", &self.max_connections)
             .field("acquire_timeout", &self.acquire_timeout)
+            .field("extended_types", &self.extended_types)
             .finish_non_exhaustive()
     }
 }
@@ -208,10 +293,182 @@ fn valid_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.as_bytes().contains(&0)
 }
 
+fn read_ca_bundle_bounded(path: &Path) -> Result<Vec<u8>, DbError> {
+    let file = std::fs::File::open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() > MAX_CA_FILE_BYTES {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CA_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CA_FILE_BYTES {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+struct MssqlManagedConn {
+    client: MssqlTcpClient,
+    alive: bool,
+    extended_types: bool,
+}
+
+impl MssqlManagedConn {
+    async fn run_simple(&mut self, sql: &str) -> Result<(), DbError> {
+        let res = async {
+            let mut stream = self.client.simple_query(sql).await.map_err(map_error)?;
+            while stream.try_next().await.map_err(map_error)?.is_some() {}
+            Ok(())
+        }
+        .with_subscriber(silence_dispatch())
+        .await;
+        if res.is_err() {
+            self.alive = false;
+        }
+        res
+    }
+
+    async fn query_one_i64_pair(&mut self, sql: &str) -> Result<(i64, i64), DbError> {
+        let res = async {
+            let mut stream = self.client.simple_query(sql).await.map_err(map_error)?;
+            let mut found = None;
+            while let Some(item) = stream.try_next().await.map_err(map_error)? {
+                if let QueryItem::Row(row) = item
+                    && found.is_none()
+                {
+                    let mut iter = row.into_iter();
+                    let first = iter
+                        .next()
+                        .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
+                    let second = iter
+                        .next()
+                        .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
+                    let a = decode_scalar_i64(&first)?;
+                    let b = decode_scalar_i64(&second)?;
+                    found = Some((a, b));
+                }
+            }
+            found.ok_or_else(|| DbError::new(ErrorKind::Missing))
+        }
+        .with_subscriber(silence_dispatch())
+        .await;
+        if res.is_err() {
+            self.alive = false;
+        }
+        res
+    }
+
+    async fn query_one_i64(&mut self, sql: &str) -> Result<i64, DbError> {
+        let res = async {
+            let mut stream = self.client.simple_query(sql).await.map_err(map_error)?;
+            let mut found = None;
+            while let Some(item) = stream.try_next().await.map_err(map_error)? {
+                if let QueryItem::Row(row) = item
+                    && found.is_none()
+                {
+                    let first = row
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
+                    found = Some(decode_scalar_i64(&first)?);
+                }
+            }
+            found.ok_or_else(|| DbError::new(ErrorKind::Missing))
+        }
+        .with_subscriber(silence_dispatch())
+        .await;
+        if res.is_err() {
+            self.alive = false;
+        }
+        res
+    }
+}
+
+impl ManagedConnection for MssqlManagedConn {
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    fn ping(&mut self) -> DbFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.query_one_i64("SELECT CAST(1 AS BIGINT)").await?;
+            Ok(())
+        })
+    }
+
+    fn reset(&mut self) -> DbFuture<'_, ()> {
+        Box::pin(async move {
+            if !self.alive {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+            self.run_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+                .await
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MssqlManager {
+    host: String,
+    port: u16,
+    tiberius_config: Arc<Config>,
+    connect_timeout: Duration,
+    extended_types: bool,
+}
+
+impl ConnectionManager for MssqlManager {
+    type Conn = MssqlManagedConn;
+
+    fn connect(&self) -> DbFuture<'_, Self::Conn> {
+        Box::pin(async move {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let host = self
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&self.host);
+            let port = self.port;
+            let deadline = tokio::time::Instant::now() + self.connect_timeout;
+            let cfg = Config::clone(&self.tiberius_config);
+            let client = Box::pin(
+                async {
+                    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
+                        .await
+                        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+                        .map_err(|err| {
+                            if err.kind() == std::io::ErrorKind::TimedOut {
+                                DbError::new(ErrorKind::Timeout)
+                            } else {
+                                DbError::new(ErrorKind::Connection)
+                            }
+                        })?;
+                    let _ = tcp.set_nodelay(true);
+                    Box::pin(tokio::time::timeout_at(
+                        deadline,
+                        Client::connect(cfg, tcp.compat_write()),
+                    ))
+                    .await
+                    .map_err(|_| DbError::new(ErrorKind::Timeout))?
+                    .map_err(map_error)
+                }
+                .with_subscriber(silence_dispatch()),
+            )
+            .await?;
+            Ok(MssqlManagedConn {
+                client,
+                alive: true,
+                extended_types: self.extended_types,
+            })
+        })
+    }
+}
+
 /// SQL Server pool implementing the driver-neutral [`neotales_dbapi`] traits.
 #[derive(Clone)]
 pub struct MssqlPoolProvider {
-    pool: MssqlPool,
+    pool: AsyncPool<MssqlManager>,
 }
 
 impl fmt::Debug for MssqlPoolProvider {
@@ -228,13 +485,30 @@ impl MssqlPoolProvider {
     /// elapses, or a sanitized `Connection` error.
     pub async fn connect(config: MssqlConfig) -> Result<Self, DbError> {
         config.validate()?;
-        let pool = MssqlPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(config.acquire_timeout)
-            .test_before_acquire(true)
-            .connect_with(config.connect_options()?)
-            .await
-            .map_err(map_error)?;
+        let tiberius_config = Arc::new(config.tiberius_config().await?);
+        let max = usize::try_from(config.max_connections).map_err(|_| invalid())?;
+        let pool_config = PoolConfig::new(max)
+            .connect_timeout(config.acquire_timeout)
+            .test_before_acquire(true);
+        pool_config.validate()?;
+        let manager = MssqlManager {
+            host: config.host,
+            port: config.port,
+            tiberius_config,
+            connect_timeout: config.acquire_timeout,
+            extended_types: config.extended_types,
+        };
+        let pool = AsyncPool::new(manager, pool_config)?;
+        // Establish and verify at least one physical connection eagerly.
+        let session = match MssqlSession::acquire(&pool).await {
+            Ok(session) => session,
+            Err(error) => {
+                pool.close();
+                let _ = pool.wait_for_cleanup().await;
+                return Err(error);
+            }
+        };
+        drop(session);
         Ok(Self { pool })
     }
 
@@ -259,13 +533,18 @@ impl MssqlPoolProvider {
         MssqlSession::acquire(&self.pool).await
     }
 
-    /// Closes the pool and waits for checked-out sessions to be dropped.
+    /// Closes the pool and waits for checked-out sessions and cleanup tasks to finish.
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.pool.close();
+        let _ = self.pool.wait_for_cleanup().await;
     }
 }
 
 impl Pool for MssqlPoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Mssql)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -280,36 +559,13 @@ impl Pool for MssqlPoolProvider {
             Ok(Box::new(MssqlSession::acquire(&self.pool).await?) as Box<dyn Session>)
         })
     }
-}
 
-/// Discards a checked-out connection if setup is cancelled before it completes.
-struct SetupGuard<'a> {
-    connection: &'a mut PoolConnection<Mssql>,
-    armed: bool,
-}
-
-impl<'a> SetupGuard<'a> {
-    fn new(connection: &'a mut PoolConnection<Mssql>) -> Self {
-        Self {
-            connection,
-            armed: true,
-        }
+    fn close(&self) {
+        self.pool.close();
     }
 
-    fn connection_mut(&mut self) -> &mut MssqlConnection {
-        self.connection
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SetupGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.connection.close_on_drop();
-        }
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        Box::pin(async move { self.pool.wait_for_cleanup().await })
     }
 }
 
@@ -320,7 +576,7 @@ impl Drop for SetupGuard<'_> {
 /// discard the physical connection. Caller SQL is still subject to the same restricted
 /// statement paths as the driver-neutral [`Session`] trait.
 pub struct MssqlSession {
-    connection: PoolConnection<Mssql>,
+    connection: Lease<MssqlManager>,
     interrupted: Arc<AtomicBool>,
     in_transaction: bool,
 }
@@ -332,50 +588,35 @@ impl fmt::Debug for MssqlSession {
 }
 
 impl MssqlSession {
-    async fn acquire(pool: &MssqlPool) -> Result<Self, DbError> {
-        let mut connection = pool.acquire().await.map_err(map_error)?;
-        let mut setup = SetupGuard::new(&mut connection);
-        // Standalone writes and transaction boundaries assume SQL Server's default autocommit
-        // mode. Establish it and read the session option bit back.
-        if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe("SET IMPLICIT_TRANSACTIONS OFF"))
-            .execute(setup.connection_mut())
-            .await
+    async fn acquire(pool: &AsyncPool<MssqlManager>) -> Result<Self, DbError> {
+        let mut connection = pool.acquire().await?;
         {
-            return Err(map_error(error));
+            let mut guard = connection.guard()?;
+            let conn = guard.conn_mut();
+            // Standalone writes and transaction boundaries assume SQL Server's default autocommit
+            // mode. Establish it and read the session option bit back.
+            conn.run_simple("SET IMPLICIT_TRANSACTIONS OFF").await?;
+            let options = conn
+                .query_one_i64("SELECT CAST(@@OPTIONS AS BIGINT)")
+                .await?;
+            if options & 2 != 0 {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            // A pooled session keeps its last isolation level. Reset to SQL Server's default and
+            // read it back so a caller cannot inherit another transaction's isolation.
+            conn.run_simple("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .await?;
+            let isolation = conn
+                .query_one_i64(
+                    "SELECT CAST(transaction_isolation_level AS BIGINT) \
+                     FROM sys.dm_exec_sessions WHERE session_id = @@SPID",
+                )
+                .await?;
+            if isolation != 2 {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            guard.finish(true);
         }
-        let options: i64 = match sqlx::query_scalar("SELECT CAST(@@OPTIONS AS BIGINT)")
-            .fetch_one(setup.connection_mut())
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => return Err(map_error(error)),
-        };
-        if options & 2 != 0 {
-            return Err(DbError::new(ErrorKind::Unsupported));
-        }
-        // A pooled session keeps its last isolation level. Reset to SQL Server's default and
-        // read it back so a caller cannot inherit another transaction's isolation.
-        if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        ))
-        .execute(setup.connection_mut())
-        .await
-        {
-            return Err(map_error(error));
-        }
-        let isolation: i64 = match sqlx::query_scalar(
-            "SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id = @@SPID",
-        )
-        .fetch_one(setup.connection_mut())
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => return Err(map_error(error)),
-        };
-        if isolation != 2 {
-            return Err(DbError::new(ErrorKind::Unsupported));
-        }
-        setup.disarm();
         Ok(Self {
             connection,
             interrupted: Arc::new(AtomicBool::new(false)),
@@ -384,8 +625,9 @@ impl MssqlSession {
     }
 
     fn ensure_live(&mut self) -> Result<(), DbError> {
-        if self.interrupted.load(Ordering::Acquire) {
-            self.connection.close_on_drop();
+        let alive = self.connection.conn().is_some_and(|conn| conn.alive);
+        if self.interrupted.load(Ordering::Acquire) || !alive {
+            self.connection.discard();
             Err(DbError::new(ErrorKind::Connection))
         } else {
             Ok(())
@@ -394,31 +636,34 @@ impl MssqlSession {
 
     fn invalidate(&mut self) {
         self.interrupted.store(true, Ordering::Release);
-        self.connection.close_on_drop();
+        self.connection.discard();
     }
 
     async fn reset_isolation(&mut self) -> Result<(), DbError> {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        ))
-        .execute(&mut *self.connection)
-        .await
-        .map_err(map_error)?;
-        Ok(())
+        let mut guard = self.connection.guard()?;
+        let res = guard
+            .conn_mut()
+            .run_simple("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await;
+        if res.is_ok() {
+            guard.finish(true);
+        }
+        res
     }
 
     // A successful TDS completion alone does not prove BEGIN/COMMIT ran: for example,
     // SET NOEXEC can suppress execution. An absent response or unexpected state is fatal.
     async fn verify_transaction_state(&mut self, expected: i64) -> Result<(), DbError> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(
-            "SELECT CAST(@@TRANCOUNT AS BIGINT), CAST(XACT_STATE() AS BIGINT)",
-        ))
-        .fetch_one(&mut *self.connection)
-        .await
-        .map_err(map_error)?;
-        let count: i64 = row.try_get(0).map_err(map_error)?;
-        let state: i64 = row.try_get(1).map_err(map_error)?;
+        let mut guard = self.connection.guard()?;
+        let res = guard
+            .conn_mut()
+            .query_one_i64_pair("SELECT CAST(@@TRANCOUNT AS BIGINT), CAST(XACT_STATE() AS BIGINT)")
+            .await;
+        let Ok((count, state)) = res else {
+            return Err(DbError::new(ErrorKind::Connection));
+        };
         if count == expected && state == expected {
+            guard.finish(true);
             Ok(())
         } else {
             Err(DbError::new(ErrorKind::Connection))
@@ -431,7 +676,12 @@ impl MssqlSession {
         parameters: &[Parameter],
         budget: Option<Duration>,
     ) -> Result<u64, DbError> {
-        let future = bind_query!(sql, parameters).execute(&mut *self.connection);
+        let query = build_tiberius_query(sql, parameters)?;
+        let mut guard = self.connection.guard()?;
+        let conn = guard.conn_mut();
+        let future = query
+            .execute(&mut conn.client)
+            .with_subscriber(silence_dispatch());
         let result = match budget {
             None => future.await.map_err(map_write_error),
             Some(duration) => match tokio::time::timeout(duration, future).await {
@@ -439,7 +689,16 @@ impl MssqlSession {
                 Err(_) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
             },
         };
-        result.map(|done| done.rows_affected())
+        match result {
+            Ok(done) => {
+                guard.finish(true);
+                Ok(done.total())
+            }
+            Err(err) => {
+                conn.alive = false;
+                Err(err)
+            }
+        }
     }
 
     async fn fetch_inner(
@@ -448,73 +707,84 @@ impl MssqlSession {
         parameters: &[Parameter],
         limit: RowLimit,
     ) -> Result<Vec<Vec<Row>>, DbError> {
-        let query = bind_query!(sql, parameters);
-        let mut stream = self.connection.fetch_events(query);
-        let mut result: Vec<Vec<Row>> = Vec::new();
-        let mut rows = 0usize;
-        let mut bytes = 0usize;
-        let mut deferred_error = None;
-        loop {
-            let row = match stream.try_next().await {
-                Ok(Some(MssqlResultEvent::ResultSetStart(_))) => {
-                    if deferred_error.is_some() {
-                        continue;
+        let query = build_tiberius_query(sql, parameters)?;
+        let mut guard = self.connection.guard()?;
+        let conn = guard.conn_mut();
+        let extended = conn.extended_types;
+        let res: Result<Vec<Vec<Row>>, DbError> = async {
+            let mut stream = query
+                .query(&mut conn.client)
+                .await
+                .map_err(map_write_error)?;
+            let mut collector = BoundedRowCollector::new(limit);
+            let mut current_result_idx: Option<usize> = None;
+            let mut shared_names: Option<Arc<[Arc<str>]>> = None;
+            let mut deferred_error: Option<DbError> = None;
+
+            while let Some(item) = stream.try_next().await.map_err(map_write_error)? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        if deferred_error.is_some() {
+                            continue;
+                        }
+                        if current_result_idx != Some(meta.result_index()) {
+                            current_result_idx = Some(meta.result_index());
+                            shared_names = None;
+                            if let Err(err) = collector.begin_set() {
+                                if err.kind() == ErrorKind::Overflow {
+                                    return Err(err);
+                                }
+                                deferred_error = Some(err);
+                            }
+                        }
                     }
-                    if result.len() == limit.max_sets() {
-                        deferred_error = Some(overflow());
-                    } else {
-                        result.push(Vec::new());
+                    QueryItem::Row(tds_row) => {
+                        if deferred_error.is_some() {
+                            continue;
+                        }
+                        let decoded = decode_tiberius_row(
+                            tds_row,
+                            limit.max_columns(),
+                            &mut shared_names,
+                            extended,
+                        );
+                        match decoded {
+                            Ok(row) => {
+                                if let Err(err) = collector.push_row(row) {
+                                    if err.kind() == ErrorKind::Overflow {
+                                        return Err(err);
+                                    }
+                                    deferred_error = Some(err);
+                                }
+                            }
+                            Err(err) => {
+                                if err.kind() == ErrorKind::Overflow {
+                                    return Err(err);
+                                }
+                                deferred_error = Some(err);
+                            }
+                        }
                     }
-                    continue;
                 }
-                Ok(Some(MssqlResultEvent::ResultSetEnd | MssqlResultEvent::NonRow { .. })) => {
-                    continue;
-                }
-                Ok(Some(MssqlResultEvent::Row(row))) => row,
-                Ok(None) => break,
-                Err(error) => return Err(map_write_error(error)),
-            };
-            if deferred_error.is_some() {
-                continue;
             }
-            if rows == limit.rows() {
-                deferred_error = Some(overflow());
-                continue;
+            drop(stream);
+            if let Some(err) = deferred_error {
+                return Err(err);
             }
-            let decoded = (|| {
-                let mut cells = Vec::with_capacity(row.len());
-                for (index, column) in row.columns().iter().enumerate() {
-                    let name = column.name().to_owned();
-                    bytes = bytes.checked_add(name.len()).ok_or_else(overflow)?;
-                    let remaining = limit.bytes().saturating_sub(bytes);
-                    let value = decode(&row, index, remaining)?;
-                    bytes = bytes
-                        .checked_add(value_bytes(&value))
-                        .ok_or_else(overflow)?;
-                    if bytes > limit.bytes() {
-                        return Err(overflow());
-                    }
-                    cells.push((name, value));
-                }
-                Row::new(cells)
-            })();
-            let row = match decoded {
-                Ok(row) => row,
-                Err(error) => {
-                    deferred_error = Some(error);
-                    continue;
-                }
-            };
-            let Some(set) = result.last_mut() else {
-                return Err(DbError::new(ErrorKind::Connection));
-            };
-            set.push(row);
-            rows += 1;
+            Ok(collector.into_sets())
         }
-        drop(stream);
-        match deferred_error {
-            Some(error) => Err(error),
-            None => Ok(result),
+        .with_subscriber(silence_dispatch())
+        .await;
+
+        match res {
+            Ok(sets) => {
+                guard.finish(true);
+                Ok(sets)
+            }
+            Err(err) => {
+                conn.alive = false;
+                Err(err)
+            }
         }
     }
 
@@ -523,13 +793,30 @@ impl MssqlSession {
         sql: &str,
         budget: Option<Duration>,
     ) -> Result<(), DbError> {
-        let future = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *self.connection);
-        match budget {
-            None => future.await.map(|_| ()).map_err(map_write_error),
+        let mut guard = self.connection.guard()?;
+        let conn = guard.conn_mut();
+        let future = async {
+            let mut stream = conn.client.simple_query(sql).await?;
+            while stream.try_next().await?.is_some() {}
+            Ok::<(), tiberius::error::Error>(())
+        }
+        .with_subscriber(silence_dispatch());
+        let res = match budget {
+            None => future.await.map_err(map_write_error),
             Some(duration) => match tokio::time::timeout(duration, future).await {
-                Ok(result) => result.map(|_| ()).map_err(map_write_error),
-                Err(_) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+                Ok(result) => result.map_err(map_write_error),
+                Err(_) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
             },
+        };
+        match res {
+            Ok(()) => {
+                guard.finish(true);
+                Ok(())
+            }
+            Err(err) => {
+                conn.alive = false;
+                Err(err)
+            }
         }
     }
 
@@ -544,15 +831,14 @@ impl MssqlSession {
             Some(IsolationLevel::ReadCommitted) | None => "READ COMMITTED",
             Some(IsolationLevel::ReadUncommitted) => "READ UNCOMMITTED",
         };
-        let sql = format!("SET TRANSACTION ISOLATION LEVEL {level}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(&mut *self.connection)
-            .await
-            .map_err(map_error)?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe("BEGIN TRANSACTION"))
-            .execute(&mut *self.connection)
-            .await
-            .map_err(map_error)?;
+        let iso_sql = format!("SET TRANSACTION ISOLATION LEVEL {level}");
+        {
+            let mut guard = self.connection.guard()?;
+            let conn = guard.conn_mut();
+            conn.run_simple(&iso_sql).await?;
+            conn.run_simple("BEGIN TRANSACTION").await?;
+            guard.finish(true);
+        }
         self.verify_transaction_state(1).await?;
         self.in_transaction = true;
         Ok(())
@@ -565,19 +851,6 @@ impl MssqlSession {
     /// `@LockOwner = 'Transaction'`. It is released by the server when the transaction
     /// commits, rolls back, or its connection is closed; it is never session-owned and
     /// therefore cannot outlive transaction closure or leak through the pool.
-    ///
-    /// `resource` must be nonempty, at most 255 UTF-16 code units, and free of NUL.
-    /// `timeout` must be a positive integral number of milliseconds no greater than
-    /// `i32::MAX` and bounds the server-side wait. The procedure return status is
-    /// decoded: `0`/`1` granted, `-1` `Timeout`, `-2` `Cancelled`, `-3` `Busy`,
-    /// `-999` `InvalidArgument`, and any other value `Unsupported`. On a negative
-    /// status the transaction is rolled back before the session is reused.
-    /// Cancellation during begin or lock acquisition discards the physical connection.
-    ///
-    /// The returned transaction is an ordinary [`Transaction`]; callers remain bound by
-    /// the restricted session statements and must acquire the same lock before
-    /// inspecting shared state. The lock call is provider-owned constant SQL with the
-    /// resource and timeout sent as native RPC parameters; no caller SQL is accepted.
     ///
     /// # Errors
     /// Returns `InvalidArgument` for an invalid resource or timeout, `Unsupported` for a
@@ -623,19 +896,54 @@ impl MssqlSession {
     }
 
     async fn acquire_app_lock(&mut self, resource: &str, timeout_ms: i32) -> Result<(), DbError> {
-        let status = self
-            .connection
-            .acquire_application_lock(resource, timeout_ms)
-            .await
-            .map_err(map_error)?;
+        let mut guard = self.connection.guard()?;
+        let conn = guard.conn_mut();
+        let status = async {
+            let mut query = Query::new(
+                "DECLARE @rc INT; \
+                 EXEC @rc = sys.sp_getapplock \
+                     @Resource = @P1, \
+                     @LockMode = N'Exclusive', \
+                     @LockOwner = N'Transaction', \
+                     @LockTimeout = @P2, \
+                     @DbPrincipal = N'public'; \
+                 SELECT CAST(@rc AS INT);",
+            );
+            query.bind(resource);
+            query.bind(timeout_ms);
+            let mut stream = query.query(&mut conn.client).await.map_err(map_error)?;
+            let mut code = None;
+            while let Some(item) = stream.try_next().await.map_err(map_error)? {
+                if let QueryItem::Row(row) = item
+                    && code.is_none()
+                {
+                    let val = row
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+                    let n = decode_scalar_i64(&val)?;
+                    code = Some(i32::try_from(n).map_err(|_| DbError::new(ErrorKind::Decode))?);
+                }
+            }
+            code.ok_or_else(|| DbError::new(ErrorKind::Decode))
+        }
+        .with_subscriber(silence_dispatch())
+        .await?;
+        guard.finish(true);
         app_lock_status(status)
     }
 
     async fn abort_transaction(&mut self) {
-        let rolled_back = sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK TRANSACTION"))
-            .execute(&mut *self.connection)
-            .await
-            .is_ok();
+        let rolled_back = match self.connection.guard() {
+            Ok(mut guard) => {
+                let res = guard.conn_mut().run_simple("ROLLBACK TRANSACTION").await;
+                if res.is_ok() {
+                    guard.finish(true);
+                }
+                res.is_ok()
+            }
+            Err(_) => false,
+        };
         self.in_transaction = false;
         if !rolled_back
             || self.verify_transaction_state(0).await.is_err()
@@ -687,12 +995,16 @@ fn valid_app_lock_resource(resource: &str) -> bool {
 impl Drop for MssqlSession {
     fn drop(&mut self) {
         if self.in_transaction || self.interrupted.load(Ordering::Acquire) {
-            self.connection.close_on_drop();
+            self.connection.discard();
         }
     }
 }
 
 impl Session for MssqlSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Mssql)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -701,16 +1013,16 @@ impl Session for MssqlSession {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
-            check_arity(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::Mssql)?;
+            let scan = scan_sql(&resolved_sql)?;
+            check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
-            check_batch_start(sql, &scan)?;
-            check_single_write(sql)?;
+            check_batch_start(&resolved_sql, &scan)?;
+            check_single_write(&resolved_sql)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
-            match self.execute_inner(sql, parameters, budget).await {
+            match self.execute_inner(&resolved_sql, &parameters, budget).await {
                 Ok(rows) => {
                     flight.disarm();
                     Ok(rows)
@@ -731,20 +1043,23 @@ impl Session for MssqlSession {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
-            check_arity(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::Mssql)?;
+            let scan = scan_sql(&resolved_sql)?;
+            check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
             check_no_caller_set(&scan)?;
-            check_batch_start(sql, &scan)?;
+            check_batch_start(&resolved_sql, &scan)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
             let result = match budget {
-                None => self.fetch_inner(sql, parameters, limit).await,
+                None => self.fetch_inner(&resolved_sql, &parameters, limit).await,
                 Some(duration) => {
-                    match tokio::time::timeout(duration, self.fetch_inner(sql, parameters, limit))
-                        .await
+                    match tokio::time::timeout(
+                        duration,
+                        self.fetch_inner(&resolved_sql, &parameters, limit),
+                    )
+                    .await
                     {
                         Ok(result) => result,
                         Err(_) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
@@ -817,6 +1132,10 @@ struct MssqlTransaction<'session> {
 }
 
 impl<'session> Transaction<'session> for MssqlTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Mssql)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -825,16 +1144,19 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
-            check_arity(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::Mssql)?;
+            let scan = scan_sql(&resolved_sql)?;
+            check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
-            check_batch_start(sql, &scan)?;
-            check_single_write(sql)?;
+            check_batch_start(&resolved_sql, &scan)?;
+            check_single_write(&resolved_sql)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
-            let result = self.session.execute_inner(sql, parameters, budget).await;
+            let result = self
+                .session
+                .execute_inner(&resolved_sql, &parameters, budget)
+                .await;
             match result {
                 Ok(rows) => {
                     flight.disarm();
@@ -856,21 +1178,25 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
-            check_arity(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::Mssql)?;
+            let scan = scan_sql(&resolved_sql)?;
+            check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
             check_no_caller_set(&scan)?;
-            check_batch_start(sql, &scan)?;
+            check_batch_start(&resolved_sql, &scan)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = match budget {
-                None => self.session.fetch_inner(sql, parameters, limit).await,
+                None => {
+                    self.session
+                        .fetch_inner(&resolved_sql, &parameters, limit)
+                        .await
+                }
                 Some(duration) => {
                     match tokio::time::timeout(
                         duration,
-                        self.session.fetch_inner(sql, parameters, limit),
+                        self.session.fetch_inner(&resolved_sql, &parameters, limit),
                     )
                     .await
                     {
@@ -931,9 +1257,16 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
                 this.done = true;
                 return Err(DbError::new(ErrorKind::CommitOutcomeUnknown));
             }
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe("COMMIT TRANSACTION"))
-                .execute(&mut *this.session.connection)
-                .await;
+            let result = match this.session.connection.guard() {
+                Ok(mut guard) => {
+                    let res = guard.conn_mut().run_simple("COMMIT TRANSACTION").await;
+                    if res.is_ok() {
+                        guard.finish(true);
+                    }
+                    res
+                }
+                Err(err) => Err(err),
+            };
             this.session.in_transaction = false;
             this.done = true;
             if result.is_err() || this.session.verify_transaction_state(0).await.is_err() {
@@ -956,9 +1289,16 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
                 return Err(error);
             }
             let flight = Flight::new(&this.session.interrupted);
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK TRANSACTION"))
-                .execute(&mut *this.session.connection)
-                .await;
+            let result = match this.session.connection.guard() {
+                Ok(mut guard) => {
+                    let res = guard.conn_mut().run_simple("ROLLBACK TRANSACTION").await;
+                    if res.is_ok() {
+                        guard.finish(true);
+                    }
+                    res
+                }
+                Err(err) => Err(err),
+            };
             this.session.in_transaction = false;
             this.done = true;
             if result.is_err() || this.session.verify_transaction_state(0).await.is_err() {
@@ -972,6 +1312,61 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
             flight.disarm();
             Ok(())
         })
+    }
+
+    fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (sql, _, _) = savepoint_statements(Dialect::Mssql, &ident)?;
+            self.run_savepoint_sql(&sql).await
+        })
+    }
+
+    fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let _ = savepoint_statements(Dialect::Mssql, &ident)?;
+            self.session.ensure_live()
+        })
+    }
+
+    fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (_, _, rollback_sql) = savepoint_statements(Dialect::Mssql, &ident)?;
+            self.run_savepoint_sql(&rollback_sql).await
+        })
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
+    }
+}
+
+impl MssqlTransaction<'_> {
+    async fn run_savepoint_sql(&mut self, sql: &str) -> Result<(), DbError> {
+        self.session.ensure_live()?;
+        let flight = Flight::new(&self.session.interrupted);
+        let result = match self.session.connection.guard() {
+            Ok(mut guard) => {
+                let res = guard.conn_mut().run_simple(sql).await;
+                if res.is_ok() {
+                    guard.finish(true);
+                }
+                res
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => {
+                flight.disarm();
+                Ok(())
+            }
+            Err(err) => {
+                self.session.invalidate();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1051,11 +1446,8 @@ struct Scan {
     tokens: Vec<String>,
 }
 
-/// Conservatively scans T-SQL statement boundaries and `?` positional markers.
-///
-/// SQL Server has no backslash escapes by default; single and double quotes and brackets are
-/// escaped by doubling. Block comments nest. This is not a SQL parser.
-#[allow(clippy::too_many_lines)] // One state machine keeps boundary handling auditable.
+/// Conservatively scans T-SQL statement boundaries.
+#[allow(clippy::too_many_lines)]
 fn scan_sql(sql: &str) -> Result<Scan, DbError> {
     if sql.as_bytes().contains(&0) {
         return Err(invalid());
@@ -1216,9 +1608,6 @@ fn scan_sql(sql: &str) -> Result<Scan, DbError> {
     Ok(Scan { statements, tokens })
 }
 
-// SQL Server permits the first statement of a batch to be a procedure invocation without EXEC.
-// Reject unrecognized leading forms (including quoted identifiers), rather than treating them
-// as harmless expressions. This is not a full SQL grammar or a security sandbox.
 fn check_batch_start(sql: &str, scan: &Scan) -> Result<(), DbError> {
     let Some(statement) = scan.statements.first() else {
         return Err(invalid());
@@ -1264,136 +1653,49 @@ fn check_statement_start(sql: &str, start: usize) -> Result<(), DbError> {
     }
 }
 
-// This deliberately accepts only a complete, simple INSERT VALUES grammar. A separate complete
-// UPDATE grammar is accepted by `check_single_write`. There is no attempt to guess T-SQL statement
-// boundaries from semicolons. Broader forms use trusted script/fetch.
-#[allow(clippy::too_many_lines)] // Keep the complete accepted grammar together for audit.
 fn check_single_insert(sql: &str) -> Result<(), DbError> {
-    let unsupported = || DbError::new(ErrorKind::Unsupported);
-    let mut tokens = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@') {
-            let start = i;
-            while bytes
-                .get(i)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@'))
-            {
-                i += 1;
-            }
-            tokens.push(&sql[start..i]);
-        } else if matches!(bytes[i], b'.' | b'(' | b')' | b',' | b';') {
-            tokens.push(&sql[i..=i]);
-            i += 1;
-        } else {
-            return Err(unsupported());
-        }
-    }
-    let mut p = 0usize;
-    {
-        let mut take = |expected: &str| {
-            if tokens
-                .get(p)
-                .is_some_and(|token| token.eq_ignore_ascii_case(expected))
-            {
-                p += 1;
-                true
-            } else {
-                false
-            }
-        };
-        if !take("INSERT") || !take("INTO") {
-            return Err(unsupported());
-        }
-    }
-    let is_ident = |s: &str| {
-        s.as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-    if !tokens.get(p).is_some_and(|s| is_ident(s)) {
+    let tokens = restricted_tokens(sql)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if !parser.take_word("insert") || !parser.take_word("into") {
         return Err(unsupported());
     }
-    p += 1;
-    if tokens.get(p) == Some(&".") {
-        p += 1;
-        if !tokens.get(p).is_some_and(|s| is_ident(s)) {
+    parser.object()?;
+    if parser.take(RestrictedToken::Open) {
+        parser.identifier()?;
+        while parser.take(RestrictedToken::Comma) {
+            parser.identifier()?;
+        }
+        parser.expect(RestrictedToken::Close)?;
+    }
+    if parser.take_word("default") {
+        if !parser.take_word("values") {
             return Err(unsupported());
         }
-        p += 1;
-    }
-    if tokens.get(p) == Some(&"(") {
-        p += 1;
+    } else {
+        if !parser.take_word("values") {
+            return Err(unsupported());
+        }
         loop {
-            if !tokens.get(p).is_some_and(|s| is_ident(s)) {
-                return Err(unsupported());
+            parser.expect(RestrictedToken::Open)?;
+            parser.value()?;
+            while parser.take(RestrictedToken::Comma) {
+                parser.value()?;
             }
-            p += 1;
-            if tokens.get(p) != Some(&",") {
+            parser.expect(RestrictedToken::Close)?;
+            if !parser.take(RestrictedToken::Comma) {
                 break;
             }
-            p += 1;
         }
-        if tokens.get(p) != Some(&")") {
-            return Err(unsupported());
-        }
-        p += 1;
     }
-    if !tokens
-        .get(p)
-        .is_some_and(|t| t.eq_ignore_ascii_case("VALUES"))
-    {
-        return Err(unsupported());
-    }
-    p += 1;
-    if tokens.get(p) != Some(&"(") {
-        return Err(unsupported());
-    }
-    p += 1;
-    loop {
-        let value = tokens.get(p).ok_or_else(unsupported)?;
-        let is_integer = value.bytes().all(|b| b.is_ascii_digit());
-        let is_parameter = value.len() > 2
-            && value[..2].eq_ignore_ascii_case("@P")
-            && value[2..].bytes().all(|b| b.is_ascii_digit());
-        if !is_integer && !is_parameter {
-            return Err(unsupported());
-        }
-        p += 1;
-        if tokens.get(p) != Some(&",") {
-            break;
-        }
-        p += 1;
-    }
-    if tokens.get(p) != Some(&")") {
-        return Err(unsupported());
-    }
-    p += 1;
-    if tokens.get(p) == Some(&";") {
-        p += 1;
-    }
-    if p == tokens.len() {
-        Ok(())
-    } else {
-        Err(unsupported())
-    }
+    parser.finish_statement()
 }
 
 fn unsupported() -> DbError {
     DbError::new(ErrorKind::Unsupported)
 }
 
-/// Maximum nesting accepted in an `UPDATE` predicate.
 const MAX_PREDICATE_DEPTH: usize = 16;
 
-/// Tokens accepted by the restricted single-statement grammar.
-///
-/// Identifiers, literals, and comments are lexed here; operators and quoted forms that can start
-/// a new T-SQL statement are not. The grammar has no subquery, function-call, or batch form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RestrictedToken<'a> {
     Word(&'a str),
@@ -1413,10 +1715,15 @@ enum RestrictedToken<'a> {
     GreaterEqual,
     Plus,
     Minus,
+    Star,
+    Slash,
+    Percent,
+    Ampersand,
+    Pipe,
+    Caret,
 }
 
-/// Lexes one full restricted statement, skipping whitespace and nested T-SQL comments.
-#[allow(clippy::too_many_lines)] // One lexer keeps quoting and comment handling auditable.
+#[allow(clippy::too_many_lines)]
 fn restricted_tokens(sql: &str) -> Result<Vec<RestrictedToken<'_>>, DbError> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
@@ -1508,6 +1815,30 @@ fn restricted_tokens(sql: &str) -> Result<Vec<RestrictedToken<'_>>, DbError> {
                 tokens.push(RestrictedToken::Minus);
                 index += 1;
             }
+            b'*' => {
+                tokens.push(RestrictedToken::Star);
+                index += 1;
+            }
+            b'/' => {
+                tokens.push(RestrictedToken::Slash);
+                index += 1;
+            }
+            b'%' => {
+                tokens.push(RestrictedToken::Percent);
+                index += 1;
+            }
+            b'&' => {
+                tokens.push(RestrictedToken::Ampersand);
+                index += 1;
+            }
+            b'|' => {
+                tokens.push(RestrictedToken::Pipe);
+                index += 1;
+            }
+            b'^' => {
+                tokens.push(RestrictedToken::Caret);
+                index += 1;
+            }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let start = index;
                 while bytes
@@ -1555,7 +1886,6 @@ fn skip_comment(bytes: &[u8], mut index: usize) -> Result<usize, DbError> {
     Err(invalid())
 }
 
-// SQL Server escapes a closing quote or bracket by doubling it.
 fn skip_delimited(bytes: &[u8], mut index: usize, close: u8) -> Result<usize, DbError> {
     index += 1;
     while index < bytes.len() {
@@ -1585,13 +1915,13 @@ fn is_identifier_word(word: &str) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
 }
 
-struct RestrictedUpdate<'a> {
+struct RestrictedParser<'a> {
     tokens: &'a [RestrictedToken<'a>],
     position: usize,
     depth: usize,
 }
 
-impl<'a> RestrictedUpdate<'a> {
+impl<'a> RestrictedParser<'a> {
     fn new(tokens: &'a [RestrictedToken<'a>]) -> Self {
         Self {
             tokens,
@@ -1684,7 +2014,11 @@ impl<'a> RestrictedUpdate<'a> {
                 Ok(())
             }
             Some(RestrictedToken::Word(word)) => {
-                if word.eq_ignore_ascii_case("null") {
+                if word.eq_ignore_ascii_case("null")
+                    || word.eq_ignore_ascii_case("true")
+                    || word.eq_ignore_ascii_case("false")
+                    || word.eq_ignore_ascii_case("default")
+                {
                     self.advance();
                     Ok(())
                 } else if word.eq_ignore_ascii_case("n")
@@ -1700,6 +2034,37 @@ impl<'a> RestrictedUpdate<'a> {
                 }
             }
             _ => Err(unsupported()),
+        }
+    }
+
+    fn operand(&mut self) -> Result<(), DbError> {
+        if let Some(RestrictedToken::Word(word)) = self.peek()
+            && word.eq_ignore_ascii_case("lower")
+            && self.tokens.get(self.position + 1) == Some(&RestrictedToken::Open)
+        {
+            self.position += 2;
+            self.value()?;
+            self.expect(RestrictedToken::Close)?;
+            return Ok(());
+        }
+        match self.peek() {
+            Some(
+                RestrictedToken::Plus
+                | RestrictedToken::Minus
+                | RestrictedToken::Integer
+                | RestrictedToken::Text,
+            ) => self.value(),
+            Some(RestrictedToken::Word(word))
+                if word.eq_ignore_ascii_case("null")
+                    || word.eq_ignore_ascii_case("true")
+                    || word.eq_ignore_ascii_case("false")
+                    || (word.eq_ignore_ascii_case("n")
+                        && self.tokens.get(self.position + 1) == Some(&RestrictedToken::Text))
+                    || is_parameter(word) =>
+            {
+                self.value()
+            }
+            _ => self.column(),
         }
     }
 
@@ -1724,6 +2089,15 @@ impl<'a> RestrictedUpdate<'a> {
     }
 
     fn primary(&mut self) -> Result<(), DbError> {
+        if self.take_word("not") {
+            self.depth += 1;
+            if self.depth > MAX_PREDICATE_DEPTH {
+                return Err(unsupported());
+            }
+            self.primary()?;
+            self.depth -= 1;
+            return Ok(());
+        }
         if self.take(RestrictedToken::Open) {
             self.depth += 1;
             if self.depth > MAX_PREDICATE_DEPTH {
@@ -1739,38 +2113,70 @@ impl<'a> RestrictedUpdate<'a> {
     }
 
     fn condition(&mut self) -> Result<(), DbError> {
-        self.column()?;
+        self.operand()?;
         if self.take_word("is") {
             let _ = self.take_word("not");
-            if self.take_word("null") {
+            return if self.take_word("null") {
                 Ok(())
             } else {
                 Err(unsupported())
+            };
+        }
+        let negated = self.take_word("not");
+        if self.take_word("in") {
+            self.expect(RestrictedToken::Open)?;
+            self.value()?;
+            while self.take(RestrictedToken::Comma) {
+                self.value()?;
             }
+            return self.expect(RestrictedToken::Close);
+        }
+        if self.take_word("between") {
+            self.value()?;
+            if !self.take_word("and") {
+                return Err(unsupported());
+            }
+            return self.value();
+        }
+        if self.take_word("like") {
+            self.operand()?;
+            if self.take_word("escape") {
+                self.value()?;
+            }
+            return Ok(());
+        }
+        if negated {
+            return Err(unsupported());
+        }
+        match self.peek() {
+            Some(
+                RestrictedToken::Equal
+                | RestrictedToken::NotEqual
+                | RestrictedToken::Less
+                | RestrictedToken::LessEqual
+                | RestrictedToken::Greater
+                | RestrictedToken::GreaterEqual,
+            ) => {
+                self.advance();
+                self.value()
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn finish_statement(&mut self) -> Result<(), DbError> {
+        let _ = self.take(RestrictedToken::Semicolon);
+        if self.position == self.tokens.len() {
+            Ok(())
         } else {
-            match self.peek() {
-                Some(
-                    RestrictedToken::Equal
-                    | RestrictedToken::NotEqual
-                    | RestrictedToken::Less
-                    | RestrictedToken::LessEqual
-                    | RestrictedToken::Greater
-                    | RestrictedToken::GreaterEqual,
-                ) => {
-                    self.advance();
-                    self.value()
-                }
-                _ => Err(unsupported()),
-            }
+            Err(unsupported())
         }
     }
 }
 
-/// Accepts exactly one complete `UPDATE object SET column = value, ... [WHERE predicate] [;]`
-/// statement and rejects trailing tokens, functions, subqueries, and omitted batches.
 fn check_single_update(sql: &str) -> Result<(), DbError> {
     let tokens = restricted_tokens(sql)?;
-    let mut parser = RestrictedUpdate::new(&tokens);
+    let mut parser = RestrictedParser::new(&tokens);
     if !parser.take_word("update") {
         return Err(unsupported());
     }
@@ -1789,30 +2195,243 @@ fn check_single_update(sql: &str) -> Result<(), DbError> {
     if parser.take_word("where") {
         parser.predicate()?;
     }
-    let _ = parser.take(RestrictedToken::Semicolon);
-    if parser.position == tokens.len() {
+    parser.finish_statement()
+}
+
+fn check_single_delete(sql: &str) -> Result<(), DbError> {
+    let tokens = restricted_tokens(sql)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if !parser.take_word("delete") {
+        return Err(unsupported());
+    }
+    let _ = parser.take_word("from");
+    parser.object()?;
+    if parser.take_word("where") {
+        parser.predicate()?;
+    }
+    parser.finish_statement()
+}
+
+fn is_forbidden_ddl_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "exec"
+            | "execute"
+            | "waitfor"
+            | "openrowset"
+            | "opendatasource"
+            | "shutdown"
+            | "reconfigure"
+            | "go"
+            | "select"
+            | "insert"
+            | "into"
+            | "merge"
+            | "declare"
+            | "begin"
+            | "commit"
+            | "rollback"
+    ) || lower.starts_with("xp_")
+        || lower.starts_with("sp_")
+}
+
+fn check_ddl_tokens_safe(tokens: &[RestrictedToken<'_>]) -> Result<(), DbError> {
+    let mut depth = 0usize;
+    for (idx, token) in tokens.iter().enumerate() {
+        match token {
+            RestrictedToken::Semicolon => {
+                if idx + 1 != tokens.len() {
+                    return Err(unsupported());
+                }
+            }
+            RestrictedToken::Open => {
+                depth += 1;
+                if depth > MAX_PREDICATE_DEPTH {
+                    return Err(unsupported());
+                }
+            }
+            RestrictedToken::Close => {
+                depth = depth.checked_sub(1).ok_or_else(unsupported)?;
+            }
+            RestrictedToken::Word(w) if is_forbidden_ddl_word(w) => {
+                return Err(unsupported());
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
         Ok(())
     } else {
         Err(unsupported())
     }
 }
 
-/// Accepts the two restricted single-statement write forms: `INSERT ... VALUES` and `UPDATE`.
+fn scan_ddl_balanced_body(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    parser.expect(RestrictedToken::Open)?;
+    let mut depth = 1usize;
+    while depth > 0 {
+        match parser.peek() {
+            Some(RestrictedToken::Open) => {
+                depth += 1;
+                parser.advance();
+            }
+            Some(RestrictedToken::Close) => {
+                depth -= 1;
+                parser.advance();
+            }
+            Some(RestrictedToken::Word(w))
+                if w.eq_ignore_ascii_case("create")
+                    || w.eq_ignore_ascii_case("drop")
+                    || w.eq_ignore_ascii_case("truncate")
+                    || w.eq_ignore_ascii_case("alter") =>
+            {
+                return Err(unsupported());
+            }
+            Some(_) => parser.advance(),
+            None => return Err(unsupported()),
+        }
+    }
+    Ok(())
+}
+
+fn check_create_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    if parser.take_word("schema") {
+        parser.identifier()?;
+        if parser.take_word("authorization") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    if parser.take_word("table") {
+        parser.object()?;
+        scan_ddl_balanced_body(parser)?;
+        if parser.take_word("on") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    let _ = parser.take_word("unique");
+    if parser.take_word("index") {
+        parser.identifier()?;
+        if !parser.take_word("on") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+        parser.expect(RestrictedToken::Open)?;
+        loop {
+            parser.identifier()?;
+            let _ = parser.take_word("asc") || parser.take_word("desc");
+            if !parser.take(RestrictedToken::Comma) {
+                break;
+            }
+        }
+        parser.expect(RestrictedToken::Close)?;
+        if parser.take_word("where") {
+            parser.predicate()?;
+        }
+        if parser.take_word("on") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    Err(unsupported())
+}
+
+fn check_drop_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    let is_index = parser.take_word("index");
+    if !is_index
+        && !parser.take_word("table")
+        && !parser.take_word("schema")
+        && !parser.take_word("view")
+    {
+        return Err(unsupported());
+    }
+    if parser.take_word("if") && !parser.take_word("exists") {
+        return Err(unsupported());
+    }
+    if is_index {
+        parser.identifier()?;
+        if !parser.take_word("on") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+    } else {
+        parser.object()?;
+    }
+    parser.finish_statement()
+}
+
+fn check_alter_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    if !parser.take_word("table") {
+        return Err(unsupported());
+    }
+    parser.object()?;
+    let valid_action = parser.take_word("add")
+        || parser.take_word("alter")
+        || parser.take_word("drop")
+        || parser.take_word("check")
+        || parser.take_word("nocheck")
+        || parser.take_word("enable")
+        || parser.take_word("disable");
+    if !valid_action {
+        return Err(unsupported());
+    }
+    while let Some(tok) = parser.peek() {
+        if tok == RestrictedToken::Semicolon {
+            break;
+        }
+        if let RestrictedToken::Word(w) = tok {
+            if w.eq_ignore_ascii_case("create")
+                || w.eq_ignore_ascii_case("truncate")
+                || w.eq_ignore_ascii_case("alter")
+            {
+                return Err(unsupported());
+            }
+            if w.eq_ignore_ascii_case("drop") {
+                parser.advance();
+                if !(parser.take_word("column") || parser.take_word("constraint")) {
+                    return Err(unsupported());
+                }
+                continue;
+            }
+        }
+        parser.advance();
+    }
+    parser.finish_statement()
+}
+
+fn check_single_ddl(sql: &str) -> Result<(), DbError> {
+    let tokens = restricted_tokens(sql)?;
+    check_ddl_tokens_safe(&tokens)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if parser.take_word("truncate") {
+        if !parser.take_word("table") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+        return parser.finish_statement();
+    }
+    if parser.take_word("drop") {
+        return check_drop_ddl(&mut parser);
+    }
+    if parser.take_word("create") {
+        return check_create_ddl(&mut parser);
+    }
+    if parser.take_word("alter") {
+        return check_alter_ddl(&mut parser);
+    }
+    Err(unsupported())
+}
+
 fn check_single_write(sql: &str) -> Result<(), DbError> {
-    check_single_insert(sql).or_else(|_| check_single_update(sql))
+    check_single_insert(sql)
+        .or_else(|_| check_single_update(sql))
+        .or_else(|_| check_single_delete(sql))
+        .or_else(|_| check_single_ddl(sql))
 }
 
 /// Statically validates one trusted script batch without executing it.
-///
-/// This runs the same conservative checks that [`Session::execute_trusted_script_async`]
-/// and [`Transaction::execute_trusted_script_async`] apply before dispatch:
-/// one `?`-free batch with no native parameters, no transaction control,
-/// indirect execution, session `SET` statements, hidden batches, or an unrecognized
-/// leading statement. `UPDATE ... SET` is accepted only when its whole statement is
-/// the restricted ordinary form and every statement in that batch starts with a
-/// recognized keyword. It never connects, sends SQL, or proves that the batch parses
-/// or that trusted database objects are safe. Use it to reject every planned batch
-/// before the first batch has any effect.
 ///
 /// # Errors
 /// Returns the same sanitized `InvalidArgument` or `Unsupported` category that
@@ -1826,8 +2445,143 @@ pub fn preflight_trusted_script(sql: &str) -> Result<(), DbError> {
     check_batch_start(sql, &scan)
 }
 
+#[allow(clippy::too_many_lines)]
+fn validate_native_parameters(sql: &str, count: usize) -> Result<(), DbError> {
+    let bytes = sql.as_bytes();
+    let mut used = vec![false; count];
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'[' => {
+                let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == close {
+                        i += 1;
+                        if bytes.get(i) == Some(&close) {
+                            i += 1;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(invalid());
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth = depth.checked_add(1).ok_or_else(invalid)?;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err(invalid());
+                }
+            }
+            b'?' => return Err(invalid()),
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("DECLARE") {
+                    return Err(invalid());
+                }
+            }
+            b'@' if i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] >= 128
+                    || matches!(bytes[i - 1], b'_' | b'#' | b'$' | b'@')) =>
+            {
+                return Err(invalid());
+            }
+            b'@' if bytes.get(i + 1) == Some(&b'@') => {
+                i += 2;
+                let start = i;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    i += 1;
+                }
+                if i == start
+                    || bytes
+                        .get(i)
+                        .is_some_and(|b| *b >= 128 || matches!(*b, b'@' | b'#' | b'$'))
+                {
+                    return Err(invalid());
+                }
+            }
+            b'@' => {
+                i += 1;
+                if bytes.get(i) != Some(&b'P') {
+                    return Err(invalid());
+                }
+                i += 1;
+                let start = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                if start == i
+                    || bytes[start] == b'0'
+                    || bytes.get(i).is_some_and(|b| {
+                        b.is_ascii_alphanumeric()
+                            || *b == b'_'
+                            || *b >= 128
+                            || matches!(*b, b'@' | b'#' | b'$')
+                    })
+                {
+                    return Err(invalid());
+                }
+                let number: usize = sql[start..i].parse().map_err(|_| invalid())?;
+                let slot = used.get_mut(number - 1).ok_or_else(invalid)?;
+                *slot = true;
+                let mut next = i;
+                while bytes.get(next).is_some_and(u8::is_ascii_whitespace) {
+                    next += 1;
+                }
+                if bytes.get(next).is_some_and(|b| {
+                    matches!(
+                        *b,
+                        b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                    )
+                }) {
+                    return Err(invalid());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if used.iter().any(|used| !used) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn check_arity(sql: &str, parameters: &[Parameter]) -> Result<(), DbError> {
-    sqlx_mssql_rs_core::validate_native_parameters(sql, parameters.len()).map_err(|_| invalid())
+    validate_native_parameters(sql, parameters.len())
 }
 
 fn token_is(token: &str, expected: &str) -> bool {
@@ -1870,12 +2624,6 @@ fn check_no_indirect(scan: &Scan) -> Result<(), DbError> {
     Ok(())
 }
 
-// `SET` is the keyword of both a session-option statement and an `UPDATE` assignment list.
-// The first form changes execution state (`NOEXEC`, `PARSEONLY`, `ANSI_DEFAULTS`, ...), so it is
-// never accepted. A batch containing `SET` is therefore held to validated semicolon boundaries:
-// every statement must start with a recognized keyword, and every statement that contains `SET`
-// must be one complete restricted `UPDATE`. A newline is not a statement boundary; a batch that
-// omits the separator fails the complete-statement grammar instead of hiding a second statement.
 fn check_set_usage(sql: &str, scan: &Scan) -> Result<(), DbError> {
     if !scan.tokens.iter().any(|token| token_is(token, "set")) {
         return Ok(());
@@ -1901,7 +2649,6 @@ fn check_set_usage(sql: &str, scan: &Scan) -> Result<(), DbError> {
     Ok(())
 }
 
-// Session fetch paths do not accept writes, so any `SET` token remains conservatively rejected.
 fn check_no_caller_set(scan: &Scan) -> Result<(), DbError> {
     if scan.tokens.iter().any(|token| token_is(token, "set")) {
         Err(unsupported())
@@ -1910,105 +2657,231 @@ fn check_no_caller_set(scan: &Scan) -> Result<(), DbError> {
     }
 }
 
-fn decode(row: &MssqlRow, index: usize, remaining: usize) -> Result<Value, DbError> {
-    let raw = row.try_get_raw(index).map_err(map_error)?;
-    let type_name = raw.type_info().type_name().to_ascii_lowercase();
-    if raw.is_null() {
-        return Ok(Value::Null(null_type(&type_name)?));
-    }
-    match type_name.as_str() {
-        "bit" | "bitn" => raw
-            .as_bool()
-            .map(Value::Bool)
-            .ok_or_else(|| DbError::new(ErrorKind::Decode)),
-        "tinyint" | "smallint" | "int" | "bigint" | "intn" => raw
-            .as_i64()
-            .map(Value::I64)
-            .ok_or_else(|| DbError::new(ErrorKind::Decode)),
-        "real" | "float" | "fltn" => raw
-            .as_f64()
-            .map(Value::F64)
-            .ok_or_else(|| DbError::new(ErrorKind::Decode)),
-        "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" | "xml" | "json" => {
-            let value = raw
-                .as_str()
-                .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
-            if value.len() > remaining {
-                return Err(overflow());
-            }
-            Ok(Value::Text(value.to_owned()))
-        }
-        "binary" | "varbinary" | "image" => {
-            let value = raw
-                .as_bytes()
-                .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
-            if value.len() > remaining {
-                return Err(overflow());
-            }
-            Ok(Value::Bytes(value.to_vec()))
-        }
+fn decode_scalar_i64(data: &ColumnData<'_>) -> Result<i64, DbError> {
+    match data {
+        ColumnData::U8(Some(v)) => Ok(i64::from(*v)),
+        ColumnData::I16(Some(v)) => Ok(i64::from(*v)),
+        ColumnData::I32(Some(v)) => Ok(i64::from(*v)),
+        ColumnData::I64(Some(v)) => Ok(*v),
         _ => Err(DbError::new(ErrorKind::Decode)),
     }
 }
 
-fn null_type(name: &str) -> Result<DbType, DbError> {
-    match name {
-        "bit" | "bitn" => Ok(DbType::Bool),
-        "tinyint" | "smallint" | "int" | "bigint" | "intn" => Ok(DbType::I64),
-        "real" | "float" | "fltn" => Ok(DbType::F64),
-        "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" | "xml" | "json" => {
-            Ok(DbType::Text)
+fn decode_tiberius_row(
+    tds_row: tiberius::Row,
+    max_columns: usize,
+    shared_names: &mut Option<Arc<[Arc<str>]>>,
+    extended_types: bool,
+) -> Result<Row, DbError> {
+    let cols = tds_row.columns();
+    if cols.len() > max_columns {
+        return Err(DbError::new(ErrorKind::Overflow));
+    }
+    let needs_refresh = shared_names.as_ref().is_none_or(|names| {
+        names.len() != cols.len()
+            || !names
+                .iter()
+                .zip(cols)
+                .all(|(cached, col)| cached.as_ref() == col.name())
+    });
+    if needs_refresh {
+        *shared_names = Some(
+            cols.iter()
+                .map(|col| Arc::<str>::from(col.name()))
+                .collect(),
+        );
+    }
+    let names = Arc::clone(shared_names.as_ref().expect("shared_names initialized"));
+    let mut values = Vec::with_capacity(cols.len());
+    for data in tds_row {
+        values.push(decode_column_data(data, extended_types)?);
+    }
+    Row::from_shared(names, values)
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_column_data(data: ColumnData<'static>, extended_types: bool) -> Result<Value, DbError> {
+    match data {
+        ColumnData::Bit(Some(b)) => Ok(Value::Bool(b)),
+        ColumnData::Bit(None) => Ok(Value::Null(DbType::Bool)),
+        ColumnData::U8(Some(v)) => Ok(Value::I64(i64::from(v))),
+        ColumnData::I16(Some(v)) => Ok(Value::I64(i64::from(v))),
+        ColumnData::I32(Some(v)) => Ok(Value::I64(i64::from(v))),
+        ColumnData::I64(Some(v)) => Ok(Value::I64(v)),
+        ColumnData::U8(None)
+        | ColumnData::I16(None)
+        | ColumnData::I32(None)
+        | ColumnData::I64(None) => Ok(Value::Null(DbType::I64)),
+        ColumnData::F32(Some(v)) => {
+            let f = f64::from(v);
+            if !f.is_finite() {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            Ok(Value::F64(f))
         }
-        "binary" | "varbinary" | "image" => Ok(DbType::Bytes),
+        ColumnData::F64(Some(v)) => {
+            if !v.is_finite() {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            Ok(Value::F64(v))
+        }
+        ColumnData::F32(None) | ColumnData::F64(None) => Ok(Value::Null(DbType::F64)),
+        ColumnData::String(Some(s)) => Ok(Value::Text(s.into_owned())),
+        ColumnData::String(None) | ColumnData::Xml(None) => Ok(Value::Null(DbType::Text)),
+        ColumnData::Xml(Some(x)) => Ok(Value::Text(x.into_owned().into_string())),
+        ColumnData::Binary(Some(b)) => Ok(Value::Bytes(b.into_owned())),
+        ColumnData::Binary(None) => Ok(Value::Null(DbType::Bytes)),
+        ColumnData::Guid(Some(u)) if extended_types => Ok(Value::Uuid(*u.as_bytes())),
+        ColumnData::Numeric(Some(n)) if extended_types => {
+            let s = n.to_string();
+            if neotales_dbapi::wire::validate_decimal_str(&s) {
+                Ok(Value::Decimal(s))
+            } else {
+                Ok(Value::Text(s))
+            }
+        }
+        ColumnData::Date(Some(d)) if extended_types => {
+            let unix_days = i32::try_from(i64::from(d.days()) - YEAR_1_TO_UNIX_DAYS)
+                .map_err(|_| DbError::new(ErrorKind::Decode))?;
+            if neotales_dbapi::wire::format_unix_date(unix_days).is_none() {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            Ok(Value::Date(unix_days))
+        }
+        ColumnData::Time(Some(t)) if extended_types => {
+            Ok(Value::Text(format_tds_time(t.increments(), t.scale())))
+        }
+        ColumnData::DateTime(Some(dt)) if extended_types => {
+            let unix_days = i64::from(dt.days()) - YEAR_1900_TO_UNIX_DAYS;
+            let day_micros = unix_days
+                .checked_mul(86_400_000_000)
+                .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+            let frac_micros = i64::try_from(u64::from(dt.seconds_fragments()) * 1_000_000 / 300)
+                .map_err(|_| DbError::new(ErrorKind::Decode))?;
+            Ok(Value::Timestamp(
+                day_micros
+                    .checked_add(frac_micros)
+                    .ok_or_else(|| DbError::new(ErrorKind::Decode))?,
+            ))
+        }
+        ColumnData::SmallDateTime(Some(dt)) if extended_types => {
+            let unix_days = i64::from(dt.days()) - YEAR_1900_TO_UNIX_DAYS;
+            let day_micros = unix_days
+                .checked_mul(86_400_000_000)
+                .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+            let min_micros = i64::from(dt.seconds_fragments()) * 60_000_000;
+            Ok(Value::Timestamp(
+                day_micros
+                    .checked_add(min_micros)
+                    .ok_or_else(|| DbError::new(ErrorKind::Decode))?,
+            ))
+        }
+        ColumnData::DateTime2(Some(dt)) if extended_types => {
+            Ok(Value::Timestamp(tds_datetime2_micros(dt)?))
+        }
+        ColumnData::DateTimeOffset(Some(dto)) if extended_types => {
+            if !(-840..=840).contains(&dto.offset()) {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            // TDS already encodes the `DateTime2` component of `DATETIMEOFFSET` in UTC.
+            Ok(Value::TimestampTz(tds_datetime2_micros(dto.datetime2())?))
+        }
+        ColumnData::Guid(None) if extended_types => Ok(Value::Null(DbType::Uuid)),
+        ColumnData::Numeric(None) if extended_types => Ok(Value::Null(DbType::Decimal)),
+        ColumnData::Date(None) if extended_types => Ok(Value::Null(DbType::Date)),
+        ColumnData::DateTime(None)
+        | ColumnData::SmallDateTime(None)
+        | ColumnData::DateTime2(None)
+            if extended_types =>
+        {
+            Ok(Value::Null(DbType::Timestamp))
+        }
+        ColumnData::DateTimeOffset(None) if extended_types => Ok(Value::Null(DbType::TimestampTz)),
+        ColumnData::Time(None) if extended_types => Ok(Value::Null(DbType::Text)),
         _ => Err(DbError::new(ErrorKind::Decode)),
     }
 }
 
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Text(text) => text.len(),
-        Value::Bytes(bytes) => bytes.len(),
-        _ => 0,
+fn tds_datetime2_micros(dt: tiberius::time::DateTime2) -> Result<i64, DbError> {
+    let unix_days = i64::from(dt.date().days()) - YEAR_1_TO_UNIX_DAYS;
+    let day_micros = unix_days
+        .checked_mul(86_400_000_000)
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+    let t = dt.time();
+    let pow = 9u32.saturating_sub(u32::from(t.scale()));
+    let total_nanos = t.increments().saturating_mul(10u64.saturating_pow(pow));
+    let time_micros =
+        i64::try_from(total_nanos / 1_000).map_err(|_| DbError::new(ErrorKind::Decode))?;
+    day_micros
+        .checked_add(time_micros)
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))
+}
+
+#[cfg(test)]
+fn format_tds_date(unix_days: i64) -> Result<String, DbError> {
+    let (year, month, day) = neotales_dbapi::wire::civil_from_unix_days(unix_days)
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+    Ok(neotales_dbapi::wire::format_iso_date(year, month, day))
+}
+
+fn format_tds_time(increments: u64, scale: u8) -> String {
+    let pow = 9u32.saturating_sub(u32::from(scale));
+    let total_nanos = increments.saturating_mul(10u64.saturating_pow(pow));
+    format_nanos_hms(total_nanos)
+}
+
+fn format_nanos_hms(total_nanos: u64) -> String {
+    let total_secs = total_nanos / 1_000_000_000;
+    let nanos = total_nanos % 1_000_000_000;
+    let hour = total_secs / 3_600;
+    let minute = (total_secs % 3_600) / 60;
+    let second = total_secs % 60;
+    let mut out = format!("{hour:02}:{minute:02}:{second:02}");
+    if nanos != 0 {
+        let _ = write!(out, ".{nanos:09}");
+        while out.ends_with('0') {
+            out.pop();
+        }
     }
+    out
 }
 
 fn invalid() -> DbError {
     DbError::new(ErrorKind::InvalidArgument)
 }
 
-fn overflow() -> DbError {
-    DbError::new(ErrorKind::Overflow)
+fn classify_mssql_code(code: u32) -> DbError {
+    match code {
+        2601 | 2627 => DbError::constraint(ConstraintKind::Unique),
+        515 => DbError::constraint(ConstraintKind::NotNull),
+        530 | 547 | 3621 => DbError::new(ErrorKind::Constraint),
+        1205 | 1222 | 3960 => DbError::new(ErrorKind::Busy),
+        8645 => DbError::new(ErrorKind::Timeout),
+        102 | 105 | 156 | 207 | 208 | 229 | 245 | 2812 | 4104 | 8114 | 8152 => {
+            DbError::new(ErrorKind::InvalidArgument)
+        }
+        _ => DbError::new(ErrorKind::Connection),
+    }
 }
 
-fn map_error(error: SqlxError) -> DbError {
+fn map_error(error: tiberius::error::Error) -> DbError {
     match error {
-        SqlxError::InvalidArgument(_) | SqlxError::Encode(_) => invalid(),
-        SqlxError::ColumnDecode { .. } | SqlxError::Decode(_) => DbError::new(ErrorKind::Decode),
-        SqlxError::RowNotFound
-        | SqlxError::ColumnNotFound(_)
-        | SqlxError::ColumnIndexOutOfBounds { .. } => DbError::new(ErrorKind::Missing),
-        SqlxError::PoolTimedOut => DbError::new(ErrorKind::Timeout),
-        SqlxError::Database(database) => map_database_error(&*database),
+        tiberius::error::Error::Server(token_err) => classify_mssql_code(token_err.code()),
+        tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        } => DbError::new(ErrorKind::Timeout),
+        tiberius::error::Error::Conversion(_)
+        | tiberius::error::Error::Utf8
+        | tiberius::error::Error::Utf16
+        | tiberius::error::Error::ParseInt(_)
+        | tiberius::error::Error::Encoding(_) => DbError::new(ErrorKind::Decode),
+        tiberius::error::Error::BulkInput(_) => DbError::new(ErrorKind::InvalidArgument),
         _ => DbError::new(ErrorKind::Connection),
     }
 }
 
-fn map_database_error(database: &(dyn sqlx::error::DatabaseError + 'static)) -> DbError {
-    let number = database.code().and_then(|code| code.parse::<i32>().ok());
-    match number {
-        // Unique, foreign key, check, not-null, and permission-adjacent violations.
-        Some(2601 | 2627 | 515 | 530 | 547 | 3621) => DbError::new(ErrorKind::Constraint),
-        // Deadlock, lock wait, snapshot conflict.
-        Some(1205 | 1222 | 3960) => DbError::new(ErrorKind::Busy),
-        // Optimizer/resource timeout.
-        Some(8645) => DbError::new(ErrorKind::Timeout),
-        // Syntax, unknown object/column, conversion, truncation, permission.
-        Some(102 | 105 | 156 | 207 | 208 | 229 | 245 | 2812 | 4104 | 8114 | 8152) => invalid(),
-        _ => DbError::new(ErrorKind::Connection),
-    }
-}
-
-fn map_write_error(error: SqlxError) -> DbError {
+fn map_write_error(error: tiberius::error::Error) -> DbError {
     let mapped = map_error(error);
     match mapped.kind() {
         ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
@@ -2021,10 +2894,13 @@ fn map_write_error(error: SqlxError) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::{
-        MssqlConfig, MssqlTls, app_lock_status, check_no_caller_set, check_no_indirect,
-        check_no_transaction_control, scan_sql, valid_app_lock_resource,
+        MssqlConfig, MssqlTls, YEAR_1_TO_UNIX_DAYS, YEAR_1900_TO_UNIX_DAYS, app_lock_status,
+        build_tiberius_query, check_no_caller_set, check_no_indirect, check_no_transaction_control,
+        classify_mssql_code, decode_column_data, format_tds_date, scan_sql,
+        valid_app_lock_resource,
     };
-    use neotales_dbapi::{DbType, ErrorKind, Parameter, Value};
+    use neotales_dbapi::{ConstraintKind, DbType, ErrorKind, Parameter, Value};
+    use tiberius::ColumnData;
 
     fn parameter() -> Parameter {
         Parameter::new(DbType::I64, Value::I64(1)).unwrap()
@@ -2037,6 +2913,84 @@ mod tests {
         for sql in ["SELECT @P1", "SELECT @P2", "SELECT @foo", "SELECT ?"] {
             assert!(super::check_arity(sql, &parameters).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn untyped_null_parameter_binds_cleanly() {
+        let params = [Parameter::null_untyped()];
+        assert!(build_tiberius_query("SELECT @P1", &params).is_ok());
+    }
+
+    #[test]
+    fn strict_vs_extended_decimal_decoding_matches_contract() {
+        let num = tiberius::numeric::Numeric::new_with_scale(125, 2);
+        assert_eq!(
+            decode_column_data(ColumnData::Numeric(Some(num)), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Decode
+        );
+        assert_eq!(
+            decode_column_data(ColumnData::Numeric(Some(num)), true).unwrap(),
+            Value::Decimal("1.25".to_owned())
+        );
+    }
+
+    #[test]
+    fn tiberius_error_codes_and_tds_dates_classify_cleanly() {
+        assert_eq!(classify_mssql_code(2627).kind(), ErrorKind::Constraint);
+        assert_eq!(
+            classify_mssql_code(2627).constraint_kind(),
+            Some(ConstraintKind::Unique)
+        );
+        assert_eq!(
+            classify_mssql_code(515).constraint_kind(),
+            Some(ConstraintKind::NotNull)
+        );
+        assert_eq!(classify_mssql_code(1205).kind(), ErrorKind::Busy);
+        assert_eq!(classify_mssql_code(102).kind(), ErrorKind::InvalidArgument);
+        assert_eq!(classify_mssql_code(18456).kind(), ErrorKind::Connection);
+        assert_eq!(format_tds_date(0).unwrap(), "1970-01-01");
+        assert_eq!(format_tds_date(-YEAR_1_TO_UNIX_DAYS).unwrap(), "0001-01-01");
+        assert_eq!(
+            format_tds_date(-YEAR_1900_TO_UNIX_DAYS).unwrap(),
+            "1900-01-01"
+        );
+        let guid = tiberius::Uuid::from_bytes([7u8; 16]);
+        assert_eq!(
+            decode_column_data(ColumnData::Guid(Some(guid)), true).unwrap(),
+            Value::Uuid([7u8; 16])
+        );
+        let dt2 = super::unix_micros_to_datetime2(1_709_210_096_125_000).unwrap();
+        assert_eq!(
+            decode_column_data(ColumnData::DateTime2(Some(dt2)), true).unwrap(),
+            Value::Timestamp(1_709_210_096_125_000)
+        );
+        assert_eq!(
+            decode_column_data(
+                ColumnData::DateTimeOffset(Some(tiberius::time::DateTimeOffset::new(dt2, 120))),
+                true
+            )
+            .unwrap(),
+            Value::TimestampTz(1_709_210_096_125_000)
+        );
+        assert_eq!(
+            decode_column_data(
+                ColumnData::DateTimeOffset(Some(tiberius::time::DateTimeOffset::new(dt2, -300))),
+                true
+            )
+            .unwrap(),
+            Value::TimestampTz(1_709_210_096_125_000)
+        );
+        assert_eq!(
+            decode_column_data(
+                ColumnData::DateTimeOffset(Some(tiberius::time::DateTimeOffset::new(dt2, 900))),
+                true
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Decode
+        );
     }
 
     #[test]
@@ -2123,12 +3077,19 @@ mod tests {
     #[test]
     fn execute_accepts_only_restricted_single_insert() {
         assert!(super::check_single_insert("INSERT INTO dbo.t (a,b) VALUES (@P1, 2);").is_ok());
+        assert!(
+            super::check_single_insert(
+                "INSERT INTO [dbo].[t] ([a], [b], [c]) VALUES (@P1, NULL, 'hi'), (@P2, NULL, 'yo')"
+            )
+            .is_ok()
+        );
+        assert!(super::check_single_insert("INSERT INTO [t] DEFAULT VALUES").is_ok());
         for sql in [
             "SELECT 1\nSELECT 2",
             "INSERT INTO dbo.t VALUES (1) INSERT INTO dbo.t VALUES (2)",
             "INSERT INTO dbo.t VALUES (1); SELECT 2",
             "INSERT INTO dbo.t VALUES ((1))",
-            "INSERT INTO dbo.t VALUES (1) -- comment",
+            "INSERT INTO dbo.t VALUES (1) -- comment\rDROP TABLE dbo.t",
         ] {
             assert_eq!(
                 super::check_single_insert(sql).unwrap_err().kind(),
@@ -2206,8 +3167,6 @@ mod tests {
         );
         assert!(check_no_caller_set(&scan).is_err());
         assert!(super::check_set_usage(sql, &scan).is_err());
-
-        // A hidden second statement after CR must fail the complete UPDATE grammar.
         assert!(
             super::check_single_update("UPDATE dbo.t SET a = 1 -- comment\rSET NOEXEC ON").is_err()
         );
@@ -2215,10 +3174,8 @@ mod tests {
             super::check_single_update("UPDATE dbo.t SET a = 1 -- comment\rDROP TABLE dbo.t")
                 .is_err()
         );
-        // CR and CRLF both continue the same statement after a comment.
         assert!(super::check_single_update("UPDATE dbo.t SET a = 1 -- c\rWHERE id = 2").is_ok());
         assert!(super::check_single_update("UPDATE dbo.t SET a = 1 -- c\r\nWHERE id = 2").is_ok());
-        // LF remains a terminator.
         assert!(
             super::check_single_update("UPDATE dbo.t SET a = 1 -- comment\nSET NOEXEC ON").is_err()
         );
@@ -2334,7 +3291,101 @@ mod tests {
         assert!(
             MssqlConfig::new("db.example", 1433, "sa", "", "app")
                 .validate()
+                .is_ok()
+        );
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "bad\0pw", "app")
+                .validate()
                 .is_err()
         );
+        for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+            assert!(
+                MssqlConfig::new(host, 1433, "sa", "", "app")
+                    .tls(MssqlTls::PlaintextLoopbackOnly)
+                    .validate()
+                    .is_ok(),
+                "{host} must be allowed for PlaintextLoopbackOnly"
+            );
+        }
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "", "app")
+                .tls(MssqlTls::PlaintextLoopbackOnly)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "", "app")
+                .tls(MssqlTls::Plaintext)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn write_gate_accepts_query_builder_and_single_ddl_and_rejects_multistatement() {
+        use neotales_dbapi::query::{Delete, Insert, Query, Update};
+        use neotales_dbapi::{Dialect, col, row};
+
+        let ins = Insert::into("users")
+            .rows([
+                row! { name: "Ada", bio: null },
+                row! { name: "Grace", bio: "mathematician" },
+            ])
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(ins.sql()).is_ok(),
+            "{}",
+            ins.sql()
+        );
+
+        let upd = Update::table("users")
+            .set_null("bio")
+            .where_expr(col!("id").in_list([1_i64, 2_i64]))
+            .where_expr(col!("age").between(18_i64, 65_i64))
+            .where_expr(col!("name").ilike("%ada%"))
+            .where_expr(!col!("flags").in_list(Vec::<i64>::new()))
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(upd.sql()).is_ok(),
+            "{}",
+            upd.sql()
+        );
+
+        let del = Delete::from("users")
+            .where_expr(col!("id").eq(5_i64).and(col!("active").ne(false)))
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(del.sql()).is_ok(),
+            "{}",
+            del.sql()
+        );
+
+        for ddl in [
+            "CREATE TABLE [dbo].[users] ([id] BIGINT PRIMARY KEY, [name] NVARCHAR(255) NOT NULL)",
+            "CREATE UNIQUE INDEX [idx_users_email] ON [dbo].[users] ([email])",
+            "CREATE SCHEMA [app]",
+            "ALTER TABLE [dbo].[users] ADD [bio] NVARCHAR(MAX) NULL",
+            "ALTER TABLE [dbo].[users] DROP COLUMN [bio]",
+            "DROP INDEX IF EXISTS [idx_users_email] ON [dbo].[users]",
+            "DROP TABLE IF EXISTS [dbo].[users];",
+            "TRUNCATE TABLE [dbo].[users]",
+        ] {
+            assert!(super::check_single_write(ddl).is_ok(), "{ddl}");
+        }
+
+        for rejected in [
+            "CREATE TABLE [a] ([id] INT); DROP TABLE [b]",
+            "CREATE TABLE [a] ([id] INT) DROP TABLE [b]",
+            "ALTER TABLE [a] ADD [x] INT DROP TABLE [b]",
+            "DELETE FROM [users]; DROP TABLE [users]",
+            "DELETE FROM [users] WHERE id = 1 EXEC xp_cmdshell 'dir'",
+            "DROP TABLE [users]; SELECT 1",
+            "EXEC sp_executesql N'SELECT 1'",
+        ] {
+            assert!(super::check_single_write(rejected).is_err(), "{rejected}");
+        }
     }
 }

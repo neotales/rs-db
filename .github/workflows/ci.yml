@@ -1,18 +1,15 @@
 name: ci
 
-# One repository, a virtual workspace with 24 crates. Twenty-three are
-# publishable; `dbapi-mssql-direct` is `publish = false`. Every cargo command
-# below selects the crates by name instead of passing `--workspace`, because
-# the vendored quiet forks and the detached conformance/emulator workspaces are
-# path dependencies with their own test surfaces, not crates this repository
-# ships.
+# One repository, a virtual workspace with 23 publishable crates. Every cargo
+# command below selects the crates explicitly instead of passing `--workspace`,
+# because the detached D1 emulator and tokio-postgres conformance workspaces are
+# not members, and fixture-free tests omit servers tested in live jobs.
 #
 # `--all-targets` does not run doctests, so each job that runs tests also runs a
 # `--doc` pass. The first-party doctest gate refuses an ignored example.
 #
-# Linux only by design. The live lanes need a Docker daemon, and the verified
-# PostgreSQL adapter links system OpenSSL. A skipped Windows or macOS leg is not
-# a pass, so those legs are not offered.
+# Linux only by design for live container lanes; core TLS uses pure-Rust
+# `rustls` via `neotales-dbapi-tls`.
 
 on:
   push:
@@ -50,12 +47,12 @@ jobs:
       - name: Format
         run: >-
           cargo fmt
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-postgres -p neotales-dbapi-postgres-tls
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-dbapi-postgres
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
@@ -72,15 +69,20 @@ jobs:
         # explicit opt-in in the conformance harness, not part of this surface.
         run: >-
           cargo clippy
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-postgres -p neotales-dbapi-postgres-tls
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-dbapi-postgres
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
+          --all-targets --no-deps -- -D warnings
+
+      - name: Clippy dbapi all-features
+        run: >-
+          cargo clippy -p neotales-dbapi --all-features
           --all-targets --no-deps -- -D warnings
 
       - name: Clippy the experimental migration feature
@@ -90,43 +92,31 @@ jobs:
           --all-targets --no-deps -- -D warnings
 
       - name: Test without a fixture
-        # PostgreSQL and its TLS adapter are absent because their non-ignored
-        # tests connect to a real server. Every provider and migration live test
-        # is #[ignore]d here and run by a live job below.
+        # PostgreSQL live tests are excluded because they connect to a real
+        # server; live integration tests are #[ignore]d here and run below.
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           --all-targets
 
-      - name: SQLite consumer without SQLx compatibility
-        run: cargo test -p neotales-migration-sqlite --no-default-features --all-targets
+      - name: Verify SQLx-free workspace dependency graph
+        run: eng/check-no-sqlx.sh
 
-      - name: Verify SQLx-free normal runtime graph
+      - name: Verify SQLite SQLx-free dependency graph and --no-default-features build
         run: eng/check-sqlite-no-sqlx.sh
 
-      - name: Verify direct provider dependency boundary
+      - name: Blocking adapter and all-features tests
         run: |
-          normal_tree="$(cargo tree -p neotales-dbapi-mssql-direct -e normal)"
-          if grep -qi sqlx <<<"$normal_tree"; then
-            echo "::error::direct provider normal dependency tree includes SQLx"
-            exit 1
-          fi
-
-      - name: Verify vendor inventory sealer
-        run: python3 dbapi-mssql-direct/tools/test-seal-vendor.py
-
-      - name: Verify production API excludes insecure test constructors
-        run: dbapi-mssql-direct/tests/security-boundary.sh
-
-      - name: Blocking adapter tests
-        run: cargo test -p neotales-dbapi --features blocking
+          cargo test -p neotales-dbapi --features blocking
+          cargo test -p neotales-dbapi --all-features --all-targets
+          cargo test -p neotales-dbapi --all-features --doc
 
       - name: D1 wasm compile and codec tests
         run: |
@@ -172,18 +162,19 @@ jobs:
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: >-
-          cargo doc
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
-          -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
-          -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-postgres -p neotales-dbapi-postgres-tls
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
-          -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
-          -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
-          -p neotales-migration-mssql -p neotales-migration-clickhouse
-          --no-deps
+        run: |
+          cargo doc \
+            -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire \
+            -p neotales-dbapi-d1 -p neotales-dbapi-sqlite \
+            -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb \
+            -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse \
+            -p neotales-dbapi-postgres \
+            -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres \
+            -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql \
+            -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb \
+            -p neotales-migration-mssql -p neotales-migration-clickhouse \
+            --no-deps
+          cargo doc -p neotales-dbapi --all-features --no-deps
 
   msrv:
     name: msrv
@@ -211,14 +202,8 @@ jobs:
           if not packages:
               sys.exit("cargo metadata listed no packages")
 
-          # Path dependencies under dbapi-mssql-direct/vendor are vendored
-          # crates.io packages, not crates this repository releases.
-          vendored = {"mssql-tds", "native-tls", "tokio-native-tls"}
-
           failed = False
           for package in packages:
-              if package["name"] in vendored:
-                  continue
               declared = package.get("rust_version") or ""
               print(f"{package['name']}: rust-version {declared or '<unset>'}")
               if declared != "1.100":
@@ -233,11 +218,11 @@ jobs:
       - name: Test on the minimum supported Rust version
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
@@ -353,33 +338,6 @@ jobs:
           cache-key: live
       - name: SQL Server live lane
         run: dbapi-mssql/tests/live.sh
-      - name: Forked driver live cancellation and pool-reuse lane
-        run: sqlx-mssql/tests/live.sh
-
-  dbapi-tls:
-    name: dbapi postgres (verified TLS live)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: live
-      - name: Verified TLS live lane
-        run: dbapi-postgres-tls/tests/live.sh
-
-  mssql-direct-live:
-    name: direct SQL Server provider (live)
-    runs-on: ubuntu-24.04
-    # Budget: setup/build 15m + direct_live 10m10s + TLS lane 29m20s.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: live
-      - name: Direct provider live lane
-        run: dbapi-mssql-direct/tests/live.sh
 
   libsql:
     name: libsql remote security and conformance

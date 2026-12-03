@@ -1,0 +1,81 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+mod from_row;
+mod sql_macro;
+mod table;
+
+use proc_macro::TokenStream;
+
+/// Derives `neotales_dbapi::FromRow` for a struct.
+///
+/// Supported attributes under `#[db(...)]`:
+/// - Struct level: `crate = "path::to::neotales_dbapi"`
+/// - Field level: `rename = "column"`, `default`, `flatten`, `try_from = "WireType"`
+///
+/// ```compile_fail
+/// use neotales_dbapi_macros::FromRow;
+///
+/// #[derive(FromRow)]
+/// enum NotAStruct {
+///     A,
+/// }
+/// ```
+#[proc_macro_derive(FromRow, attributes(db))]
+pub fn derive_from_row(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    from_row::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derives compile-time `TypedCol<T>` column constants and table metadata (`TABLE`, `SCHEMA`,
+/// `table()`, `columns()`, `primary_key()`) for a struct.
+///
+/// Supported attributes under `#[db(...)]`:
+/// - Struct level: `table = "name"`, `schema = "name"`, `crate = "path::to::neotales_dbapi"`
+/// - Field level: `rename = "column"`, `primary_key`, `skip`
+///
+/// ```compile_fail
+/// use neotales_dbapi_macros::Table;
+///
+/// #[derive(Table)]
+/// #[db(table = "")]
+/// struct EmptyTableName {
+///     id: i64,
+/// }
+/// ```
+#[proc_macro_derive(Table, attributes(db))]
+pub fn derive_table(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    table::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Builds a parameter-bound `SqlQuery` from a template literal with `{expr}` and `{...list}`
+/// interpolations.
+///
+/// Use `{{` and `}}` for literal braces. Values are never interpolated into SQL text; each
+/// placeholder becomes a bound `Parameter` checked at render time against the target `Dialect`.
+///
+/// ```compile_fail
+/// use neotales_dbapi_macros::sql;
+/// let _bad = sql!("SELECT * FROM users WHERE id = {unclosed");
+/// ```
+///
+/// ```compile_fail
+/// use neotales_dbapi_macros::sql;
+/// let _bad = sql!("SELECT * FROM users WHERE id = {}");
+/// ```
+///
+/// ```compile_fail
+/// use neotales_dbapi_macros::sql;
+/// let _bad = sql!("SELECT * FROM users WHERE id = }");
+/// ```
+#[proc_macro]
+pub fn sql(input: TokenStream) -> TokenStream {
+    sql_macro::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}

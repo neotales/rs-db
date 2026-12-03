@@ -5,11 +5,11 @@ mod ledger;
 
 use execution::Operation;
 use neotales_dbapi::{
-    DbError, DbType, ErrorKind, IsolationLevel, Parameter, QueryOptions, RowLimit, Transaction,
-    TxOptions, Value,
+    DbError, DbType, ErrorKind, IsolationLevel, Parameter, QueryOptions, RowLimit, Session as _,
+    Transaction, TxOptions, Value,
 };
 use neotales_dbapi_mssql::MssqlPoolProvider;
-use neotales_migration::Migrations;
+use neotales_migration::{Migrations, PersistedHistory};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -34,8 +34,8 @@ pub enum Error {
     /// Ledger verification failed with a stable, sanitized reason.
     #[error("migration history verification failed: {0}")]
     History(HistoryReason),
-    /// Only SQL Server major version 16 is supported by this ledger verifier.
-    #[error("unsupported SQL Server major version; this backend requires version 16")]
+    /// Only SQL Server major versions 14 (SQL Server 2017) and newer are supported by this ledger verifier.
+    #[error("unsupported SQL Server major version; this backend requires version 14+")]
     UnsupportedVersion,
     /// A database operation failed; an unconfirmed commit may have succeeded.
     #[error("SQL Server operation failed or its outcome is unknown: {0}")]
@@ -365,6 +365,48 @@ impl SqlServerBackend {
             .apply(transaction, &ledger, module, fingerprint, managed_objects)
             .await
     }
+
+    /// Inspects applied ledger history for `module` without acquiring an app write lock or creating
+    /// or mutating ledger tables.
+    ///
+    /// Returns `Ok(None)` when the ledger tables do not exist yet or when `module` is not yet
+    /// registered; verifies ledger structure and consistency when tables exist.
+    ///
+    /// # Errors
+    /// Returns configuration, version, corrupted/partial history, or sanitized database errors.
+    pub async fn inspect(
+        &self,
+        provider: &MssqlPoolProvider,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        if !valid_identity(module) {
+            return Err(Error::Configuration);
+        }
+        let mut session = provider
+            .acquire_mssql_session()
+            .await
+            .map_err(Error::Acquire)?;
+        let mut transaction = session
+            .begin_async(TxOptions {
+                isolation: Some(IsolationLevel::ReadCommitted),
+                read_only: None,
+            })
+            .await
+            .map_err(Error::Begin)?;
+        let result = self.inspect_locked(&mut *transaction, module).await;
+        let _ = transaction.rollback_async().await;
+        result
+    }
+
+    async fn inspect_locked(
+        &self,
+        transaction: &mut (dyn Transaction<'_> + '_),
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        ensure_supported_version(transaction).await?;
+        let ledger = ledger::Ledger::new(&self.schema, &self.table);
+        ledger.inspect_persisted(transaction, module).await
+    }
 }
 
 async fn ensure_supported_version(
@@ -382,7 +424,7 @@ async fn ensure_supported_version(
         .ok_or_else(|| Error::Database(DbError::new(ErrorKind::Decode)))?
         .get::<i64>("version")
         .map_err(Error::Database)?;
-    if version != 16 {
+    if version < 14 {
         return Err(Error::UnsupportedVersion);
     }
     Ok(())

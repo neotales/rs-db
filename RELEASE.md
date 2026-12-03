@@ -14,11 +14,8 @@ version in this repository is `0.0.0-alpha.0`.
 The version appears twice per manifest: once as `[package] version`, and once in
 every internal path dependency as an exact requirement
 (`version = "=X"`). It also appears in dev-dependencies and target-specific
-dependency tables. All of them must move together, including
-`neotales-dbapi-mssql-direct`, which is `publish = false` but is still a
-workspace member whose exact requirements must resolve locally. Do not edit only
-the 23 published manifests: the unpublished member would then fail to build
-against the new local versions.
+dependency tables. All 23 publishable workspace member manifests must move
+together so internal exact requirements resolve locally.
 
 Run the checked operation instead of editing by hand:
 
@@ -30,7 +27,7 @@ git diff --stat
 ```
 
 `--verify` fails if any workspace package disagrees or any internal exact
-requirement is not `=X`. `--set` rewrites both forms in all 24 member manifests.
+requirement is not `=X`. `--set` rewrites both forms in all 23 member manifests.
 It deliberately does not touch `neotales-resilience`: that is an external crate
 published from `neotales/rs-retry`, not a path dependency in this repository.
 
@@ -48,30 +45,29 @@ never from a tag. That is the next section.
 
 ## Publishable crates and order
 
-`neotales-dbapi-mssql-direct` is `publish = false` and is deliberately absent.
-The other 23 crates are published one at a time, in this order. A crate can only
-be packaged after every internal dependency above it exists on crates.io at the
-same version.
+All 23 workspace crates are publishable and are published one at a time, in this
+order. A crate can only be packaged after every internal dependency above it
+exists on crates.io at the same version.
 
 | Order | Crate | Directory | Internal dependencies |
 | ---: | --- | --- | --- |
 | 1 | `neotales-klickhouse` | `klickhouse/` | none |
 | 2 | `neotales-libsql` | `libsql/` | none |
 | 3 | `neotales-tokio-postgres` | `tokio-postgres/` | none |
-| 4 | `neotales-dbapi` | `dbapi/` | `neotales-resilience` (registry) |
-| 5 | `neotales-migration` | `migration/` | none |
-| 6 | `neotales-sqlx-mssql` | `sqlx-mssql/` | none |
-| 7 | `neotales-dbapi-d1` | `dbapi-d1/` | `neotales-dbapi` |
-| 8 | `neotales-dbapi-sqlite` | `dbapi-sqlite/` | `neotales-dbapi` |
-| 9 | `neotales-dbapi-sqlite-direct` | `dbapi-sqlite-direct/` | `neotales-dbapi` |
-| 10 | `neotales-dbapi-libsql` | `dbapi-libsql/` | `neotales-dbapi`, `neotales-libsql` |
-| 11 | `neotales-dbapi-mysql` | `dbapi-mysql/` | `neotales-dbapi` |
-| 12 | `neotales-dbapi-mariadb` | `dbapi-mariadb/` | `neotales-dbapi`, `neotales-dbapi-mysql` |
-| 13 | `neotales-dbapi-mssql` | `dbapi-mssql/` | `neotales-dbapi`, `neotales-sqlx-mssql` |
-| 14 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | `neotales-dbapi`, `neotales-klickhouse` |
-| 15 | `neotales-dbapi-postgres-tls` | `dbapi-postgres-tls/` | `neotales-tokio-postgres` |
-| 16 | `neotales-dbapi-postgres` | `dbapi-postgres/` | `neotales-dbapi`, `neotales-tokio-postgres`, `neotales-dbapi-postgres-tls` |
-| 17 | `neotales-migration-sqlite` | `migration-sqlite/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-sqlite`, `neotales-dbapi-sqlite-direct` |
+| 4 | `neotales-dbapi-tls` | `dbapi-tls/` | none |
+| 5 | `neotales-dbapi-macros` | `dbapi-macros/` | none |
+| 6 | `neotales-dbapi` | `dbapi/` | `neotales-resilience` (registry), optional `neotales-dbapi-macros` |
+| 7 | `neotales-migration` | `migration/` | none |
+| 8 | `neotales-mysql-wire` | `mysql-wire/` | `neotales-dbapi`, `neotales-dbapi-tls` |
+| 9 | `neotales-dbapi-d1` | `dbapi-d1/` | `neotales-dbapi` |
+| 10 | `neotales-dbapi-sqlite` | `dbapi-sqlite/` | `neotales-dbapi` |
+| 11 | `neotales-dbapi-libsql` | `dbapi-libsql/` | `neotales-dbapi`, `neotales-libsql` |
+| 12 | `neotales-dbapi-mysql` | `dbapi-mysql/` | `neotales-dbapi`, `neotales-dbapi-tls`, `neotales-mysql-wire` |
+| 13 | `neotales-dbapi-mariadb` | `dbapi-mariadb/` | `neotales-dbapi`, `neotales-dbapi-mysql` |
+| 14 | `neotales-dbapi-mssql` | `dbapi-mssql/` | `neotales-dbapi` |
+| 15 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | `neotales-dbapi`, `neotales-klickhouse` |
+| 16 | `neotales-dbapi-postgres` | `dbapi-postgres/` | `neotales-dbapi`, `neotales-tokio-postgres`, `neotales-dbapi-tls` |
+| 17 | `neotales-migration-sqlite` | `migration-sqlite/` | `neotales-migration`, `neotales-dbapi`; provider is a dev-dependency |
 | 18 | `neotales-migration-libsql` | `migration-libsql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-libsql` |
 | 19 | `neotales-migration-mysql` | `migration-mysql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mysql` |
 | 20 | `neotales-migration-mariadb` | `migration-mariadb/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mariadb` |
@@ -107,18 +103,18 @@ every crate is uploaded, not part of any one crate.
    ~/work/rs/publish.sh klickhouse
    ~/work/rs/publish.sh libsql
    ~/work/rs/publish.sh tokio-postgres
+   ~/work/rs/publish.sh dbapi-tls
+   ~/work/rs/publish.sh dbapi-macros
    ~/work/rs/publish.sh dbapi
    ~/work/rs/publish.sh migration
-   ~/work/rs/publish.sh sqlx-mssql
+   ~/work/rs/publish.sh mysql-wire
    ~/work/rs/publish.sh dbapi-d1
    ~/work/rs/publish.sh dbapi-sqlite
-   ~/work/rs/publish.sh dbapi-sqlite-direct
    ~/work/rs/publish.sh dbapi-libsql
    ~/work/rs/publish.sh dbapi-mysql
    ~/work/rs/publish.sh dbapi-mariadb
    ~/work/rs/publish.sh dbapi-mssql
    ~/work/rs/publish.sh dbapi-clickhouse
-   ~/work/rs/publish.sh dbapi-postgres-tls
    ~/work/rs/publish.sh dbapi-postgres
    ~/work/rs/publish.sh migration-sqlite
    ~/work/rs/publish.sh migration-libsql
@@ -151,8 +147,8 @@ tag.
 Before the first upload, `cargo publish --dry-run` succeeds only for crates whose
 internal dependencies are all already on the registry. In this repository that
 is `neotales-klickhouse`, `neotales-libsql`, `neotales-tokio-postgres`,
-`neotales-dbapi`, `neotales-migration` and `neotales-sqlx-mssql`. Every other
-crate fails with an exact registry-resolution error such as:
+`neotales-dbapi-tls`, `neotales-dbapi-macros`, `neotales-dbapi`, and
+`neotales-migration`. Every other crate fails with an exact registry-resolution error such as:
 
 ```text
 no matching package named `neotales-dbapi` found

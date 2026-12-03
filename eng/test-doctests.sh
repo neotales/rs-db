@@ -28,6 +28,9 @@ case "$group" in
   dbapi)
     packages=(
       neotales-dbapi
+      neotales-dbapi-macros
+      neotales-dbapi-tls
+      neotales-mysql-wire
       neotales-dbapi-d1
       neotales-dbapi-sqlite
       neotales-dbapi-libsql
@@ -35,10 +38,7 @@ case "$group" in
       neotales-dbapi-mariadb
       neotales-dbapi-mssql
       neotales-dbapi-clickhouse
-      neotales-dbapi-sqlite-direct
       neotales-dbapi-postgres
-      neotales-dbapi-postgres-tls
-      neotales-dbapi-mssql-direct
       neotales-tokio-postgres
     )
     ;;
@@ -57,6 +57,9 @@ case "$group" in
   all)
     packages=(
       neotales-dbapi
+      neotales-dbapi-macros
+      neotales-dbapi-tls
+      neotales-mysql-wire
       neotales-dbapi-d1
       neotales-dbapi-sqlite
       neotales-dbapi-libsql
@@ -64,10 +67,7 @@ case "$group" in
       neotales-dbapi-mariadb
       neotales-dbapi-mssql
       neotales-dbapi-clickhouse
-      neotales-dbapi-sqlite-direct
       neotales-dbapi-postgres
-      neotales-dbapi-postgres-tls
-      neotales-dbapi-mssql-direct
       neotales-tokio-postgres
       neotales-migration
       neotales-migration-sqlite

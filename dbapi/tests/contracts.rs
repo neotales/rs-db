@@ -946,3 +946,301 @@ fn convenience_cardinality_and_late_errors_are_reported() {
     .unwrap();
     assert_eq!(first.read::<i64>("value").unwrap(), 7);
 }
+
+struct SavepointProbeTx<'session> {
+    fail_rollback: bool,
+    poisoned: bool,
+    rollback_calls: usize,
+    _borrow: PhantomData<&'session mut ()>,
+}
+
+impl<'session> Transaction<'session> for SavepointProbeTx<'session> {
+    fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        Box::pin(async { Ok(1) })
+    }
+    fn fetch_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        Box::pin(async { Ok(Box::new(BufferedReader::new(Vec::new())) as Box<dyn Reader>) })
+    }
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback_to_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        self.rollback_calls += 1;
+        let fail = self.fail_rollback;
+        Box::pin(async move {
+            if fail {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn poison(&mut self) {
+        self.poisoned = true;
+    }
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        let poisoned = self.poisoned;
+        Box::pin(async move {
+            if poisoned {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn with_savepoint_poisons_on_drop_and_propagates_rollback_failure() {
+    use neotales_dbapi::TransactionQueryExt;
+
+    // 1. Rollback failure propagates Connection error instead of masking with closure Busy error,
+    // and poisons the outer transaction.
+    let mut tx = SavepointProbeTx {
+        fail_rollback: true,
+        poisoned: false,
+        rollback_calls: 0,
+        _borrow: PhantomData,
+    };
+    let err = block_on(tx.with_savepoint("sp1", async |_inner| {
+        Err::<(), _>(DbError::new(ErrorKind::Busy))
+    }))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connection);
+    assert_eq!(tx.rollback_calls, 1);
+    assert!(tx.poisoned);
+    assert_eq!(
+        block_on(Box::new(tx).commit_async()).unwrap_err().kind(),
+        ErrorKind::Connection
+    );
+
+    // 2. Dropping the savepoint future mid-flight after SAVEPOINT runs poisons the outer transaction.
+    let mut tx2 = SavepointProbeTx {
+        fail_rollback: false,
+        poisoned: false,
+        rollback_calls: 0,
+        _borrow: PhantomData,
+    };
+    {
+        let mut fut = Box::pin(
+            tx2.with_savepoint("sp2", async |_inner| pending::<Result<(), DbError>>().await),
+        );
+        let waker = Waker::noop();
+        let mut ctx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut ctx), Poll::Pending));
+        // Future is dropped here before completion.
+    }
+    assert!(tx2.poisoned);
+    assert_eq!(
+        block_on(Box::new(tx2).commit_async()).unwrap_err().kind(),
+        ErrorKind::Connection
+    );
+}
+
+#[test]
+fn value_row_decimal_and_json_debug_redact_sensitive_payloads() {
+    use neotales_dbapi::types::{DbDecimal, DbJson};
+
+    let text_val = Value::Text("super-secret-value".to_owned());
+    let dec = DbDecimal::new("12345.6789").unwrap();
+    let json = DbJson::new("{\"secret\":\"super-secret-token\"}").unwrap();
+    let row = Row::new(vec![
+        ("secret_col".to_owned(), text_val.clone()),
+        (
+            "dec_col".to_owned(),
+            Value::Decimal(dec.as_str().to_owned()),
+        ),
+    ])
+    .unwrap();
+
+    assert!(!format!("{text_val:?}").contains("super-secret-value"));
+    assert!(!format!("{dec:?}").contains("12345.6789"));
+    assert!(!format!("{json:?}").contains("super-secret-token"));
+    assert!(!format!("{row:?}").contains("super-secret-value"));
+    assert!(!format!("{row:?}").contains("12345.6789"));
+    assert!(format!("{row:?}").contains("column_count"));
+}
+
+struct CapturePool {
+    seen_sql: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+struct CaptureSession {
+    seen_sql: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+struct CaptureTx<'a> {
+    seen_sql: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _marker: PhantomData<&'a mut ()>,
+}
+
+impl Pool for CapturePool {
+    fn capabilities(&self) -> neotales_dbapi::Capabilities {
+        neotales_dbapi::Capabilities {
+            transactions: true,
+            ..neotales_dbapi::Capabilities::default()
+        }
+    }
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        Some(neotales_dbapi::Dialect::Postgres)
+    }
+    fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
+        let seen_sql = std::sync::Arc::clone(&self.seen_sql);
+        Box::pin(async move { Ok(Box::new(CaptureSession { seen_sql }) as Box<dyn Session>) })
+    }
+}
+
+impl Session for CaptureSession {
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        Some(neotales_dbapi::Dialect::Postgres)
+    }
+    fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        self.seen_sql.lock().unwrap().push(sql.to_owned());
+        Box::pin(async { Ok(0) })
+    }
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.seen_sql.lock().unwrap().push(sql.to_owned());
+        Box::pin(async { Ok(Box::new(BufferedReader::new(Vec::new())) as Box<dyn Reader>) })
+    }
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn begin_async<'a>(
+        &'a mut self,
+        _: neotales_dbapi::TxOptions,
+    ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+        let seen_sql = std::sync::Arc::clone(&self.seen_sql);
+        Box::pin(async move {
+            Ok(Box::new(CaptureTx {
+                seen_sql,
+                _marker: PhantomData,
+            }) as Box<dyn Transaction<'a> + 'a>)
+        })
+    }
+}
+
+impl<'session> Transaction<'session> for CaptureTx<'session> {
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        Some(neotales_dbapi::Dialect::Postgres)
+    }
+    fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        self.seen_sql.lock().unwrap().push(sql.to_owned());
+        Box::pin(async { Ok(0) })
+    }
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.seen_sql.lock().unwrap().push(sql.to_owned());
+        Box::pin(async { Ok(Box::new(BufferedReader::new(Vec::new())) as Box<dyn Reader>) })
+    }
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback_to_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn runner_exists_and_select_builder_count_guards() {
+    use neotales_dbapi::query::{Expr, LockMode, Select};
+    use neotales_dbapi::{PoolQueryExt, SessionQueryExt, TransactionQueryExt, col};
+    use std::sync::{Arc, Mutex};
+
+    let seen_sql = Arc::new(Mutex::new(Vec::new()));
+    let pool = CapturePool {
+        seen_sql: Arc::clone(&seen_sql),
+    };
+    let select = Select::from_table("users")
+        .select(["id", "email"])
+        .where_eq("active", true)
+        .limit(50);
+    assert!(!block_on(pool.query(&select).exists()).unwrap());
+    let mut session = CaptureSession {
+        seen_sql: Arc::clone(&seen_sql),
+    };
+    assert!(!block_on(session.query(&select).exists()).unwrap());
+    let mut tx = CaptureTx {
+        seen_sql: Arc::clone(&seen_sql),
+        _marker: PhantomData,
+    };
+    assert!(!block_on(tx.query(&select).exists()).unwrap());
+
+    let recorded = seen_sql.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    for sql in recorded.iter() {
+        assert_eq!(
+            sql,
+            "SELECT 1 FROM \"users\" WHERE (\"active\" = $1) LIMIT 1"
+        );
+    }
+    drop(recorded);
+
+    assert_eq!(
+        block_on(pool.from("users").lock(LockMode::ForUpdate).count())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        block_on(
+            pool.from("users")
+                .having(Expr::count_all().gt(1_i64))
+                .count()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        block_on(
+            pool.from("users")
+                .with_cte("c", Select::from_table("t").select(col!("id")))
+                .count()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+}

@@ -437,6 +437,24 @@ impl Client {
         query::query(&self.inner, statement, params).await
     }
 
+    /// Like `Client::query_raw`, specifying explicit PostgreSQL result format codes (`0` = text,
+    /// `1` = binary) per column or as a single uniform format slice.
+    pub async fn query_raw_with_formats<T, P, I>(
+        &self,
+        statement: &T,
+        params: I,
+        result_formats: &[i16],
+    ) -> Result<RowStream, Error>
+    where
+        T: ?Sized + ToStatement,
+        P: BorrowToSql,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let statement = statement.__convert().into_statement(&self.inner).await?;
+        query::query_with_formats(&self.inner, statement, params, result_formats).await
+    }
+
     /// Like `query`, but requires the types of query parameters to be explicitly specified.
     ///
     /// Compared to `query`, this method allows performing queries without three round trips (for

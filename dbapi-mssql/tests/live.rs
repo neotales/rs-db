@@ -12,8 +12,9 @@ use std::{
 
 use futures_util::TryStreamExt;
 use neotales_dbapi::{
-    Capabilities, DbEvent, DbType, ErrorKind, Operation, Parameter, PolicyPool, Pool, PoolPolicy,
-    QueryOptions, Row, RowLimit, Session, TelemetryOutcome, TxOptions, Value,
+    Capabilities, DbDate, DbDecimal, DbEvent, DbTimestamp, DbTimestampTz, DbType, DbUuid,
+    ErrorKind, Operation, Parameter, PolicyPool, Pool, PoolPolicy, QueryOptions, Row, RowLimit,
+    Session, TelemetryOutcome, TxOptions, Value,
 };
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 use testcontainers::{
@@ -302,9 +303,13 @@ async fn mssql_provider_contract() {
     );
 
     let provider = connect(port, &password).await;
-    omitted_exec_is_rejected(&provider, port, &password).await;
-    cr_terminated_line_comments_are_rejected(&provider, port, &password).await;
+    Box::pin(omitted_exec_is_rejected(&provider, port, &password)).await;
+    Box::pin(cr_terminated_line_comments_are_rejected(
+        &provider, port, &password,
+    ))
+    .await;
     round_trip_types(&provider).await;
+    round_trip_rich_types(port, &password).await;
     constraint_errors_are_sanitized(&provider).await;
     transactions_commit_rollback_and_isolation(&provider).await;
     update_statements_are_restricted_and_atomic(&provider).await;
@@ -323,31 +328,63 @@ async fn mssql_provider_contract() {
     drop(provider);
 }
 
+async fn connect_raw_tiberius(
+    port: u16,
+    password: &str,
+) -> tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>> {
+    use tokio_util::compat::TokioAsyncWriteCompatExt as _;
+    let mut cfg = tiberius::Config::new();
+    cfg.host("127.0.0.1");
+    cfg.port(port);
+    cfg.database("master");
+    cfg.authentication(tiberius::AuthMethod::sql_server("sa", password));
+    cfg.encryption(tiberius::EncryptionLevel::Required);
+    cfg.trust_cert();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    Box::pin(tiberius::Client::connect(cfg, tcp.compat_write()))
+        .await
+        .unwrap()
+}
+
+async fn run_raw_simple(
+    client: &mut tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>,
+    sql: &str,
+) {
+    use futures_util::TryStreamExt as _;
+    let mut stream = client.simple_query(sql).await.unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+}
+
+async fn query_raw_scalar_i32(
+    client: &mut tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>,
+    sql: &str,
+) -> Option<i32> {
+    use futures_util::TryStreamExt as _;
+    let mut stream = client.simple_query(sql).await.unwrap();
+    let mut out = None;
+    while let Some(item) = stream.try_next().await.unwrap() {
+        if let tiberius::QueryItem::Row(row) = item
+            && out.is_none()
+        {
+            out = row.get::<i32, _>(0);
+        }
+    }
+    out
+}
+
 async fn omitted_exec_is_rejected(provider: &MssqlPoolProvider, port: u16, password: &str) {
-    use sqlx::Connection as _;
-    let url = format!("mssql://sa:{password}@127.0.0.1:{port}/master?trust_certificate=true");
-    let mut direct = sqlx_mssql_rs_core::MssqlConnection::connect(&url)
-        .await
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        "CREATE TABLE dbo.mssql_omitted_state (id INT)",
-    ))
-    .execute(&mut direct)
-    .await
-    .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
+    let mut direct = Box::pin(connect_raw_tiberius(port, password)).await;
+    run_raw_simple(&mut direct, "CREATE TABLE dbo.mssql_omitted_state (id INT)").await;
+    run_raw_simple(
+        &mut direct,
         "CREATE OR ALTER PROCEDURE dbo.mssql_omitted_exec AS INSERT INTO dbo.mssql_omitted_state VALUES (1)",
-    ))
-    .execute(&mut direct)
-    .await
-    .unwrap();
+    )
+    .await;
     // Prove this is executable server syntax and mutates state, without going through the guard.
-    sqlx::raw_sql(sqlx::AssertSqlSafe("dbo.mssql_omitted_exec"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    let count: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM dbo.mssql_omitted_state")
-        .fetch_one(&mut direct)
+    run_raw_simple(&mut direct, "dbo.mssql_omitted_exec").await;
+    let count = query_raw_scalar_i32(&mut direct, "SELECT COUNT(*) FROM dbo.mssql_omitted_state")
         .await
         .unwrap();
     assert_eq!(count, 1);
@@ -369,49 +406,22 @@ async fn omitted_exec_is_rejected(provider: &MssqlPoolProvider, port: u16, passw
     .await;
     assert_eq!(rows[0].get::<i64>("value").unwrap(), 1);
     drop(session);
-    sqlx::raw_sql(sqlx::AssertSqlSafe("DROP PROCEDURE dbo.mssql_omitted_exec"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe("DROP TABLE dbo.mssql_omitted_state"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
+    run_raw_simple(&mut direct, "DROP PROCEDURE dbo.mssql_omitted_exec").await;
+    run_raw_simple(&mut direct, "DROP TABLE dbo.mssql_omitted_state").await;
 
     // Reproduce SQL Server's dangerous completion behavior outside the provider:
     // NOEXEC can acknowledge COMMIT without executing it, and suppresses the state query.
-    sqlx::raw_sql(sqlx::AssertSqlSafe("BEGIN TRANSACTION"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe("SET NOEXEC ON"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe("COMMIT TRANSACTION"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    let suppressed = sqlx::query(sqlx::AssertSqlSafe(
-        "SELECT CAST(@@TRANCOUNT AS BIGINT), CAST(XACT_STATE() AS BIGINT)",
-    ))
-    .fetch_optional(&mut direct)
-    .await
-    .unwrap();
+    run_raw_simple(&mut direct, "BEGIN TRANSACTION").await;
+    run_raw_simple(&mut direct, "SET NOEXEC ON").await;
+    run_raw_simple(&mut direct, "COMMIT TRANSACTION").await;
+    let suppressed = query_raw_scalar_i32(&mut direct, "SELECT CAST(@@TRANCOUNT AS INT)").await;
     assert!(suppressed.is_none());
-    sqlx::raw_sql(sqlx::AssertSqlSafe("SET NOEXEC OFF"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    let count: i32 = sqlx::query_scalar("SELECT @@TRANCOUNT")
-        .fetch_one(&mut direct)
+    run_raw_simple(&mut direct, "SET NOEXEC OFF").await;
+    let count = query_raw_scalar_i32(&mut direct, "SELECT @@TRANCOUNT")
         .await
         .unwrap();
     assert_eq!(count, 1);
-    sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK TRANSACTION"))
-        .execute(&mut direct)
-        .await
-        .unwrap();
+    run_raw_simple(&mut direct, "ROLLBACK TRANSACTION").await;
 }
 
 async fn cr_terminated_line_comments_are_rejected(
@@ -419,34 +429,18 @@ async fn cr_terminated_line_comments_are_rejected(
     port: u16,
     password: &str,
 ) {
-    use futures_util::TryStreamExt as _;
-    use sqlx::Connection as _;
-
-    let url = format!("mssql://sa:{password}@127.0.0.1:{port}/master?trust_certificate=true");
-    let mut direct = sqlx_mssql_rs_core::MssqlConnection::connect(&url)
-        .await
-        .unwrap();
+    let mut direct = Box::pin(connect_raw_tiberius(port, password)).await;
     // Raw server behavior: CR ends a line comment, so SET NOEXEC ON executes and suppresses
     // the next statement until it is explicitly turned off.
-    let mut events = direct.fetch_events(sqlx::query("SELECT 1 AS a -- comment\rSET NOEXEC ON"));
-    while events.try_next().await.unwrap().is_some() {}
-    drop(events);
+    run_raw_simple(&mut direct, "SELECT 1 AS a -- comment\rSET NOEXEC ON").await;
     assert!(
-        sqlx::query("SELECT 1 AS a")
-            .fetch_optional(&mut direct)
+        query_raw_scalar_i32(&mut direct, "SELECT 1 AS a")
             .await
-            .unwrap()
             .is_none(),
         "CR must end the line comment so SET NOEXEC ON takes effect"
     );
-    sqlx::query("SET NOEXEC OFF")
-        .execute(&mut direct)
-        .await
-        .unwrap();
-    let value: i32 = sqlx::query_scalar("SELECT 1")
-        .fetch_one(&mut direct)
-        .await
-        .unwrap();
+    run_raw_simple(&mut direct, "SET NOEXEC OFF").await;
+    let value = query_raw_scalar_i32(&mut direct, "SELECT 1").await.unwrap();
     assert_eq!(value, 1);
     drop(direct);
 
@@ -596,6 +590,82 @@ async fn round_trip_types(provider: &MssqlPoolProvider) {
 
     let mut session = provider.acquire_async().await.unwrap();
     drop_table(session.as_mut(), table).await;
+}
+
+async fn round_trip_rich_types(port: u16, password: &str) {
+    let provider = MssqlPoolProvider::connect(config(port, password).extended_types(true))
+        .await
+        .unwrap();
+    let mut session = provider.acquire_async().await.unwrap();
+    let table = "mssql_rich_types";
+    drop_table(session.as_mut(), table).await;
+    run(
+        session.as_mut(),
+        &format!(
+            "CREATE TABLE dbo.{table} (
+                id BIGINT PRIMARY KEY,
+                uuid_col UNIQUEIDENTIFIER NOT NULL,
+                date_col DATE NOT NULL,
+                ts_col DATETIME2(6) NOT NULL,
+                tstz_col DATETIMEOFFSET(6) NOT NULL,
+                dec_col DECIMAL(18, 4) NOT NULL
+            )"
+        ),
+    )
+    .await;
+
+    let uuid = DbUuid::parse("123e4567-e89b-12d3-a456-426614174000").unwrap();
+    let date = DbDate::from_ymd(2026, 3, 15).unwrap();
+    let ts = DbTimestamp::parse("2026-03-15T12:34:56.789012").unwrap();
+    let tstz = DbTimestampTz::parse("2026-03-15T12:34:56.789012+02:00").unwrap();
+    let dec = DbDecimal::new("-12345.6789").unwrap();
+
+    session
+        .execute_async(
+            &format!("INSERT INTO dbo.{table} VALUES (@P1, @P2, @P3, @P4, @P5, @P6)"),
+            QueryOptions::new().bind_all(&[
+                i64_parameter(1),
+                Parameter::new(DbType::Uuid, Value::Uuid(*uuid.as_bytes())).unwrap(),
+                Parameter::new(DbType::Date, Value::Date(date.unix_days())).unwrap(),
+                Parameter::new(DbType::Timestamp, Value::Timestamp(ts.unix_micros())).unwrap(),
+                Parameter::new(DbType::TimestampTz, Value::TimestampTz(tstz.unix_micros()))
+                    .unwrap(),
+                Parameter::new(DbType::Decimal, Value::Decimal(dec.as_str().to_owned())).unwrap(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let rows = fetch(
+        session.as_mut(),
+        &format!(
+            "SELECT uuid_col, date_col, ts_col, tstz_col, dec_col FROM dbo.{table} WHERE id = 1"
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(rows[0].get::<DbUuid>("uuid_col").unwrap(), uuid);
+    assert_eq!(rows[0].get::<DbDate>("date_col").unwrap(), date);
+    assert_eq!(rows[0].get::<DbTimestamp>("ts_col").unwrap(), ts);
+    assert_eq!(rows[0].get::<DbTimestampTz>("tstz_col").unwrap(), tstz);
+    assert_eq!(rows[0].get::<DbDecimal>("dec_col").unwrap(), dec);
+
+    // Non-UTC DATETIMEOFFSET literal written via T-SQL must decode its UTC instant without
+    // double-applying the timezone offset.
+    let offset_rows = fetch(
+        session.as_mut(),
+        "SELECT CAST('2024-02-29 15:14:56.125000 +03:00' AS DATETIMEOFFSET(6)) AS dto_utc",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        offset_rows[0].get::<DbTimestampTz>("dto_utc").unwrap(),
+        DbTimestampTz::parse("2024-02-29T12:14:56.125000Z").unwrap()
+    );
+
+    drop_table(session.as_mut(), table).await;
+    drop(session);
+    provider.close().await;
 }
 
 async fn constraint_errors_are_sanitized(provider: &MssqlPoolProvider) {
@@ -1125,7 +1195,7 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
     let original = "SELECT /* ? @P99 /* nested */ */ CAST(text AS NVARCHAR(MAX)) AS sql_text FROM sys.dm_exec_requests CROSS APPLY sys.dm_exec_sql_text(sql_handle) WHERE session_id = @@SPID AND 1 = @P1 AND 1 = @P1";
     let rows = fetch(session.as_mut(), original, &[i64_parameter(1)]).await;
     let observed = rows[0].get::<String>("sql_text").unwrap();
-    assert_eq!(observed.strip_prefix("(@P1 bigint )"), Some(original));
+    assert_eq!(observed.strip_prefix("(@P1 bigint)"), Some(original));
     for bad in [
         "SELECT @P2",
         "SELECT @P1, @P3",

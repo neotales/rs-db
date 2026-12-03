@@ -44,7 +44,7 @@ tokio = { version = "1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io-util", "codec"] }
 tower = { version = "0.4", features = ["util"] }
 tracing = { version = "0.1", default-features = false }
-url = "2"
+url = "2.5.9"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("core", "replication", "sync", "wasm", "cloudflare", "encryption"))'] }

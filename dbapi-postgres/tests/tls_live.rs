@@ -9,8 +9,8 @@ use neotales_dbapi::{
     DbType, ErrorKind as DbErrorKind, Parameter, Pool as DbPool, QueryOptions, RowLimit, TxOptions,
     Value,
 };
+use neotales_dbapi_postgres::tls::{VerifiedTls, connect};
 use neotales_dbapi_postgres::{PoolOptions, PostgresPool, experimental as experimental_pool};
-use neotales_dbapi_postgres_tls::{VerifiedTls, connect};
 use neotales_tokio_postgres::{Config, config::SslMode};
 use std::{
     sync::{Arc, Mutex},

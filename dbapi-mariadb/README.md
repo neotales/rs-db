@@ -54,8 +54,9 @@ own provider and test lane.
 ## Scope
 
 MariaDB implementation of the driver-neutral
-[`neotales-dbapi`](https://docs.rs/neotales-dbapi) contract. The public API does
-not expose `SQLx` or MySQL-driver types.
+[`neotales-dbapi`](https://docs.rs/neotales-dbapi) contract. The crate uses
+`neotales-mysql-wire` (via `neotales-dbapi-mysql`) with zero `SQLx` or
+OpenSSL dependencies.
 
 ## Scope and reuse decision
 
@@ -74,7 +75,7 @@ shared. MariaDB-specific behaviour covered by the lane:
 - MariaDB's default SQL mode (`NO_AUTO_CREATE_USER` and no `ANSI_QUOTES` or
   `NO_BACKSLASH_ESCAPES`) and rejection of sessions that inherit an unsafe mode;
 - MariaDB error numbers for duplicate/foreign-key/not-null/check/syntax/lock
-  failures, including `SQLx`'s MariaDB `4025` check-constraint mapping;
+  failures, including MariaDB `4025` check-constraint mapping;
 - `TINYINT(1)` as integer `I64`, `DOUBLE` as `F64`, text/blob types, `YEAR`,
   `BIT`, unsigned overflow, `SET` as `Text`, and unsupported `DECIMAL`/`DATE`
   values failing with `Decode`;

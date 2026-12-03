@@ -16,10 +16,26 @@ default = []
 # The blocking adapter owns dedicated worker threads and therefore needs a runtime. The
 # synchronous traits in `sync` and the asynchronous contract itself do not.
 blocking = ["dep:tokio"]
+# Shared async connection pool and lease management over Tokio.
+pool = ["dep:tokio"]
+# Procedural macros (`FromRow`, `Table`, and `sql!`).
+macros = ["dep:neotales-dbapi-macros"]
+# Optional ecosystem type conversions for `uuid`, `chrono`, `time`, `rust_decimal`, and `serde_json`.
+uuid = ["dep:uuid"]
+chrono = ["dep:chrono"]
+time = ["dep:time"]
+rust_decimal = ["dep:rust_decimal"]
+serde_json = ["dep:serde_json"]
 
 [dependencies]
 futures-core.workspace = true
 neotales-resilience.workspace = true
+neotales-dbapi-macros = { path = "../dbapi-macros", version = "=0.0.0-alpha.0", optional = true }
+uuid = { version = "1", default-features = false, optional = true }
+chrono = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
+time = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
+rust_decimal = { version = "1", default-features = false, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"], optional = true }

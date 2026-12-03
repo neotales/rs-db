@@ -23,22 +23,21 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Every workspace member, including the deliberately unpublished direct MSSQL
-# provider. Its exact requirements still have to resolve locally. The detached
-# D1 emulator and the vendored quiet roots are not members and are not rewritten.
+# Every workspace member. The detached D1 emulator and tokio-postgres conformance
+# workspaces are excluded and are not rewritten.
 MANIFESTS = [
     "dbapi/Cargo.toml",
+    "dbapi-macros/Cargo.toml",
+    "dbapi-tls/Cargo.toml",
+    "mysql-wire/Cargo.toml",
     "dbapi-clickhouse/Cargo.toml",
     "dbapi-d1/Cargo.toml",
     "dbapi-libsql/Cargo.toml",
     "dbapi-mariadb/Cargo.toml",
     "dbapi-mssql/Cargo.toml",
-    "dbapi-mssql-direct/Cargo.toml",
     "dbapi-mysql/Cargo.toml",
     "dbapi-postgres/Cargo.toml",
-    "dbapi-postgres-tls/Cargo.toml",
     "dbapi-sqlite/Cargo.toml",
-    "dbapi-sqlite-direct/Cargo.toml",
     "klickhouse/Cargo.toml",
     "libsql/Cargo.toml",
     "migration/Cargo.toml",
@@ -49,7 +48,6 @@ MANIFESTS = [
     "migration-mysql/Cargo.toml",
     "migration-postgres/Cargo.toml",
     "migration-sqlite/Cargo.toml",
-    "sqlx-mssql/Cargo.toml",
     "tokio-postgres/Cargo.toml",
 ]
 
@@ -142,11 +140,8 @@ def verify() -> int:
     internal = {package["name"]: package["version"] for package in metadata["packages"]}
     expected = distinct[0] if len(distinct) == 1 else None
     for name, version in sorted(internal.items()):
-        if expected is not None and version != expected and not name.startswith("mssql-tds"):
-            # Vendored crates.io forks keep their own upstream versions.
-            vendored = {"mssql-tds", "native-tls", "tokio-native-tls"}
-            if name not in vendored:
-                problems.append(f"cargo metadata: {name} has version {version}, expected {expected}")
+        if expected is not None and version != expected:
+            problems.append(f"cargo metadata: {name} has version {version}, expected {expected}")
 
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)

@@ -1,4 +1,6 @@
-use super::{SqlServerBackend, valid_identifier, valid_identity};
+use super::{Error, SqlServerBackend, ensure_supported_version, valid_identifier, valid_identity};
+use neotales_dbapi::{BufferedReader, DbFuture, QueryOptions, Reader, Row, Transaction, Value};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 #[test]
@@ -77,4 +79,72 @@ fn identifiers_are_conservative() {
         assert!(!valid_identifier(value, 128));
     }
     assert!(!valid_identifier(&"a".repeat(129), 128));
+}
+
+#[tokio::test]
+async fn version_gate_supports_sql_server_14_plus_and_inspect_avoids_ddl() {
+    const VERSION_SQL: &str =
+        "SELECT CAST(SERVERPROPERTY(N'ProductMajorVersion') AS int) AS version";
+    struct ReplyTx(VecDeque<(&'static str, Vec<Row>)>);
+    impl<'session> Transaction<'session> for ReplyTx {
+        fn fetch_async<'a>(
+            &'a mut self,
+            sql: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+            let (expected, rows) = self.0.pop_front().expect("unexpected fetch");
+            assert_eq!(sql, expected);
+            Box::pin(async move { Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader>) })
+        }
+        fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+            panic!("no writes allowed");
+        }
+        fn execute_trusted_script_async<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, ()> {
+            panic!("no scripts allowed");
+        }
+        fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+            panic!("private helper test");
+        }
+        fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+            panic!("private helper test");
+        }
+    }
+    let row = |name: &str, value: Value| Row::new(vec![(name.to_owned(), value)]).unwrap();
+
+    for bad in [13, 12, 0, -1] {
+        let mut tx = ReplyTx(VecDeque::from([(
+            VERSION_SQL,
+            vec![row("version", Value::I64(bad))],
+        )]));
+        assert!(matches!(
+            ensure_supported_version(&mut tx).await,
+            Err(Error::UnsupportedVersion)
+        ));
+    }
+    for good in [14, 15, 16, 17] {
+        let mut tx = ReplyTx(VecDeque::from([(
+            VERSION_SQL,
+            vec![row("version", Value::I64(good))],
+        )]));
+        ensure_supported_version(&mut tx).await.unwrap();
+    }
+
+    let backend = SqlServerBackend::new("dbo", "history", Duration::from_secs(1)).unwrap();
+    let mut tx = ReplyTx(VecDeque::from([
+        (VERSION_SQL, vec![row("version", Value::I64(14))]),
+        (
+            "SELECT OBJECT_ID(N'[dbo].[history]') AS id",
+            vec![row("id", Value::Null(neotales_dbapi::DbType::I64))],
+        ),
+        (
+            "SELECT OBJECT_ID(N'[dbo].[history_modules]') AS id",
+            vec![row("id", Value::Null(neotales_dbapi::DbType::I64))],
+        ),
+    ]));
+    assert_eq!(backend.inspect_locked(&mut tx, "mod").await.unwrap(), None);
+    assert_eq!(tx.0.len(), 0);
 }

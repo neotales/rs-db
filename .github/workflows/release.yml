@@ -48,12 +48,12 @@ jobs:
       - name: Format
         run: >-
           cargo fmt
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-postgres -p neotales-dbapi-postgres-tls
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-dbapi-postgres
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
@@ -65,12 +65,12 @@ jobs:
       - name: Clippy
         run: >-
           cargo clippy
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-postgres -p neotales-dbapi-postgres-tls
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-dbapi-postgres
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
@@ -79,11 +79,11 @@ jobs:
       - name: Test
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-d1 -p neotales-dbapi-sqlite -p neotales-dbapi-sqlite-direct
+          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
-          -p neotales-dbapi-mssql-direct
-          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres -p neotales-sqlx-mssql
+          -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
@@ -128,18 +128,18 @@ jobs:
               "neotales-klickhouse": "klickhouse/Cargo.toml",
               "neotales-libsql": "libsql/Cargo.toml",
               "neotales-tokio-postgres": "tokio-postgres/Cargo.toml",
+              "neotales-dbapi-tls": "dbapi-tls/Cargo.toml",
+              "neotales-dbapi-macros": "dbapi-macros/Cargo.toml",
               "neotales-dbapi": "dbapi/Cargo.toml",
               "neotales-migration": "migration/Cargo.toml",
-              "neotales-sqlx-mssql": "sqlx-mssql/Cargo.toml",
+              "neotales-mysql-wire": "mysql-wire/Cargo.toml",
               "neotales-dbapi-d1": "dbapi-d1/Cargo.toml",
               "neotales-dbapi-sqlite": "dbapi-sqlite/Cargo.toml",
-              "neotales-dbapi-sqlite-direct": "dbapi-sqlite-direct/Cargo.toml",
               "neotales-dbapi-libsql": "dbapi-libsql/Cargo.toml",
               "neotales-dbapi-mysql": "dbapi-mysql/Cargo.toml",
               "neotales-dbapi-mariadb": "dbapi-mariadb/Cargo.toml",
               "neotales-dbapi-mssql": "dbapi-mssql/Cargo.toml",
               "neotales-dbapi-clickhouse": "dbapi-clickhouse/Cargo.toml",
-              "neotales-dbapi-postgres-tls": "dbapi-postgres-tls/Cargo.toml",
               "neotales-dbapi-postgres": "dbapi-postgres/Cargo.toml",
               "neotales-migration-sqlite": "migration-sqlite/Cargo.toml",
               "neotales-migration-libsql": "migration-libsql/Cargo.toml",
@@ -220,18 +220,18 @@ jobs:
             neotales-klickhouse
             neotales-libsql
             neotales-tokio-postgres
+            neotales-dbapi-tls
+            neotales-dbapi-macros
             neotales-dbapi
             neotales-migration
-            neotales-sqlx-mssql
+            neotales-mysql-wire
             neotales-dbapi-d1
             neotales-dbapi-sqlite
-            neotales-dbapi-sqlite-direct
             neotales-dbapi-libsql
             neotales-dbapi-mysql
             neotales-dbapi-mariadb
             neotales-dbapi-mssql
             neotales-dbapi-clickhouse
-            neotales-dbapi-postgres-tls
             neotales-dbapi-postgres
             neotales-migration-sqlite
             neotales-migration-libsql
@@ -247,18 +247,18 @@ jobs:
               neotales-klickhouse) echo klickhouse/Cargo.toml ;;
               neotales-libsql) echo libsql/Cargo.toml ;;
               neotales-tokio-postgres) echo tokio-postgres/Cargo.toml ;;
+              neotales-dbapi-tls) echo dbapi-tls/Cargo.toml ;;
+              neotales-dbapi-macros) echo dbapi-macros/Cargo.toml ;;
               neotales-dbapi) echo dbapi/Cargo.toml ;;
               neotales-migration) echo migration/Cargo.toml ;;
-              neotales-sqlx-mssql) echo sqlx-mssql/Cargo.toml ;;
+              neotales-mysql-wire) echo mysql-wire/Cargo.toml ;;
               neotales-dbapi-d1) echo dbapi-d1/Cargo.toml ;;
               neotales-dbapi-sqlite) echo dbapi-sqlite/Cargo.toml ;;
-              neotales-dbapi-sqlite-direct) echo dbapi-sqlite-direct/Cargo.toml ;;
               neotales-dbapi-libsql) echo dbapi-libsql/Cargo.toml ;;
               neotales-dbapi-mysql) echo dbapi-mysql/Cargo.toml ;;
               neotales-dbapi-mariadb) echo dbapi-mariadb/Cargo.toml ;;
               neotales-dbapi-mssql) echo dbapi-mssql/Cargo.toml ;;
               neotales-dbapi-clickhouse) echo dbapi-clickhouse/Cargo.toml ;;
-              neotales-dbapi-postgres-tls) echo dbapi-postgres-tls/Cargo.toml ;;
               neotales-dbapi-postgres) echo dbapi-postgres/Cargo.toml ;;
               neotales-migration-sqlite) echo migration-sqlite/Cargo.toml ;;
               neotales-migration-libsql) echo migration-libsql/Cargo.toml ;;

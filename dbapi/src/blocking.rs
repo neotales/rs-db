@@ -56,13 +56,18 @@
 use std::{
     cell::Cell,
     fmt,
+    future::Future,
     marker::PhantomData,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
+
+const DROP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -70,8 +75,9 @@ use tokio::sync::{
 };
 
 use super::{
-    Capabilities, DbError, ErrorKind, Pool as AsyncPool, QueryOptions, Reader as AsyncReader, Row,
-    Session as AsyncSession, Transaction as AsyncTransaction, TxOptions,
+    Capabilities, DbError, Dialect, ErrorKind, Pool as AsyncPool, QueryOptions,
+    Reader as AsyncReader, Row, Session as AsyncSession, Transaction as AsyncTransaction,
+    TxOptions,
 };
 use crate::sync;
 
@@ -142,6 +148,19 @@ enum TransactionCommand {
         options: QueryOptions,
         reply: Reply<()>,
     },
+    Savepoint {
+        name: String,
+        reply: Reply<()>,
+    },
+    ReleaseSavepoint {
+        name: String,
+        reply: Reply<()>,
+    },
+    RollbackToSavepoint {
+        name: String,
+        reply: Reply<()>,
+    },
+    Poison,
     Commit(Reply<()>),
     Rollback(Reply<()>),
     Close(SyncSender<()>),
@@ -207,23 +226,109 @@ fn send_transaction<T>(
     response.recv().map_err(|_| lost_reply(lost))?
 }
 
-fn run_worker<T, F>(lost: ErrorKind, work: F) -> Result<T, DbError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, DbError> + Send + 'static,
-{
-    reject_reentrant()?;
-    let (reply, response) = mpsc::sync_channel(1);
-    let worker = thread::Builder::new()
-        .name("neotales-dbapi-blocking-pool".to_owned())
-        .spawn(move || {
-            mark_worker_thread();
-            let _ = reply.send(work());
-        })
-        .map_err(|_| worker_error())?;
-    let result = response.recv().map_err(|_| lost_reply(lost))?;
-    let _ = worker.join();
-    result
+type PoolTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct SharedPoolWorkerInner {
+    sender: Option<UnboundedSender<PoolTask>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for SharedPoolWorkerInner {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if !in_worker_thread()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct SharedPoolWorker {
+    state: Mutex<Option<SharedPoolWorkerInner>>,
+}
+
+impl SharedPoolWorker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    fn ensure_sender(&self) -> Result<UnboundedSender<PoolTask>, DbError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(inner) = guard.as_ref()
+            && let Some(sender) = inner.sender.as_ref()
+            && !sender.is_closed()
+        {
+            return Ok(sender.clone());
+        }
+        *guard = None;
+        let (sender, mut receiver) = unbounded_channel::<PoolTask>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), DbError>>(1);
+        let worker = thread::Builder::new()
+            .name("neotales-dbapi-blocking-pool".to_owned())
+            .spawn(move || {
+                mark_worker_thread();
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = ready_tx.send(Err(worker_error()));
+                    return;
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                runtime.block_on(async move {
+                    while let Some(task) = receiver.recv().await {
+                        tokio::spawn(task);
+                    }
+                });
+            })
+            .map_err(|_| worker_error())?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                let cloned = sender.clone();
+                *guard = Some(SharedPoolWorkerInner {
+                    sender: Some(sender),
+                    worker: Some(worker),
+                });
+                Ok(cloned)
+            }
+            Ok(Err(error)) => {
+                drop(sender);
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(_) => {
+                drop(sender);
+                let _ = worker.join();
+                Err(worker_error())
+            }
+        }
+    }
+
+    fn run<T, F, Fut>(&self, lost: ErrorKind, build: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, DbError>> + Send + 'static,
+    {
+        reject_reentrant()?;
+        let sender = self.ensure_sender()?;
+        let (reply, response) = mpsc::sync_channel(1);
+        let fut = build();
+        let task: PoolTask = Box::pin(async move {
+            let result = fut.await;
+            let _ = reply.send(result);
+        });
+        sender.send(task).map_err(|_| worker_error())?;
+        response.recv().map_err(|_| lost_reply(lost))?
+    }
 }
 
 fn shutdown_requested(
@@ -235,12 +340,14 @@ fn shutdown_requested(
 
 /// A [`crate::sync::Pool`] backed by an asynchronous [`crate::Pool`] on dedicated workers.
 ///
-/// Each call to [`crate::sync::Pool::acquire`] starts one worker thread that owns its runtime and
-/// its asynchronous session. The pool itself only holds a shared reference to the asynchronous
-/// pool, so it is cheap to clone and share between blocking callers.
+/// Pool-level `execute` and `fetch` calls share a lazy dedicated Tokio runtime worker, while each
+/// call to [`crate::sync::Pool::acquire`] starts one dedicated worker thread that owns its runtime
+/// and its asynchronous session. The pool itself is cheap to clone and shares both the asynchronous
+/// pool and the pool-level worker across clones.
 #[derive(Clone)]
 pub struct BlockingPool {
     inner: Arc<dyn AsyncPool>,
+    pool_worker: Arc<SharedPoolWorker>,
 }
 
 impl fmt::Debug for BlockingPool {
@@ -261,13 +368,24 @@ impl BlockingPool {
     /// Wraps a shared asynchronous pool.
     #[must_use]
     pub fn from_shared(pool: Arc<dyn AsyncPool>) -> Self {
-        Self { inner: pool }
+        Self {
+            inner: pool,
+            pool_worker: Arc::new(SharedPoolWorker::new()),
+        }
     }
 }
 
 impl sync::Pool for BlockingPool {
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
+    }
+
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn close(&self) {
+        self.inner.close();
     }
 
     fn defaults(&self) -> super::PoolDefaults {
@@ -283,13 +401,10 @@ impl sync::Pool for BlockingPool {
         options.validate_execute()?;
         let pool = Arc::clone(&self.inner);
         let sql = sql.to_owned();
-        run_worker(ErrorKind::WriteOutcomeUnknown, move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| worker_error())?;
-            runtime.block_on(async move { pool.execute_async(&sql, options).await })
-        })
+        self.pool_worker
+            .run(ErrorKind::WriteOutcomeUnknown, move || async move {
+                pool.execute_async(&sql, options).await
+            })
     }
 
     fn fetch(
@@ -300,16 +415,12 @@ impl sync::Pool for BlockingPool {
         let pool = Arc::clone(&self.inner);
         let sql = sql.to_owned();
         let limit = options.resolved_limit(pool.defaults());
-        let sets = run_worker(ErrorKind::WriteOutcomeUnknown, move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| worker_error())?;
-            runtime.block_on(async move {
+        let sets = self
+            .pool_worker
+            .run(ErrorKind::WriteOutcomeUnknown, move || async move {
                 let mut reader = pool.fetch_async(&sql, options).await?;
                 super::collect_sets(reader.as_mut(), limit).await
-            })
-        })?;
+            })?;
         Ok(Box::new(sync::BufferedReader::from_sets(sets)))
     }
 }
@@ -321,6 +432,7 @@ impl sync::Pool for BlockingPool {
 /// reader or transaction cleanup, drop the asynchronous session, and exit.
 pub struct BlockingSession {
     defaults: super::PoolDefaults,
+    dialect: Option<Dialect>,
     commands: UnboundedSender<SessionCommand>,
     shutdown: watch::Sender<bool>,
     worker: Option<JoinHandle<()>>,
@@ -338,6 +450,7 @@ impl fmt::Debug for BlockingSession {
 impl BlockingSession {
     fn acquire(pool: Arc<dyn AsyncPool>) -> Result<Self, DbError> {
         let defaults = pool.defaults();
+        let fallback_dialect = pool.dialect();
         let (commands, command_rx) = unbounded_channel();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (ready, ready_rx) = mpsc::sync_channel(1);
@@ -355,7 +468,8 @@ impl BlockingSession {
                 runtime.block_on(async move {
                     match pool.acquire_async().await {
                         Ok(session) => {
-                            if ready.send(Ok(())).is_err() {
+                            let dialect = session.dialect().or(fallback_dialect);
+                            if ready.send(Ok(dialect)).is_err() {
                                 return;
                             }
                             serve_session(session, command_rx, shutdown_rx).await;
@@ -368,8 +482,9 @@ impl BlockingSession {
             })
             .map_err(|_| worker_error())?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(dialect)) => Ok(Self {
                 defaults,
+                dialect,
                 commands,
                 shutdown,
                 worker: Some(worker),
@@ -398,6 +513,10 @@ impl Drop for BlockingSession {
 }
 
 impl sync::Session for BlockingSession {
+    fn dialect(&self) -> Option<Dialect> {
+        self.dialect
+    }
+
     fn defaults(&self) -> super::PoolDefaults {
         self.defaults
     }
@@ -445,7 +564,11 @@ impl sync::Session for BlockingSession {
         let commands = send_session(&self.commands, ErrorKind::Connection, |reply| {
             SessionCommand::Begin { options, reply }
         })?;
-        Ok(Box::new(BlockingTransaction::new(commands, self.defaults)))
+        Ok(Box::new(BlockingTransaction::new(
+            commands,
+            self.defaults,
+            self.dialect,
+        )))
     }
 }
 
@@ -505,7 +628,7 @@ impl BlockingReader<'_> {
             .is_ok()
             && !in_worker_thread()
         {
-            let _ = response.recv();
+            let _ = response.recv_timeout(DROP_CLOSE_TIMEOUT);
         }
     }
 }
@@ -561,8 +684,10 @@ impl sync::Reader for BlockingReader<'_> {
 /// for it unless the caller is itself on the worker thread.
 pub struct BlockingTransaction<'session> {
     defaults: super::PoolDefaults,
+    dialect: Option<Dialect>,
     commands: UnboundedSender<TransactionCommand>,
     finished: bool,
+    poisoned: bool,
     _borrow: PhantomData<&'session mut ()>,
 }
 
@@ -576,11 +701,17 @@ impl fmt::Debug for BlockingTransaction<'_> {
 }
 
 impl BlockingTransaction<'_> {
-    fn new(commands: UnboundedSender<TransactionCommand>, defaults: super::PoolDefaults) -> Self {
+    fn new(
+        commands: UnboundedSender<TransactionCommand>,
+        defaults: super::PoolDefaults,
+        dialect: Option<Dialect>,
+    ) -> Self {
         Self {
             commands,
             defaults,
+            dialect,
             finished: false,
+            poisoned: false,
             _borrow: PhantomData,
         }
     }
@@ -588,7 +719,7 @@ impl BlockingTransaction<'_> {
     fn close(&self) {
         let (ack, response) = mpsc::sync_channel(1);
         if self.commands.send(TransactionCommand::Close(ack)).is_ok() && !in_worker_thread() {
-            let _ = response.recv();
+            let _ = response.recv_timeout(DROP_CLOSE_TIMEOUT);
         }
     }
 }
@@ -602,10 +733,17 @@ impl Drop for BlockingTransaction<'_> {
 }
 
 impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        self.dialect
+    }
+
     fn defaults(&self) -> super::PoolDefaults {
         self.defaults
     }
     fn execute(&mut self, sql: &str, options: QueryOptions) -> Result<u64, DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         options.validate_execute()?;
         send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Execute {
@@ -621,6 +759,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Box<dyn sync::Reader + '_>, DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         let commands = send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Fetch {
                 sql: sql.to_owned(),
@@ -632,6 +773,9 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
     }
 
     fn execute_trusted_script(&mut self, sql: &str, options: QueryOptions) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         send_transaction(&self.commands, ErrorKind::WriteOutcomeUnknown, |reply| {
             TransactionCommand::Script {
                 sql: sql.to_owned(),
@@ -643,11 +787,50 @@ impl<'session> sync::Transaction<'session> for BlockingTransaction<'session> {
 
     fn commit(mut self: Box<Self>) -> Result<(), DbError> {
         self.finished = true;
+        if self.poisoned {
+            self.close();
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         send_transaction(
             &self.commands,
             ErrorKind::CommitOutcomeUnknown,
             TransactionCommand::Commit,
         )
+    }
+
+    fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        let name = name.to_owned();
+        send_transaction(&self.commands, ErrorKind::Connection, |reply| {
+            TransactionCommand::Savepoint { name, reply }
+        })
+    }
+
+    fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        let name = name.to_owned();
+        send_transaction(&self.commands, ErrorKind::Connection, |reply| {
+            TransactionCommand::ReleaseSavepoint { name, reply }
+        })
+    }
+
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        let name = name.to_owned();
+        send_transaction(&self.commands, ErrorKind::Connection, |reply| {
+            TransactionCommand::RollbackToSavepoint { name, reply }
+        })
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.commands.send(TransactionCommand::Poison);
     }
 
     fn rollback(mut self: Box<Self>) -> Result<(), DbError> {
@@ -784,6 +967,126 @@ async fn serve_reader(
     }
 }
 
+async fn dispatch_tx_command<'session>(
+    transaction: &mut (dyn AsyncTransaction<'session> + 'session),
+    command: TransactionCommand,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<TransactionEnd> {
+    match command {
+        TransactionCommand::Execute {
+            sql,
+            options,
+            reply,
+        } => {
+            let result = transaction.execute_async(&sql, options).await;
+            reply
+                .send(result)
+                .is_err()
+                .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::Fetch {
+            sql,
+            options,
+            reply,
+        } => {
+            let end = match transaction.fetch_async(&sql, options).await {
+                Ok(mut reader) => {
+                    let (reader_commands, mut reader_rx) = unbounded_channel();
+                    if reply.send(Ok(reader_commands)).is_err() {
+                        let _ = reader.finish_async().await;
+                        ReaderEnd::Discard
+                    } else {
+                        serve_reader(reader.as_mut(), &mut reader_rx, shutdown).await
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    ReaderEnd::Closed
+                }
+            };
+            match end {
+                ReaderEnd::Closed => None,
+                ReaderEnd::Shutdown => Some(TransactionEnd::Shutdown),
+                ReaderEnd::Discard => Some(TransactionEnd::Discard),
+            }
+        }
+        TransactionCommand::Script {
+            sql,
+            options,
+            reply,
+        } => {
+            let result = transaction
+                .execute_trusted_script_async(&sql, options)
+                .await;
+            reply
+                .send(result)
+                .is_err()
+                .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::Savepoint { name, reply } => {
+            let result = transaction.savepoint_async(&name).await;
+            reply
+                .send(result)
+                .is_err()
+                .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::ReleaseSavepoint { name, reply } => {
+            let result = transaction.release_savepoint_async(&name).await;
+            reply
+                .send(result)
+                .is_err()
+                .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::RollbackToSavepoint { name, reply } => {
+            let result = transaction.rollback_to_savepoint_async(&name).await;
+            reply
+                .send(result)
+                .is_err()
+                .then_some(TransactionEnd::Discard)
+        }
+        TransactionCommand::Poison => {
+            transaction.poison();
+            None
+        }
+        TransactionCommand::Commit(_)
+        | TransactionCommand::Rollback(_)
+        | TransactionCommand::Close(_) => {
+            unreachable!("terminal commands handled directly")
+        }
+    }
+}
+
+async fn finish_tx_terminal<'session>(
+    transaction: Box<dyn AsyncTransaction<'session> + 'session>,
+    command: TransactionCommand,
+) -> TransactionEnd {
+    let ok = match command {
+        TransactionCommand::Commit(reply) => {
+            let result = transaction.commit_async().await;
+            let ok = result.is_ok();
+            let _ = reply.send(result);
+            ok
+        }
+        TransactionCommand::Rollback(reply) => {
+            let result = transaction.rollback_async().await;
+            let ok = result.is_ok();
+            let _ = reply.send(result);
+            ok
+        }
+        TransactionCommand::Close(ack) => {
+            let result = transaction.rollback_async().await;
+            let _ = ack.send(());
+            result.is_ok()
+        }
+        _ => unreachable!(),
+    };
+    if ok {
+        TransactionEnd::Continue
+    } else {
+        TransactionEnd::Discard
+    }
+}
+
 async fn serve_transaction<'session>(
     mut transaction: Box<dyn AsyncTransaction<'session> + 'session>,
     commands: &mut UnboundedReceiver<TransactionCommand>,
@@ -804,75 +1107,16 @@ async fn serve_transaction<'session>(
                     return TransactionEnd::Shutdown;
                 };
                 match command {
-                    TransactionCommand::Execute { sql, options, reply } => {
-                        let result = transaction.execute_async(&sql, options).await;
-                        if reply.send(result).is_err() {
+                    cmd @ (TransactionCommand::Commit(_)
+                        | TransactionCommand::Rollback(_)
+                        | TransactionCommand::Close(_)) => {
+                        return finish_tx_terminal(transaction, cmd).await;
+                    }
+                    cmd => {
+                        if let Some(end) = dispatch_tx_command(transaction.as_mut(), cmd, shutdown).await {
                             let _ = transaction.rollback_async().await;
-                            return TransactionEnd::Discard;
+                            return end;
                         }
-                    }
-                    TransactionCommand::Fetch { sql, options, reply } => {
-                        let end = {
-                            let fetched = transaction.fetch_async(&sql, options)
-                                .await;
-                            match fetched {
-                                Ok(mut reader) => {
-                                    let (reader_commands, mut reader_rx) = unbounded_channel();
-                                    if reply.send(Ok(reader_commands)).is_err() {
-                                        let _ = reader.finish_async().await;
-                                        ReaderEnd::Discard
-                                    } else {
-                                        serve_reader(reader.as_mut(), &mut reader_rx, shutdown).await
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = reply.send(Err(error));
-                                    ReaderEnd::Closed
-                                }
-                            }
-                        };
-                        if end != ReaderEnd::Closed {
-                            let _ = transaction.rollback_async().await;
-                            return if end == ReaderEnd::Shutdown {
-                                TransactionEnd::Shutdown
-                            } else {
-                                TransactionEnd::Discard
-                            };
-                        }
-                    }
-                    TransactionCommand::Script { sql, options, reply } => {
-                        let result = transaction.execute_trusted_script_async(&sql, options).await;
-                        if reply.send(result).is_err() {
-                            let _ = transaction.rollback_async().await;
-                            return TransactionEnd::Discard;
-                        }
-                    }
-                    TransactionCommand::Commit(reply) => {
-                        let result = transaction.commit_async().await;
-                        let _ = reply.send(result);
-                        return if result.is_ok() {
-                            TransactionEnd::Continue
-                        } else {
-                            TransactionEnd::Discard
-                        };
-                    }
-                    TransactionCommand::Rollback(reply) => {
-                        let result = transaction.rollback_async().await;
-                        let _ = reply.send(result);
-                        return if result.is_ok() {
-                            TransactionEnd::Continue
-                        } else {
-                            TransactionEnd::Discard
-                        };
-                    }
-                    TransactionCommand::Close(ack) => {
-                        let result = transaction.rollback_async().await;
-                        let _ = ack.send(());
-                        return if result.is_ok() {
-                            TransactionEnd::Continue
-                        } else {
-                            TransactionEnd::Discard
-                        };
                     }
                 }
             }

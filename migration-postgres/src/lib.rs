@@ -9,7 +9,7 @@ use neotales_dbapi::{
     DbError, DbType, ErrorKind, IsolationLevel, Parameter, Pool, QueryOptions, RowLimit,
     Transaction, TxOptions, Value,
 };
-use neotales_migration::{FlattenManifest, Migrations};
+use neotales_migration::{FlattenManifest, Migrations, PersistedHistory};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -31,8 +31,8 @@ pub enum Error {
     /// Ledger verification failed with a stable, sanitized reason.
     #[error("migration history verification failed: {0}")]
     History(HistoryReason),
-    /// Only PostgreSQL major version 17 is supported by this ledger format verifier.
-    #[error("unsupported PostgreSQL server version; this backend requires major version 17")]
+    /// Only PostgreSQL major versions 13 and newer are supported by this ledger format verifier.
+    #[error("unsupported PostgreSQL server version; this backend requires major version 13+")]
     UnsupportedVersion,
     /// A database operation failed; an unconfirmed commit may have succeeded.
     #[error("PostgreSQL operation failed or its outcome is unknown: {0}")]
@@ -414,6 +414,49 @@ impl PostgresBackend {
             .apply(transaction, &ledger, module, fingerprint, managed_objects)
             .await
     }
+
+    /// Inspects applied ledger history for `module` inside a read-only transaction without
+    /// creating or mutating ledger tables or schemas.
+    ///
+    /// Returns `Ok(None)` when the ledger tables do not exist yet or when `module` is not yet
+    /// registered; verifies ledger structure and consistency when tables exist.
+    ///
+    /// # Errors
+    /// Returns configuration, version, corrupted/partial history, or sanitized database errors.
+    pub async fn inspect(
+        &self,
+        pool: &dyn Pool,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        if module.is_empty() || module.len() > 255 || module.contains('\0') {
+            return Err(Error::Configuration);
+        }
+        let mut session = pool.acquire_async().await.map_err(Error::Acquire)?;
+        let mut transaction = session
+            .begin_async(TxOptions {
+                isolation: Some(IsolationLevel::ReadCommitted),
+                read_only: Some(true),
+            })
+            .await
+            .map_err(Error::Begin)?;
+        let result = self.inspect_locked(&mut *transaction, module).await;
+        let _ = transaction.rollback_async().await;
+        result
+    }
+
+    async fn inspect_locked(
+        &self,
+        transaction: &mut (dyn Transaction<'_> + '_),
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        ensure_supported_version(transaction).await?;
+        transaction
+            .execute_trusted_script_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
+            .await
+            .map_err(Error::Database)?;
+        let ledger = ledger::Ledger::new(&self.schema, &self.table);
+        ledger.inspect_persisted(transaction, module).await
+    }
 }
 
 async fn ensure_supported_version(
@@ -431,7 +474,7 @@ async fn ensure_supported_version(
         .ok_or_else(|| Error::Database(DbError::new(ErrorKind::Decode)))?
         .get::<i64>("version")
         .map_err(Error::Database)?;
-    if version / 10_000 != 17 {
+    if version / 10_000 < 13 {
         return Err(Error::UnsupportedVersion);
     }
     Ok(())

@@ -2,17 +2,17 @@
 resolver = "3"
 members = [
   "dbapi",
+  "dbapi-macros",
+  "dbapi-tls",
+  "mysql-wire",
   "dbapi-clickhouse",
   "dbapi-d1",
   "dbapi-libsql",
   "dbapi-mariadb",
   "dbapi-mssql",
-  "dbapi-mssql-direct",
   "dbapi-mysql",
   "dbapi-postgres",
-  "dbapi-postgres-tls",
   "dbapi-sqlite",
-  "dbapi-sqlite-direct",
   "klickhouse",
   "libsql",
   "migration",
@@ -23,15 +23,11 @@ members = [
   "migration-mysql",
   "migration-postgres",
   "migration-sqlite",
-  "sqlx-mssql",
   "tokio-postgres",
 ]
 # The D1 emulator and the tokio-postgres conformance harness are detached test
-# workspaces, not members. Cargo still counts a path dependency under the root
-# as a workspace package, so the three quiet roots under
-# dbapi-mssql-direct/vendor are members even though they are vendored forks.
-# That is why CI selects the crates it ships by name instead of using
-# `--workspace` for lint and test gates.
+# workspaces, not members. CI selects packages explicitly by name where
+# fixture-free and live lanes differ.
 exclude = [
   "dbapi-d1/emulator/worker",
   "tokio-postgres/conformance",
@@ -56,7 +52,7 @@ sha2 = "0.10"
 tempfile = "3.24"
 thiserror = "2.0"
 tokio = { version = "1.47", features = ["macros", "rt", "sync", "time"] }
-url = "2.5"
+url = "2.5.9"
 # 1.9.1 redacts `Zeroizing`'s Debug output. neotales-keepass was tested against
 # 1.9.0, and its hand-written Debug impl exists because that version prints the
 # wrapped secret. Keep this pinned until that impl is revisited.

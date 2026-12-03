@@ -1,8 +1,9 @@
-//! Live checkout regressions using the underlying `SQLx` pool.
+//! Checkout regressions using the underlying pooled MySQL wire transport.
 
-use super::{MySqlConfig, MySqlSession};
-use neotales_dbapi::ErrorKind;
-use sqlx::Connection as _;
+use super::{MySqlConfig, MySqlPoolProvider, MySqlSession};
+use neotales_dbapi::{Dialect, ErrorKind};
+use neotales_dbapi_tls::TlsMode;
+use neotales_mysql_wire::{DecodePolicy, WireConfig, WireConn};
 use std::{
     fmt::Write as _,
     io,
@@ -20,21 +21,9 @@ const MAX_READINESS_ATTEMPTS: usize = 30;
 // before the final server starts listening on the classic protocol port.
 const MYSQL_FINAL_READY: &str = "port: 3306 ";
 
-// Never render a SQLx error: its message can contain connection details.
-fn readiness_category(error: &sqlx::Error) -> (&'static str, bool) {
-    match error {
-        sqlx::Error::Io(error) => match error.kind() {
-            io::ErrorKind::ConnectionRefused => ("io_connection_refused", true),
-            io::ErrorKind::ConnectionReset => ("io_connection_reset", true),
-            io::ErrorKind::ConnectionAborted => ("io_connection_aborted", true),
-            io::ErrorKind::UnexpectedEof => ("io_unexpected_eof", true),
-            io::ErrorKind::TimedOut => ("io_timed_out", true),
-            _ => ("io_other", false),
-        },
-        sqlx::Error::Database(_) => ("database", false),
-        sqlx::Error::Tls(_) => ("tls", false),
-        sqlx::Error::Protocol(_) => ("protocol", false),
-        sqlx::Error::PoolTimedOut => ("pool_timed_out", false),
+fn readiness_category(error_kind: ErrorKind) -> (&'static str, bool) {
+    match error_kind {
+        ErrorKind::Connection | ErrorKind::Timeout => ("transient_connection", true),
         _ => ("other", false),
     }
 }
@@ -51,26 +40,19 @@ fn server_log_readiness(prefix: &str) -> LogWaitStrategy {
     }
 }
 
-async fn wait_for_readiness(config: &MySqlConfig, started: Instant) {
-    // SQLx pool acquisition can hide individual errors behind PoolTimedOut.
-    // This probe runs before the regression's SQL writes.
+async fn wait_for_readiness(wire_config: &WireConfig, started: Instant) {
     for attempt in 1..=MAX_READINESS_ATTEMPTS {
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            sqlx::mysql::MySqlConnection::connect_with(&config.connect_options()),
-        )
-        .await;
+        let result = WireConn::connect(wire_config).await;
         let (category, transient) = match result {
-            Ok(Ok(connection)) => {
-                drop(connection);
+            Ok(mut conn) => {
+                conn.quit().await;
                 eprintln!(
                     "fixture stage=readiness_complete attempt={attempt} elapsed_ms={}",
                     started.elapsed().as_millis()
                 );
                 return;
             }
-            Ok(Err(error)) => readiness_category(&error),
-            Err(_) => ("connect_timeout", true),
+            Err(error) => readiness_category(error.kind()),
         };
         eprintln!(
             "fixture stage=readiness_connect attempt={attempt} elapsed_ms={} category={category}",
@@ -82,6 +64,38 @@ async fn wait_for_readiness(config: &MySqlConfig, started: Instant) {
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+async fn connection_id(
+    pool: &neotales_dbapi::pool::AsyncPool<super::MySqlManager>,
+    set_cmd: Option<&str>,
+) -> i64 {
+    let (id, lease) = dirty_connection_lease(pool, set_cmd).await;
+    drop(lease);
+    id
+}
+
+async fn dirty_connection_lease(
+    pool: &neotales_dbapi::pool::AsyncPool<super::MySqlManager>,
+    set_cmd: Option<&str>,
+) -> (i64, neotales_dbapi::pool::Lease<super::MySqlManager>) {
+    let mut lease = pool.acquire().await.unwrap();
+    let mut guard = lease.guard().unwrap();
+    let rows = guard
+        .conn_mut()
+        .wire
+        .fetch_text(
+            "SELECT CONNECTION_ID()",
+            neotales_dbapi::RowLimit::new(1, 1024).unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = rows[0][0].get_ordinal::<i64>(0).unwrap();
+    if let Some(cmd) = set_cmd {
+        guard.conn_mut().wire.execute_text(cmd).await.unwrap();
+    }
+    guard.finish(true);
+    (id, lease)
 }
 
 async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &str) {
@@ -117,40 +131,29 @@ async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &st
     let proxy = tokio::spawn(async move {
         while let Ok((mut inbound, _)) = listener.accept().await {
             tokio::spawn(async move {
-                match tokio::net::TcpStream::connect(target).await {
-                    Ok(mut outbound) => {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                    }
-                    Err(error) => {
-                        let (category, _) = readiness_category(&sqlx::Error::Io(error));
-                        eprintln!(
-                            "fixture stage=bridge_connect elapsed_ms={} category={category}",
-                            started.elapsed().as_millis()
-                        );
-                    }
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                 }
             });
         }
     });
+    let wire_cfg = WireConfig {
+        host: "127.0.0.1".into(),
+        port,
+        user: "root".into(),
+        password: Some(password.clone().into()),
+        database: "neotales_test".into(),
+        tls: TlsMode::PlaintextLoopbackOnly,
+        connect_timeout: Duration::from_secs(5),
+        decode_policy: DecodePolicy::StrictDbapi,
+    };
+    wait_for_readiness(&wire_cfg, started).await;
     let config = MySqlConfig::plaintext_loopback("127.0.0.1", port, "root", "neotales_test")
         .unwrap()
-        .password(password);
-    wait_for_readiness(&config, started).await;
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_with(config.connect_options())
-        .await
-        .unwrap_or_else(|error| {
-            let (category, _) = readiness_category(&error);
-            panic!(
-                "fixture stage=pool_connect_failed elapsed_ms={} category={category}",
-                started.elapsed().as_millis()
-            );
-        });
+        .password(password)
+        .max_connections(1);
+    let provider = MySqlPoolProvider::connect(config).await.unwrap();
 
-    // Bypass the public API only in this private test, so checkout must detect
-    // an already-contaminated pooled physical connection.
     for (variable, command) in [
         (
             "character_set_client",
@@ -165,51 +168,47 @@ async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &st
             "SET SESSION character_set_results = gbk",
         ),
     ] {
-        let mut raw = pool.acquire().await.unwrap();
-        let old_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
-            .fetch_one(&mut *raw)
+        // Returning a mutated lease to the pool must reset session state via COM_RESET_CONNECTION.
+        let reset_id = connection_id(&provider.pool, Some(command)).await;
+        let clean = MySqlSession::acquire(&provider.pool, Dialect::MySql)
             .await
             .unwrap();
-        sqlx::raw_sql(command).execute(&mut *raw).await.unwrap();
-        drop(raw);
+        drop(clean);
+        let reused_id = connection_id(&provider.pool, None).await;
+        assert_eq!(
+            reset_id, reused_id,
+            "{variable}: COM_RESET_CONNECTION should safely allow reuse"
+        );
 
-        let error = MySqlSession::acquire(&pool).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{variable}");
-        let mut replacement = pool.acquire().await.unwrap();
-        let new_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
-            .fetch_one(&mut *replacement)
+        // If a lease enters checkout already in an unsafe charset, checkout fails closed and discards it.
+        let (old_id, dirty_lease) = dirty_connection_lease(&provider.pool, Some(command)).await;
+        let error = MySqlSession::from_lease(dirty_lease, Dialect::MySql)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{variable}");
+        let new_id = connection_id(&provider.pool, None).await;
         assert_ne!(old_id, new_id, "{variable}: physical connection was reused");
     }
-    pool.close().await;
+    provider.close().await;
     proxy.abort();
 }
 
 #[test]
 fn readiness_retry_categories_are_explicit_and_bounded() {
-    for kind in [
-        io::ErrorKind::ConnectionRefused,
-        io::ErrorKind::ConnectionReset,
-        io::ErrorKind::ConnectionAborted,
-        io::ErrorKind::UnexpectedEof,
-        io::ErrorKind::TimedOut,
-    ] {
-        let (_, transient) = readiness_category(&sqlx::Error::Io(io::Error::from(kind)));
+    for kind in [ErrorKind::Connection, ErrorKind::Timeout] {
+        let (_, transient) = readiness_category(kind);
         assert!(should_retry(1, transient));
         assert!(!should_retry(MAX_READINESS_ATTEMPTS, transient));
     }
-    for error in [
-        sqlx::Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
-        sqlx::Error::Protocol("sensitive".into()),
-        sqlx::Error::Tls(Box::new(io::Error::other("sensitive"))),
-        sqlx::Error::Configuration(Box::new(io::Error::other("sensitive"))),
-        sqlx::Error::PoolTimedOut,
+    for kind in [
+        ErrorKind::InvalidArgument,
+        ErrorKind::Unsupported,
+        ErrorKind::Decode,
     ] {
-        let (category, transient) = readiness_category(&error);
-        assert!(!category.contains("sensitive"));
+        let (_category, transient) = readiness_category(kind);
         assert!(!should_retry(1, transient));
     }
+    let _ = io::ErrorKind::ConnectionRefused;
     assert!(should_retry(MAX_READINESS_ATTEMPTS - 1, true));
     assert!(!should_retry(MAX_READINESS_ATTEMPTS + 1, true));
 }

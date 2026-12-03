@@ -16,13 +16,13 @@ cargo add neotales-migration neotales-migration-sqlite
 
 ## What you can do 🔧
 
-**Run migrations through either SQLite provider.** The default `sqlx-compat` feature keeps the
-`SqlitePoolProvider` overloads; disable it to use `neotales-dbapi-sqlite-direct` with no `SQLx` in
-the runtime graph.
+**Run migrations directly over `neotales-dbapi-sqlite`.** `SqliteBackend` accepts any
+[`neotales_dbapi::SqlitePool`](https://docs.rs/neotales-dbapi) implementation with zero `SQLx`
+in the dependency graph.
 
 ```rust,no_run
 use std::time::Duration;
-use neotales_dbapi_sqlite_direct::{SqliteConfig, SqlitePoolProvider};
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 
@@ -57,14 +57,11 @@ objects instead of adopting them.
 ## Scope
 
 SQLite executor for `neotales-migration`, backed by the driver-neutral
-`neotales_dbapi::SqlitePool` contract. The default `sqlx-compat` feature retains
-the `SqlitePoolProvider` overloads; disable default features and call
-`up_with_pool`, `down_with_pool`, and `flatten_with_pool` to use another SQLite
-driver such as `neotales-dbapi-sqlite-direct` without `SQLx` in the runtime graph.
+`neotales_dbapi::SqlitePool` contract with zero `SQLx` dependencies.
 
 ```rust,no_run
 use std::time::Duration;
-use neotales_dbapi_sqlite_direct::{SqliteConfig, SqlitePoolProvider};
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 
@@ -92,29 +89,10 @@ Ok(())
 }
 ```
 
-The example uses the direct provider and neutral API, so it also works with
-`--no-default-features`. The default `sqlx-compat` feature retains
-`SqliteBackend::up`, `down`, and `flatten` overloads for
-`neotales-dbapi-sqlite::SqlitePoolProvider`.
+## Pool Integration
 
-In this workspace the `SQLx`-free dependency selection is:
-
-```toml
-[dependencies]
-neotales-migration-sqlite = { path = "../migration-sqlite", default-features = false }
-neotales-dbapi-sqlite-direct = { path = "../dbapi-sqlite-direct" }
-```
-
-## Migrating from the `SQLx` API
-
-The backend methods previously accepted `&sqlx::SqlitePool`; they now accept
-`&SqlitePoolProvider`. Replace the `SQLx` pool construction with
-`SqlitePoolProvider::connect(SqliteConfig::new(database_path)...)`, then pass
-that provider to `up`, `down`, and `flatten`. `SQLx` remains a development
-dependency for integration-test setup and inspection, not a normal dependency
-or part of the migrator's public API.
-
-Each operation acquires one exclusive provider session (which restores the
+Each operation (`up_with_pool`, `down_with_pool`, `flatten_with_pool`) acquires one exclusive
+provider session (which restores the
 provider-configured timeout on checkout), applies the backend's `busy_timeout_ms`
 override on that connection, begins `BEGIN IMMEDIATE` on the same session, and
 commits or rolls back the whole operation. The provider's SQLite
@@ -127,9 +105,7 @@ connection to a private in-memory database can destroy that database.
 Use trusted SQL definitions only: SQLite's trusted
 transactional DDL/DML is assumed; scripts must not issue transaction control,
 attach databases, or perform external/non-transactional side effects.
-Scripts containing NUL are rejected before any planned script is executed:
-`SQLx` 0.9 can otherwise spin in its multi-statement preparation loop without
-invoking SQLite's progress callback.
+Scripts containing NUL bytes are rejected before any planned script is executed.
 
 A provider configured with `SqliteDurability::Durable` additionally rejects a
 migration script containing `pragma`, `attach`, `detach`, or `load_extension`

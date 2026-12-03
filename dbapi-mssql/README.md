@@ -53,24 +53,16 @@ not a SQL parser.
 
 ## Scope
 
-SQL Server provider for [`neotales-dbapi`], built on the native TDS driver
-`sqlx-mssql-rs-core` (`mssql-tds`).
-
-**Not yet accepted for use:** the session-control scanner is not a parser and has not
-established a safe boundary for arbitrary batches or trusted database objects. The
-native-parameter and restricted-execute changes require independent review and wider testing.
+SQL Server provider for [`neotales-dbapi`], built on the pure-Rust TDS driver
+[`tiberius`](https://crates.io/crates/tiberius) (`0.13`) with `rustls`.
 
 [`neotales-dbapi`]: https://docs.rs/neotales-dbapi
 
 ## Driver choice
 
-`tiberius` was evaluated. This workspace already pins and uses the native TDS
-driver `sqlx-mssql-rs-core` in `neotales-x-auth-store-mssql`; it is fully
-asynchronous, has no ODBC/background-thread bridge, and carries SQL Server type
-and error metadata the DBAPI rows need. Adding a second native TDS stack would
-duplicate TLS, authentication, and type-mapping review. This crate therefore
-uses a local fork of `sqlx-mssql-rs-core`, not `tiberius`, and does not claim `tiberius`
-compatibility.
+This crate uses `tiberius` with `rustls`, `rustls-webpki-roots`, `tds73`, and
+`tds80` over `neotales_dbapi::pool::AsyncPool`. There is zero `SQLx` and zero
+OpenSSL in the dependency graph.
 
 ## TLS
 
@@ -262,7 +254,6 @@ objects.
 ```sh
 cargo test -p neotales-dbapi-mssql --all-targets
 dbapi-mssql/tests/live.sh
-sqlx-mssql/tests/live.sh
 ```
 
 The provider live suite starts a digest-pinned SQL Server container through

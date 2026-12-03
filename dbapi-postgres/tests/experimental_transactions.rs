@@ -196,7 +196,7 @@ async fn arity_savepoints_preserve_prior_writes_and_support_values_nulls_and_scr
         ErrorKind::InvalidArgument
     );
     assert_eq!(
-        tx.fetch("SELECT now()", &[], limit())
+        tx.fetch("SELECT now()::timetz", &[], limit())
             .await
             .unwrap_err()
             .kind(),
@@ -385,7 +385,7 @@ async fn transaction_row_limit_failure_discards_and_cannot_commit() {
         .await
         .unwrap_err()
         .kind(),
-        ErrorKind::WriteOutcomeUnknown
+        ErrorKind::Overflow
     );
     assert_eq!(tx.commit().await.unwrap_err().kind(), ErrorKind::Connection);
     capacity(&pool).await;

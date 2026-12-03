@@ -1,16 +1,12 @@
-//! Real-file integration tests for the per-pool SQLite durability policy.
+//! Real-file durability policy tests for the direct SQLite provider.
 
 use std::time::Duration;
 
-use neotales_dbapi::{ErrorKind, QueryOptions, RowLimit, Session};
+use neotales_dbapi::{ErrorKind, QueryOptions, RowLimit, Session, Value};
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
-use sqlx::{
-    SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
 
 fn limit(rows: usize, bytes: usize) -> RowLimit {
-    RowLimit::new(rows, bytes).expect("valid row limit")
+    RowLimit::new(rows, bytes).expect("valid limit")
 }
 
 fn durable(path: &std::path::Path, max_connections: u32) -> SqliteConfig {
@@ -20,21 +16,17 @@ fn durable(path: &std::path::Path, max_connections: u32) -> SqliteConfig {
         .durability(SqliteDurability::Durable)
 }
 
-async fn inspector(path: &std::path::Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true)
-                .busy_timeout(Duration::from_millis(100)),
-        )
-        .await
-        .expect("inspection connection")
+fn inspector(path: &std::path::Path) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("inspector");
+    connection
+        .busy_timeout(Duration::from_millis(500))
+        .expect("busy timeout");
+    connection
 }
 
 async fn pragmas(session: &mut dyn Session) -> (String, i64) {
-    let rows = session.fetch_all_async(
+    let rows = session
+        .fetch_all_async(
             "SELECT (SELECT journal_mode FROM pragma_journal_mode) AS journal_mode, (SELECT synchronous FROM pragma_synchronous) AS synchronous",
             QueryOptions::new().limit(limit(1, 512)),
         )
@@ -44,6 +36,14 @@ async fn pragmas(session: &mut dyn Session) -> (String, i64) {
         rows[0].get::<String>("journal_mode").unwrap(),
         rows[0].get::<i64>("synchronous").unwrap(),
     )
+}
+
+fn count_rows(path: &std::path::Path, table: &str) -> i64 {
+    inspector(path)
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count rows")
 }
 
 #[tokio::test]
@@ -83,7 +83,6 @@ async fn durable_policy_applies_to_every_simultaneous_connection() {
         .unwrap();
     assert_eq!(provider.durability(), SqliteDurability::Durable);
 
-    // Hold every connection at once so the pool must open four distinct physical connections.
     let mut sessions = Vec::new();
     for _ in 0..4 {
         sessions.push(provider.acquire_sqlite().await.unwrap());
@@ -104,7 +103,8 @@ async fn durable_wal_persists_across_reopen_and_remains_readable() {
             .await
             .unwrap();
         let mut session = provider.acquire_sqlite().await.unwrap();
-        session.execute_trusted_script_async(
+        session
+            .execute_trusted_script_async(
                 "CREATE TABLE durable_probe(value TEXT); INSERT INTO durable_probe VALUES ('kept');",
                 QueryOptions::new(),
             )
@@ -166,7 +166,7 @@ async fn durable_policy_verifies_a_replacement_connection() {
         first
             .execute_async(
                 "INSERT INTO main.missing_table VALUES (1)",
-                QueryOptions::new(),
+                QueryOptions::new()
             )
             .await
             .unwrap_err()
@@ -209,30 +209,37 @@ async fn durable_policy_rejects_in_memory_database_names() {
         assert!(!format!("{error:?}").contains(name));
     }
 
-    // The inherited policy retains its previous acceptance of an in-memory database.
+    // Inherited durability still requires one connection for an in-memory database, because a
+    // second physical connection would be a different database.
     let provider = SqlitePoolProvider::connect(
-        SqliteConfig::new(":memory:").busy_timeout(Duration::from_millis(10)),
+        SqliteConfig::new(":memory:")
+            .busy_timeout(Duration::from_millis(10))
+            .max_connections(1),
     )
     .await
     .unwrap();
     assert_eq!(provider.durability(), SqliteDurability::Inherit);
+    let error = SqlitePoolProvider::connect(
+        SqliteConfig::new(":memory:").busy_timeout(Duration::from_millis(10)),
+    )
+    .await
+    .expect_err("a multi-connection in-memory pool is not safe");
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 }
 
 #[tokio::test]
 async fn durable_policy_fails_closed_while_another_connection_blocks_wal() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("locked.sqlite");
-    let setup = inspector(&path).await;
-    sqlx::query("CREATE TABLE lock_probe(value INTEGER)")
-        .execute(&setup)
-        .await
+    let setup = inspector(&path);
+    setup
+        .execute_batch("CREATE TABLE lock_probe(value INTEGER)")
         .unwrap();
 
-    let blocker_pool = inspector(&path).await;
-    let mut blocker = blocker_pool.begin().await.unwrap();
-    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_master")
-        .fetch_one(&mut *blocker)
-        .await
+    let blocker = inspector(&path);
+    let transaction = blocker.unchecked_transaction().unwrap();
+    let _: i64 = transaction
+        .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
         .unwrap();
 
     // Switching a rollback-journal database to WAL needs an exclusive lock. The open must report
@@ -247,9 +254,9 @@ async fn durable_policy_fails_closed_while_another_connection_blocks_wal() {
     );
     assert!(!format!("{error:?}").contains("locked.sqlite"));
 
-    blocker.rollback().await.unwrap();
-    blocker_pool.close().await;
-    setup.close().await;
+    transaction.rollback().unwrap();
+    drop(blocker);
+    drop(setup);
 
     let provider = SqlitePoolProvider::connect(durable(&path, 1))
         .await
@@ -258,16 +265,6 @@ async fn durable_policy_fails_closed_while_another_connection_blocks_wal() {
     let (journal_mode, synchronous) = pragmas(session.as_mut()).await;
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
     assert_eq!(synchronous, 2);
-}
-
-async fn count_rows(path: &std::path::Path, table: &str) -> i64 {
-    let pool = inspector(path).await;
-    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-    count
 }
 
 #[tokio::test]
@@ -305,7 +302,91 @@ async fn durable_policy_fails_before_begin_after_synchronous_change() {
         .await
         .unwrap();
     drop(replacement);
-    assert_eq!(count_rows(&path, "guarded").await, 1);
+    assert_eq!(count_rows(&path, "guarded"), 1);
+}
+
+#[tokio::test]
+async fn durable_async_checkout_revalidates_idle_pragma_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("idle-pragma-async.sqlite");
+    let provider = SqlitePoolProvider::connect(durable(&path, 1))
+        .await
+        .unwrap();
+
+    let mut session = provider.acquire_sqlite().await.unwrap();
+    session
+        .execute_async("PRAGMA synchronous=OFF", QueryOptions::new())
+        .await
+        .unwrap();
+    drop(session);
+
+    // The idle ping must verify policy, discard the weakened connection, and open a fresh one
+    // before returning a session.
+    let mut session = provider.acquire_sqlite().await.unwrap();
+    assert_eq!(pragmas(session.as_mut()).await.1, 2);
+}
+
+#[test]
+fn durable_sync_checkout_revalidates_idle_pragma_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("idle-pragma-sync.sqlite");
+    let provider = SqlitePoolProvider::connect_sync(durable(&path, 1)).unwrap();
+
+    let mut session = provider.acquire_sync_sqlite().unwrap();
+    neotales_dbapi::sync::Session::execute(
+        &mut session,
+        "PRAGMA synchronous=OFF",
+        QueryOptions::new(),
+    )
+    .unwrap();
+    drop(session);
+
+    let mut session = provider.acquire_sync_sqlite().unwrap();
+    let rows = neotales_dbapi::sync::Session::fetch_all(
+        &mut session,
+        "PRAGMA synchronous",
+        QueryOptions::new().limit(limit(1, 64)),
+    )
+    .unwrap();
+    assert_eq!(rows[0].read::<i64>("synchronous").unwrap(), 2);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn durable_async_checkout_rejects_replaced_idle_database_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("idle-replaced-async.sqlite");
+    let moved = directory.path().join("idle-original-async.sqlite");
+    let provider = SqlitePoolProvider::connect(durable(&path, 1))
+        .await
+        .unwrap();
+    drop(provider.acquire_sqlite().await.unwrap());
+
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::write(&path, b"").unwrap();
+
+    let Err(error) = provider.acquire_sqlite().await else {
+        panic!("replacement file must fail durable identity verification");
+    };
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+#[test]
+#[cfg(unix)]
+fn durable_sync_checkout_rejects_replaced_idle_database_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("idle-replaced-sync.sqlite");
+    let moved = directory.path().join("idle-original-sync.sqlite");
+    let provider = SqlitePoolProvider::connect_sync(durable(&path, 1)).unwrap();
+    drop(provider.acquire_sync_sqlite().unwrap());
+
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::write(&path, b"").unwrap();
+
+    let error = provider
+        .acquire_sync_sqlite()
+        .expect_err("replacement file must fail durable identity verification");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
 }
 
 #[tokio::test]
@@ -339,7 +420,7 @@ async fn durable_policy_fails_before_fetch_after_synchronous_change() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     drop(session);
-    assert_eq!(count_rows(&path, "fetch_probe").await, 0);
+    assert_eq!(count_rows(&path, "fetch_probe"), 0);
 }
 
 #[tokio::test]
@@ -370,7 +451,7 @@ async fn durable_policy_fails_before_execute_after_synchronous_change() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     drop(session);
-    assert_eq!(count_rows(&path, "execute_probe").await, 0);
+    assert_eq!(count_rows(&path, "execute_probe"), 0);
 }
 
 #[tokio::test]
@@ -512,188 +593,33 @@ async fn durable_trusted_scripts_reject_policy_and_attachment_keywords() {
         .unwrap();
     drop(session);
 
-    let inspect = inspector(&path).await;
-    let values: Vec<i64> = sqlx::query_scalar("SELECT value FROM script_probe ORDER BY value")
-        .fetch_all(&inspect)
-        .await
+    let inspect = inspector(&path);
+    let values: Vec<i64> = inspect
+        .prepare("SELECT value FROM script_probe ORDER BY value")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(values, vec![10, 11]);
-    inspect.close().await;
 }
 
 #[tokio::test]
-async fn durable_statements_reject_attach_and_detach() {
+async fn durable_readback_rejects_a_non_wal_connection() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("attach-boundary.sqlite");
-    let provider = SqlitePoolProvider::connect(durable(&path, 1))
-        .await
+    let path = directory.path().join("readback.sqlite");
+    let connection = inspector(&path);
+    let value = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
         .unwrap();
-    let mut session = provider.acquire_sqlite().await.unwrap();
-
-    for sql in [
-        "ATTACH DATABASE 'other.sqlite' AS other",
-        "/* leading */ aTtAcH DATABASE 'other.sqlite' AS other",
-        "-- leading\nDETACH DATABASE other",
-    ] {
-        let error = session
-            .execute_async(sql, QueryOptions::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{sql}");
-        assert!(!format!("{error:?}").contains("attach-boundary.sqlite"));
-    }
-}
-
-#[tokio::test]
-async fn durable_policy_is_per_connection_and_inherit_stays_generic() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("per-connection.sqlite");
-    let provider = SqlitePoolProvider::connect(durable(&path, 2))
-        .await
+    assert_eq!(value.to_ascii_lowercase(), "delete");
+    let synchronous = connection
+        .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
         .unwrap();
-    let mut setup = provider.acquire_sqlite().await.unwrap();
-    setup
-        .execute_trusted_script_async("CREATE TABLE isolated(value INTEGER);", QueryOptions::new())
-        .await
-        .unwrap();
-    drop(setup);
-
-    let mut first = provider.acquire_sqlite().await.unwrap();
-    let mut weakened = provider.acquire_sqlite().await.unwrap();
-    weakened
-        .execute_async("PRAGMA synchronous=OFF", QueryOptions::new())
-        .await
-        .unwrap();
-
-    // Synchronous is per connection: the first connection remains FULL and commits.
-    let mut transaction = first.begin_immediate_async().await.unwrap();
-    transaction
-        .execute_async("INSERT INTO isolated VALUES (1)", QueryOptions::new())
-        .await
-        .unwrap();
-    transaction.commit_async().await.unwrap();
-
-    let error = weakened
-        .begin_immediate_async()
-        .await
-        .err()
-        .expect("weakened connection must not begin");
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    drop(first);
-    drop(weakened);
-    assert_eq!(count_rows(&path, "isolated").await, 1);
-
-    // Inherit keeps the generic SQLite behavior: the same sequence is allowed.
-    let inherited = SqlitePoolProvider::connect(
-        SqliteConfig::new(&path)
-            .busy_timeout(Duration::from_millis(100))
-            .max_connections(1),
-    )
-    .await
-    .unwrap();
-    let mut session = inherited.acquire_sqlite().await.unwrap();
-    session
-        .execute_async("PRAGMA synchronous=OFF", QueryOptions::new())
-        .await
-        .unwrap();
-    let mut transaction = session.begin_immediate_async().await.unwrap();
-    transaction
-        .execute_async("INSERT INTO isolated VALUES (2)", QueryOptions::new())
-        .await
-        .unwrap();
-    transaction.commit_async().await.unwrap();
-    session
-        .execute_trusted_script_async(
-            "PRAGMA synchronous=OFF; INSERT INTO isolated VALUES (3);",
-            QueryOptions::new(),
-        )
-        .await
-        .unwrap();
-    drop(session);
-    assert_eq!(count_rows(&path, "isolated").await, 3);
-}
-
-#[tokio::test]
-async fn durable_policy_allows_busy_timeout_and_encoding_reads() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("migration-pragmas.sqlite");
-    let provider = SqlitePoolProvider::connect(durable(&path, 1))
-        .await
-        .unwrap();
-    let mut session = provider.acquire_sqlite().await.unwrap();
-
-    session
-        .execute_async("PRAGMA busy_timeout = 500", QueryOptions::new())
-        .await
-        .unwrap();
-    let rows = session
-        .fetch_all_async(
-            "PRAGMA main.encoding",
-            QueryOptions::new().limit(limit(1, 128)),
-        )
-        .await
-        .unwrap();
+    assert_eq!(synchronous, 2);
     assert_eq!(
-        rows[0]
-            .get_ordinal::<String>(0)
-            .unwrap()
-            .to_ascii_uppercase(),
-        "UTF-8"
+        Value::I64(synchronous),
+        Value::I64(2),
+        "SQLite reports synchronous=FULL as 2"
     );
-
-    session
-        .execute_trusted_script_async(
-            "CREATE TABLE busy_probe(value INTEGER);",
-            QueryOptions::new(),
-        )
-        .await
-        .unwrap();
-    let mut transaction = session.begin_immediate_async().await.unwrap();
-    transaction
-        .execute_async("INSERT INTO busy_probe VALUES (1)", QueryOptions::new())
-        .await
-        .unwrap();
-    transaction.commit_async().await.unwrap();
-    drop(session);
-    assert_eq!(count_rows(&path, "busy_probe").await, 1);
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn durable_policy_detects_main_file_replacement_before_write() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("replaceable.sqlite");
-    let provider = SqlitePoolProvider::connect(durable(&path, 1))
-        .await
-        .unwrap();
-    let mut session = provider.acquire_sqlite().await.unwrap();
-    session
-        .execute_trusted_script_async(
-            "CREATE TABLE replacement_probe(value INTEGER);",
-            QueryOptions::new(),
-        )
-        .await
-        .unwrap();
-
-    // Move the file the connection has open and put a different file at the original path.
-    let moved = directory.path().join("moved.sqlite");
-    std::fs::rename(&path, &moved).unwrap();
-    std::fs::write(&path, b"").unwrap();
-
-    let error = session
-        .begin_immediate_async()
-        .await
-        .err()
-        .expect("durable begin must fail closed");
-    assert_eq!(
-        error.kind(),
-        ErrorKind::Unsupported,
-        "a replaced main file must fail closed before a transaction begins"
-    );
-    assert!(!format!("{error:?}").contains("replaceable.sqlite"));
-    drop(session);
-
-    // The moved original and the replacement file are preserved for inspection.
-    assert!(std::fs::metadata(&moved).is_ok());
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
 }

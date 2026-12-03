@@ -68,12 +68,13 @@
 //! }
 //! ```
 
-use std::{collections::VecDeque, future::Future, pin::Pin};
+use std::{collections::VecDeque, fmt, future::Future, pin::Pin, time::Duration};
 
 pub mod paging;
 
 use super::{
-    Capabilities, DbError, ErrorKind, PoolDefaults, QueryOptions, Row, RowLimit, TxOptions, Value,
+    Capabilities, DbError, Dialect, ErrorKind, FromRow, FromValue, PoolDefaults, QueryOptions,
+    QuerySetting, ReplaySafety, Row, RowLimit, TimeoutSetting, TxOptions, Value, query,
 };
 
 /// A boxed future returning a sanitized database result without a `Send` requirement.
@@ -213,6 +214,14 @@ pub trait Pool {
     /// Returns capabilities for this provider/configuration.
     fn capabilities(&self) -> Capabilities;
 
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+
+    /// Closes the pool and rejects new acquisitions. Idempotent.
+    fn close(&self) {}
+
     /// Returns defaults used for options inherited by this pool.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -324,6 +333,25 @@ pub trait Pool {
             row.value_at(0)
         })
     }
+
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as_async<'a, T: FromValue + 'a>(
+        &'a self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
 }
 
 /// An exclusively borrowed local database session.
@@ -339,6 +367,11 @@ pub trait Pool {
 /// their respective operation boundaries so unsupported settings and explicit fetch limits are
 /// rejected before SQL dispatch.
 pub trait Session {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+
     /// Defaults inherited by operations on this session.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -438,6 +471,25 @@ pub trait Session {
         })
     }
 
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error.
+    fn fetch_scalar_as_async<'a, T: FromValue + 'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
+
     /// Executes a trusted multi-statement script that must not manage transactions.
     ///
     /// # Errors
@@ -467,6 +519,11 @@ pub trait Session {
 /// transaction or interrupting a begin/commit/rollback future does not prove rollback or closure;
 /// the provider must complete rollback or discard the connection before reuse.
 pub trait Transaction<'session> {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+
     /// Defaults inherited by operations on this transaction.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -555,6 +612,25 @@ pub trait Transaction<'session> {
         })
     }
 
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error.
+    fn fetch_scalar_as_async<'a, T: FromValue + 'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
+
     /// Executes a trusted multi-statement script that must not manage transactions.
     ///
     /// # Errors
@@ -564,6 +640,26 @@ pub trait Transaction<'session> {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, ()>;
+
+    /// Creates a named SQL savepoint inside this transaction (fails closed with `Unsupported` when
+    /// savepoints are unavailable).
+    fn savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+
+    /// Releases a previously created SQL savepoint inside this transaction.
+    fn release_savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+
+    /// Rolls back changes since the named SQL savepoint inside this transaction.
+    fn rollback_to_savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+
+    /// Marks this transaction unusable so subsequent operations and commits fail closed and
+    /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    fn poison(&mut self) {}
 
     /// Commits and consumes this transaction.
     ///
@@ -592,7 +688,7 @@ async fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Ve
     loop {
         let mut set = Vec::new();
         while let Some(row) = reader.next_row_async().await? {
-            if rows == limit.rows() {
+            if rows == limit.rows() || row.len() > limit.max_columns() {
                 return Err(DbError::new(ErrorKind::Overflow));
             }
             let size = row.encoded_bytes()?;
@@ -617,4 +713,501 @@ async fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Ve
     }
     reader.finish_async().await?;
     Ok(sets)
+}
+
+macro_rules! local_runner_decode_methods {
+    ($target:ident) => {
+        /// Renders, fetches, and decodes the first column of the single required row as `V`.
+        ///
+        /// # Errors
+        /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, rendering, or provider errors.
+        pub async fn scalar_as<V: FromValue>(self) -> Result<V, DbError> {
+            let value = self.scalar().await?;
+            V::from_value(&value)
+        }
+
+        /// Renders, fetches all bounded rows, and decodes each row as `T`.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+        pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
+            Row::decode_all(&self.all().await?)
+        }
+
+        /// Renders, fetches at most the first row, and decodes it as `T`.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+        pub async fn first_as<T: FromRow>(self) -> Result<Option<T>, DbError> {
+            match self.first().await? {
+                Some(row) => row.decode::<T>().map(Some),
+                None => Ok(None),
+            }
+        }
+
+        /// Renders, fetches the single required row, and decodes it as `T`.
+        ///
+        /// # Errors
+        /// Returns `NoRows`, `TooManyRows`, decode, rendering, or provider errors.
+        pub async fn one_as<T: FromRow>(self) -> Result<T, DbError> {
+            self.one().await?.decode::<T>()
+        }
+
+        /// Returns `true` if the query yields at least one row.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+        pub async fn exists(self) -> Result<bool, DbError> {
+            let (sql, options) = self
+                .config
+                .build_exists(self.$target.dialect(), self.query)?;
+            Ok(self
+                .$target
+                .fetch_first_async(&sql, options)
+                .await?
+                .is_some())
+        }
+    };
+}
+
+/// Fluent runner for executing a [`query::Query`] through a local [`Pool`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct PoolQueryRunner<'a, 'q> {
+    pool: &'a dyn Pool,
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for PoolQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PoolQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> PoolQueryRunner<'a, 'q> {
+    fn new(pool: &'a dyn Pool, query: &'q dyn query::Query) -> Self {
+        Self {
+            pool,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_scalar_async(&sql, options).await
+    }
+
+    local_runner_decode_methods!(pool);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete local [`Pool`] types.
+pub trait PoolQueryExt: Pool + Sized {
+    /// Starts a fluent query execution runner against this local pool for any [`query::Query`].
+    fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Acquires a session and runs `work` inside a local transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    fn transaction<F, T>(
+        &self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        async move {
+            let mut session = self.acquire_async().await?;
+            run_transaction(session.as_mut(), options, work).await
+        }
+    }
+}
+
+impl<P: Pool> PoolQueryExt for P {}
+
+impl dyn Pool + '_ {
+    /// Starts a fluent query execution runner against this trait-object local pool.
+    pub fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Acquires a session and runs `work` inside a local transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from session acquisition, beginning, running `work`, or committing.
+    pub async fn transaction<F, T>(&self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        let mut session = self.acquire_async().await?;
+        run_transaction(session.as_mut(), options, work).await
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] on a local [`Session`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct SessionQueryRunner<'a, 'q> {
+    session: &'a mut dyn Session,
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for SessionQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> SessionQueryRunner<'a, 'q> {
+    fn new(session: &'a mut dyn Session, query: &'q dyn query::Query) -> Self {
+        Self {
+            session,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_scalar_async(&sql, options).await
+    }
+
+    local_runner_decode_methods!(session);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete local [`Session`] types.
+pub trait SessionQueryExt: Session + Sized {
+    /// Starts a fluent query execution runner against this local session for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a local transaction on this session, committing on `Ok` and rolling back
+    /// on `Err`.
+    fn transaction<F, T>(
+        &mut self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        async move { run_transaction(self, options, work).await }
+    }
+}
+
+impl<S: Session> SessionQueryExt for S {}
+
+impl dyn Session + '_ {
+    /// Starts a fluent query execution runner against this trait-object local session.
+    pub fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a local transaction on this trait-object session, committing on `Ok` and
+    /// rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from beginning, running `work`, or committing.
+    pub async fn transaction<F, T>(&mut self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        run_transaction(self, options, work).await
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] inside a local [`Transaction`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct TxQueryRunner<'a, 'q, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for TxQueryRunner<'_, '_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TxQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
+    fn new(
+        tx: &'a mut (dyn Transaction<'session> + 'session),
+        query: &'q dyn query::Query,
+    ) -> Self {
+        Self {
+            tx,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_scalar_async(&sql, options).await
+    }
+
+    local_runner_decode_methods!(tx);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.with_savepoint(...)` to concrete local [`Transaction`] types.
+pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'session {
+    /// Starts a fluent query execution runner against this local transaction for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    fn with_savepoint<F, T>(
+        &mut self,
+        name: &str,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        async move { run_savepoint(self, name, work).await }
+    }
+}
+
+impl<'session, T: Transaction<'session> + 'session> TransactionQueryExt<'session> for T {}
+
+impl<'session> dyn Transaction<'session> + 'session {
+    /// Starts a fluent query execution runner against this trait-object local transaction.
+    pub fn query<'a, 'q>(
+        &'a mut self,
+        query: &'q dyn query::Query,
+    ) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    ///
+    /// # Errors
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
+    pub async fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        run_savepoint(self, name, work).await
+    }
+}
+
+struct SavepointGuard<'a, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.poison();
+        }
+    }
+}
+
+async fn run_savepoint<'session, F, T>(
+    tx: &mut (dyn Transaction<'session> + 'session),
+    name: &str,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+{
+    tx.savepoint_async(name).await?;
+    let mut guard = SavepointGuard { tx, armed: true };
+    let outcome = work(guard.tx).await;
+    match outcome {
+        Ok(value) => {
+            guard.tx.release_savepoint_async(name).await?;
+            guard.armed = false;
+            Ok(value)
+        }
+        Err(err) => {
+            guard.tx.rollback_to_savepoint_async(name).await?;
+            if let Err(release_err) = guard.tx.release_savepoint_async(name).await
+                && release_err.kind() != ErrorKind::Unsupported
+            {
+                return Err(release_err);
+            }
+            guard.armed = false;
+            Err(err)
+        }
+    }
+}
+
+/// Executes an `AsyncFnOnce` closure inside a local interactive transaction on `session`,
+/// committing on `Ok` and attempting a best-effort rollback on `Err`.
+///
+/// # Errors
+/// Returns any error from beginning the transaction, running `work`, or committing on success.
+pub async fn run_transaction<F, T>(
+    session: &mut dyn Session,
+    options: TxOptions,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+{
+    let mut tx = session.begin_async(options).await?;
+    let outcome = work(&mut *tx).await;
+    match outcome {
+        Ok(value) => {
+            tx.commit_async().await?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback_async().await;
+            Err(err)
+        }
+    }
 }

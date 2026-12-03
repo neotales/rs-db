@@ -199,7 +199,7 @@ impl<R: ClickhouseRead + 'static> InternalClientIn<R> {
         };
         let packet = packet?;
 
-        trace!("clickhouse packet received: {packet:?}");
+        trace!("clickhouse packet received: {}", packet_label(&packet));
         Ok(packet)
     }
 
@@ -208,9 +208,30 @@ impl<R: ClickhouseRead + 'static> InternalClientIn<R> {
             ServerPacket::Hello(hello) => Ok(hello),
             ServerPacket::Exception(e) => Err(e.emit()),
             packet => Err(KlickhouseError::ProtocolError(format!(
-                "unexpected packet {packet:?}, expected server hello"
+                "unexpected packet {}, expected server hello",
+                packet_label(&packet)
             ))),
         }
+    }
+}
+
+fn packet_label(packet: &ServerPacket) -> &'static str {
+    match packet {
+        ServerPacket::Hello(_) => "Hello",
+        ServerPacket::Data(_) => "Data",
+        ServerPacket::Exception(_) => "Exception",
+        ServerPacket::Progress(_) => "Progress",
+        ServerPacket::Pong => "Pong",
+        ServerPacket::EndOfStream => "EndOfStream",
+        ServerPacket::ProfileInfo(_) => "ProfileInfo",
+        ServerPacket::Totals(_) => "Totals",
+        ServerPacket::Extremes(_) => "Extremes",
+        ServerPacket::TablesStatusResponse(_) => "TablesStatusResponse",
+        ServerPacket::Log(_) => "Log",
+        ServerPacket::TableColumns(_) => "TableColumns",
+        ServerPacket::PartUUIDs(_) => "PartUUIDs",
+        ServerPacket::ReadTaskRequest => "ReadTaskRequest",
+        ServerPacket::ProfileEvents(_) => "ProfileEvents",
     }
 }
 

@@ -40,9 +40,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neotales_dbapi_postgres_tls::VerifiedCancel;
-/// Explicit verified trust store for the default TLS transport.
-pub use neotales_dbapi_postgres_tls::VerifiedTls;
+pub use crate::tls::VerifiedTls;
+use crate::tls::{self, VerifiedCancel};
+use neotales_dbapi_tls::{TlsConnector, TlsMode};
 use neotales_tokio_postgres as pg;
 /// Fork configuration and parameter interoperability for this experimental API.
 pub use neotales_tokio_postgres::{Config, types::ToSql};
@@ -55,10 +55,25 @@ mod transaction;
 mod typed;
 pub use transaction::Transaction;
 
+/// Result-decoding policy for PostgreSQL column OIDs without a dedicated `dbapi` wire mapping.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DecodePolicy {
+    /// Reject columns whose PostgreSQL type is not natively supported with
+    /// [`neotales_dbapi::ErrorKind::WrongType`].
+    #[default]
+    Strict,
+    /// Request UTF-8 wire text format (`0`) for unsupported PostgreSQL column types (e.g. custom
+    /// OIDs, network/geometric types, composites, ranges, or arrays) and decode non-null values as
+    /// `Value::Text`.
+    TextFallback,
+}
+
 #[derive(Clone)]
 enum Transport {
     /// Only for a disposable local server; never selected implicitly.
     LoopbackPlaintextForTests,
+    /// Explicit plaintext opt-in (e.g. private/container network).
+    Plaintext,
     Verified(VerifiedTls),
 }
 
@@ -194,6 +209,7 @@ struct Shared {
     transport: Transport,
     profile: Profile,
     idle_ttl: Option<Duration>,
+    decode_policy: DecodePolicy,
 }
 
 #[derive(Clone)]
@@ -257,6 +273,24 @@ impl Pool {
         self
     }
 
+    /// Configures the [`DecodePolicy`] for this pool before any acquisitions occur.
+    ///
+    /// # Panics
+    /// Panics if called after the pool handle has been cloned/shared.
+    #[must_use]
+    pub fn with_decode_policy(mut self, policy: DecodePolicy) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("unshared new pool")
+            .decode_policy = policy;
+        self
+    }
+
+    /// Returns the pool's configured [`DecodePolicy`].
+    #[must_use]
+    pub fn decode_policy(&self) -> DecodePolicy {
+        self.0.decode_policy
+    }
+
     /// Creates a lazy pool using required, hostname-verified TLS, regardless of
     /// `config`'s SSL mode. No network work starts until acquisition.
     ///
@@ -286,6 +320,28 @@ impl Pool {
         profile: Profile,
     ) -> Result<Self, Error> {
         Self::build(config, Transport::LoopbackPlaintextForTests, max, profile)
+    }
+
+    /// Creates a lazy pool using the specified [`TlsMode`].
+    ///
+    /// # Errors
+    /// Returns `InvalidPolicy` for invalid capacity, hosts, trust anchors, or unsupported options.
+    pub fn connect_with_tls(
+        config: pg::Config,
+        tls_mode: TlsMode,
+        max: usize,
+        profile: Profile,
+    ) -> Result<Self, Error> {
+        let transport = match tls_mode {
+            TlsMode::VerifyFull(roots) => {
+                let connector = TlsConnector::new(&roots).map_err(|_| Error::InvalidPolicy)?;
+                Transport::Verified(VerifiedTls::from_connector(connector))
+            }
+            TlsMode::PlaintextLoopbackOnly => Transport::LoopbackPlaintextForTests,
+            TlsMode::Plaintext => Transport::Plaintext,
+            TlsMode::InsecureEncrypted => return Err(Error::InvalidPolicy),
+        };
+        Self::build(config, transport, max, profile)
     }
 
     fn build(
@@ -324,6 +380,7 @@ impl Pool {
             transport,
             profile,
             idle_ttl: None,
+            decode_policy: DecodePolicy::Strict,
         })))
     }
 
@@ -380,7 +437,7 @@ impl Pool {
 
     async fn establish(&self) -> Result<(pg::Client, DriverFuture, Canceller), Error> {
         match &self.0.transport {
-            Transport::LoopbackPlaintextForTests => {
+            Transport::LoopbackPlaintextForTests | Transport::Plaintext => {
                 let mut config = self.0.config.clone();
                 config.ssl_mode(pg::config::SslMode::Disable);
                 let (client, driver) = config
@@ -391,10 +448,9 @@ impl Pool {
                 Ok((client, Box::pin(driver), canceller))
             }
             Transport::Verified(tls) => {
-                let (client, driver, cancel) =
-                    neotales_dbapi_postgres_tls::connect(&self.0.config, tls.clone())
-                        .await
-                        .map_err(|_| Error::Connection)?;
+                let (client, driver, cancel) = tls::connect(&self.0.config, tls.clone())
+                    .await
+                    .map_err(|_| Error::Connection)?;
                 Ok((client, Box::pin(driver), Canceller::Verified(cancel)))
             }
         }
@@ -547,6 +603,12 @@ impl Row {
 }
 
 impl Lease {
+    /// Returns the [`DecodePolicy`] inherited from the owning pool.
+    #[must_use]
+    pub fn decode_policy(&self) -> DecodePolicy {
+        self.pool.decode_policy()
+    }
+
     pub(crate) fn reusable(&self) -> bool {
         !self.poisoned
             && !self.in_flight

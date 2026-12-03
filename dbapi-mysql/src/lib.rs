@@ -1,16 +1,16 @@
 #![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 
-use futures_util::TryStreamExt;
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, DbType, ErrorKind, ExecuteOptions,
+    BufferedReader, Capabilities, DbError, DbFuture, Dialect, ErrorKind, ExecuteOptions,
     IsolationLevel, Parameter, Pool, PoolDefaults, QueryOptions, Reader, Row, RowLimit, Session,
-    Transaction, TxOptions, Value,
+    Transaction, TxOptions,
+    pool::{AsyncPool, ConnectionManager, Lease, ManagedConnection, PoolConfig},
+    query::{Ident, savepoint_statements},
 };
-use sqlx::{
-    Column, ConnectOptions, Error as SqlxError, MySql, Row as SqlxRow, TypeInfo, ValueRef,
-    mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode},
-    pool::PoolConnection,
-};
+use neotales_dbapi_tls::{TlsMode, TrustRoots, validate_loopback_host};
+pub use neotales_mysql_wire::DecodePolicy;
+use neotales_mysql_wire::{WireConfig, WireConn};
 use std::{
     fmt,
     path::PathBuf,
@@ -22,26 +22,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-macro_rules! bind_query {
-    ($sql:expr, $parameters:expr) => {{
-        let mut query = sqlx::query(sqlx::AssertSqlSafe($sql));
-        for parameter in $parameters {
-            query = match parameter.value() {
-                Value::Null(DbType::Bool | DbType::I64) => query.bind(Option::<i64>::None),
-                Value::Null(DbType::F64) => query.bind(Option::<f64>::None),
-                Value::Null(DbType::Text) => query.bind(Option::<String>::None),
-                Value::Null(DbType::Bytes) => query.bind(Option::<Vec<u8>>::None),
-                Value::Bool(value) => query.bind(i64::from(*value)),
-                Value::I64(value) => query.bind(*value),
-                Value::F64(value) => query.bind(*value),
-                Value::Text(value) => query.bind(value.as_str()),
-                Value::Bytes(value) => query.bind(value.as_slice()),
-            };
-        }
-        query
-    }};
-}
-
 /// TLS policy for a [`MySqlConfig`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MySqlTls {
@@ -50,9 +30,17 @@ pub enum MySqlTls {
     VerifyIdentity,
     /// Encrypt the connection without verifying the server certificate or host name.
     ///
-    /// This accepts an attacker who can intercept the connection. It is an explicit downgrade and
-    /// is never selected automatically.
+    /// This accepts an attacker who can intercept the connection, exposing both session traffic
+    /// and any TLS-permitted password authentication exchange. It is an explicit downgrade and is
+    /// never selected automatically.
     Insecure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransportKind {
+    Tls,
+    PlaintextLoopback,
+    PlaintextExplicit,
 }
 
 /// Validated `MySQL` pool configuration.
@@ -67,9 +55,10 @@ pub struct MySqlConfig {
     database: String,
     tls: MySqlTls,
     ca_file: Option<PathBuf>,
-    plaintext: bool,
+    transport: TransportKind,
     max_connections: u32,
     acquire_timeout: Duration,
+    decode_policy: DecodePolicy,
 }
 
 impl MySqlConfig {
@@ -93,16 +82,18 @@ impl MySqlConfig {
             database: database.into(),
             tls: MySqlTls::VerifyIdentity,
             ca_file: None,
-            plaintext: false,
+            transport: TransportKind::Tls,
             max_connections: 5,
             acquire_timeout: Duration::from_secs(5),
+            decode_policy: DecodePolicy::StrictDbapi,
         }
     }
 
     /// Creates a no-TLS configuration for a numeric loopback host only.
     ///
     /// This is intended for a disposable local server. A host name such as `localhost` is rejected
-    /// because name resolution can leave the loopback interface. No other constructor disables TLS.
+    /// because name resolution can leave the loopback interface. No other constructor disables TLS
+    /// without an explicit call to [`Self::plaintext`].
     ///
     /// # Errors
     /// Returns `InvalidArgument` unless the host is a numeric loopback address, or another field is
@@ -114,14 +105,8 @@ impl MySqlConfig {
         database: impl Into<String>,
     ) -> Result<Self, DbError> {
         let mut config = Self::new(host, port, user, database);
-        if !config
-            .host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-        {
-            return Err(invalid());
-        }
-        config.plaintext = true;
+        validate_loopback_host(&config.host)?;
+        config.transport = TransportKind::PlaintextLoopback;
         config.validate()?;
         Ok(config)
     }
@@ -133,11 +118,18 @@ impl MySqlConfig {
         self
     }
 
-    /// Selects the TLS policy and clears any plaintext-loopback selection.
+    /// Selects the TLS policy and clears any plaintext selection.
     #[must_use]
     pub fn tls(mut self, tls: MySqlTls) -> Self {
         self.tls = tls;
-        self.plaintext = false;
+        self.transport = TransportKind::Tls;
+        self
+    }
+
+    /// Explicitly disables TLS for a trusted private network connection.
+    #[must_use]
+    pub fn plaintext(mut self) -> Self {
+        self.transport = TransportKind::PlaintextExplicit;
         self
     }
 
@@ -160,6 +152,13 @@ impl MySqlConfig {
     #[must_use]
     pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
         self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Selects the row decoding policy for wire responses.
+    #[must_use]
+    pub fn decode_policy(mut self, policy: DecodePolicy) -> Self {
+        self.decode_policy = policy;
         self
     }
 
@@ -186,47 +185,45 @@ impl MySqlConfig {
         {
             return Err(invalid());
         }
-        if self.plaintext {
-            if !self
-                .host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-            {
-                return Err(invalid());
-            }
-        } else if self.tls == MySqlTls::VerifyIdentity {
-            // A CA path is optional because the TLS backend carries public roots.
+        if self.transport == TransportKind::PlaintextLoopback {
+            validate_loopback_host(&self.host)?;
         }
         Ok(())
     }
 
-    fn connect_options(&self) -> MySqlConnectOptions {
-        let mut options = MySqlConnectOptions::new()
-            .host(&self.host)
-            .port(self.port)
-            .username(&self.user)
-            .database(&self.database)
-            // SQLx appends PIPES_AS_CONCAT to the session `sql_mode` by default. Some MySQL
-            // protocol servers, including Vitess `vtgate`, reject that addition at connect time.
-            // This crate never uses `||`, and the placeholder scanner does not depend on it, so
-            // leave the server's configured `sql_mode` alone instead of mutating it.
-            .pipes_as_concat(false)
-            .disable_statement_logging();
-        if let Some(password) = &self.password {
-            options = options.password(password.as_str());
-        }
-        if self.plaintext {
-            return options.ssl_mode(MySqlSslMode::Disabled);
-        }
-        let mode = match self.tls {
-            MySqlTls::VerifyIdentity => MySqlSslMode::VerifyIdentity,
-            MySqlTls::Insecure => MySqlSslMode::Required,
+    fn into_wire_and_pool_config(self) -> Result<(WireConfig, PoolConfig), DbError> {
+        self.validate()?;
+        let tls = match self.transport {
+            TransportKind::PlaintextLoopback => TlsMode::PlaintextLoopbackOnly,
+            TransportKind::PlaintextExplicit => TlsMode::Plaintext,
+            TransportKind::Tls => match self.tls {
+                MySqlTls::VerifyIdentity => {
+                    let roots = match self.ca_file {
+                        Some(path) => TrustRoots::PemFile(path),
+                        None => TrustRoots::Webpki,
+                    };
+                    TlsMode::VerifyFull(roots)
+                }
+                MySqlTls::Insecure => TlsMode::InsecureEncrypted,
+            },
         };
-        let options = options.ssl_mode(mode);
-        match self.ca_file.as_deref() {
-            Some(path) => options.ssl_ca(path),
-            None => options,
-        }
+        let pool_config =
+            PoolConfig::new(usize::try_from(self.max_connections).map_err(|_| invalid())?)
+                .connect_timeout(self.acquire_timeout)
+                .test_before_acquire(true);
+        pool_config.validate()?;
+        let wire_config = WireConfig {
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            password: self.password,
+            database: self.database,
+            tls,
+            connect_timeout: self.acquire_timeout,
+            decode_policy: self.decode_policy,
+        };
+        wire_config.validate()?;
+        Ok((wire_config, pool_config))
     }
 }
 
@@ -240,9 +237,10 @@ impl fmt::Debug for MySqlConfig {
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("database", &"[redacted]")
             .field("tls", &self.tls)
-            .field("plaintext", &self.plaintext)
+            .field("transport", &self.transport)
             .field("max_connections", &self.max_connections)
             .field("acquire_timeout", &self.acquire_timeout)
+            .field("decode_policy", &self.decode_policy)
             .finish_non_exhaustive()
     }
 }
@@ -251,34 +249,111 @@ fn valid_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.as_bytes().contains(&0)
 }
 
+struct MySqlManagedConn {
+    wire: WireConn,
+    decode_policy: DecodePolicy,
+}
+
+impl ManagedConnection for MySqlManagedConn {
+    fn is_alive(&self) -> bool {
+        self.wire.is_healthy()
+    }
+
+    fn ping(&mut self) -> DbFuture<'_, ()> {
+        Box::pin(async move { self.wire.ping().await })
+    }
+
+    fn reset(&mut self) -> DbFuture<'_, ()> {
+        Box::pin(async move {
+            if !self.wire.is_healthy() {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+            self.wire.reset_connection().await
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MySqlManager {
+    wire_config: WireConfig,
+    tls_connector: Option<neotales_mysql_wire::TlsConnector>,
+}
+
+impl ConnectionManager for MySqlManager {
+    type Conn = MySqlManagedConn;
+
+    fn connect(&self) -> DbFuture<'_, Self::Conn> {
+        Box::pin(async move {
+            let wire =
+                WireConn::connect_with_connector(&self.wire_config, self.tls_connector.as_ref())
+                    .await?;
+            Ok(MySqlManagedConn {
+                wire,
+                decode_policy: self.wire_config.decode_policy,
+            })
+        })
+    }
+}
+
 /// `MySQL` pool implementing the driver-neutral [`neotales_dbapi`] traits.
 #[derive(Clone)]
 pub struct MySqlPoolProvider {
-    pool: sqlx::MySqlPool,
+    pool: AsyncPool<MySqlManager>,
+    dialect: Dialect,
 }
 
 impl fmt::Debug for MySqlPoolProvider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("MySqlPoolProvider")
+        formatter
+            .debug_struct("MySqlPoolProvider")
+            .field("dialect", &self.dialect)
+            .finish_non_exhaustive()
     }
 }
 
 impl MySqlPoolProvider {
-    /// Opens the pool and establishes at least one physical connection.
+    /// Opens the pool and establishes at least one physical connection for `MySQL`.
     ///
     /// # Errors
     /// Returns `InvalidArgument` for invalid configuration, `Timeout` when the acquisition budget
     /// elapses, or a sanitized `Connection` error. No driver text is retained.
     pub async fn connect(config: MySqlConfig) -> Result<Self, DbError> {
-        config.validate()?;
-        let pool = MySqlPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(config.acquire_timeout)
-            .test_before_acquire(true)
-            .connect_with(config.connect_options())
+        Self::connect_with_dialect(config, Dialect::MySql).await
+    }
+
+    /// Opens the pool and establishes at least one physical connection for the given dialect
+    /// (`Dialect::MySql` or `Dialect::MariaDb`).
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for invalid configuration, `Timeout` when the acquisition budget
+    /// elapses, or a sanitized `Connection` error.
+    pub async fn connect_with_dialect(
+        config: MySqlConfig,
+        dialect: Dialect,
+    ) -> Result<Self, DbError> {
+        let (wire_config, pool_config) = config.into_wire_and_pool_config()?;
+        let tls_cfg = wire_config.clone();
+        let tls_connector = tokio::task::spawn_blocking(move || tls_cfg.build_tls_connector())
             .await
-            .map_err(map_error)?;
-        Ok(Self { pool })
+            .map_err(|_| DbError::new(ErrorKind::Connection))??;
+        let pool = AsyncPool::new(
+            MySqlManager {
+                wire_config,
+                tls_connector,
+            },
+            pool_config,
+        )?;
+        // Eagerly establish one physical connection so bad credentials or TLS fail at connect().
+        let lease = match pool.acquire().await {
+            Ok(lease) => lease,
+            Err(error) => {
+                pool.close();
+                let _ = pool.wait_for_cleanup().await;
+                return Err(error);
+            }
+        };
+        drop(lease);
+        Ok(Self { pool, dialect })
     }
 
     /// Acquires one exclusive concrete session.
@@ -291,7 +366,7 @@ impl MySqlPoolProvider {
     /// Returns `Timeout` when the acquisition budget elapses, a sanitized `Connection` error,
     /// or `Unsupported` when the session's character sets or SQL mode are unsafe to scan.
     pub async fn acquire_mysql_session(&self) -> Result<MySqlSession, DbError> {
-        MySqlSession::acquire(&self.pool).await
+        MySqlSession::acquire(&self.pool, self.dialect).await
     }
 
     /// Acquires one exclusive session. Drop the session to return or discard its connection.
@@ -303,13 +378,18 @@ impl MySqlPoolProvider {
         Ok(Box::new(self.acquire_mysql_session().await?))
     }
 
-    /// Closes the pool and waits for checked-out sessions to be dropped.
+    /// Closes the pool and waits for background connection resets/cleanups to finish.
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.pool.close();
+        let _ = self.pool.wait_for_cleanup().await;
     }
 }
 
 impl Pool for MySqlPoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(self.dialect)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -324,96 +404,109 @@ impl Pool for MySqlPoolProvider {
             async move { Ok(Box::new(self.acquire_mysql_session().await?) as Box<dyn Session>) },
         )
     }
+
+    fn close(&self) {
+        self.pool.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        Box::pin(async move { self.pool.wait_for_cleanup().await })
+    }
 }
 
-/// Concrete MySQL session acquired by [`MySqlPoolProvider::acquire_mysql_session`].
+/// Concrete `MySQL` session acquired by [`MySqlPoolProvider::acquire_mysql_session`].
 ///
 /// Dropping a normally completed session returns its connection to the pool. A caller that owns a
 /// session-level `GET_LOCK` and is cancelled cannot run an explicit release, so it must call
 /// [`Self::discard`] before dropping. The discard marks the physical connection for close.
 pub struct MySqlSession {
-    connection: PoolConnection<MySql>,
+    connection: Lease<MySqlManager>,
     interrupted: Arc<AtomicBool>,
     in_transaction: bool,
+    dialect: Dialect,
+    decode_policy: DecodePolicy,
 }
 
 impl fmt::Debug for MySqlSession {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("MySqlSession")
+        formatter
+            .debug_struct("MySqlSession")
+            .field("dialect", &self.dialect)
+            .finish_non_exhaustive()
     }
 }
 
 impl MySqlSession {
-    async fn acquire(pool: &sqlx::MySqlPool) -> Result<Self, DbError> {
-        let mut connection = pool.acquire().await.map_err(map_error)?;
-        // Standalone statements and the migration dirty marker depend on autocommit. Establish
-        // it explicitly, then read it back. A pooled or inherited session must not silently keep
-        // autocommit=0 and defer every write to an unmanaged transaction.
-        if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe("SET SESSION autocommit = 1"))
-            .execute(&mut *connection)
-            .await
+    async fn acquire(pool: &AsyncPool<MySqlManager>, dialect: Dialect) -> Result<Self, DbError> {
+        let connection = pool.acquire().await?;
+        Self::from_lease(connection, dialect).await
+    }
+
+    async fn from_lease(
+        mut connection: Lease<MySqlManager>,
+        dialect: Dialect,
+    ) -> Result<Self, DbError> {
+        let decode_policy = connection
+            .conn()
+            .map_or(DecodePolicy::StrictDbapi, |conn| conn.decode_policy);
+        let verify_limit = RowLimit::new(4, 16 * 1024)?;
         {
-            connection.close_on_drop();
-            return Err(map_error(error));
-        }
-        let autocommit: i64 = match sqlx::query_scalar("SELECT @@SESSION.autocommit")
-            .fetch_one(&mut *connection)
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                connection.close_on_drop();
-                return Err(map_error(error));
+            let mut guard = connection.guard()?;
+
+            // Standalone statements and the migration dirty marker depend on autocommit.
+            // Establish it explicitly, then read it back. A pooled or inherited session must
+            // not silently keep autocommit=0 and defer every write to an unmanaged transaction.
+            guard
+                .conn_mut()
+                .wire
+                .execute_text("SET SESSION autocommit = 1")
+                .await?;
+            let sets = guard
+                .conn_mut()
+                .wire
+                .fetch_text("SELECT @@SESSION.autocommit", verify_limit)
+                .await?;
+            if first_scalar_i64(&sets)? != 1 {
+                return Err(DbError::new(ErrorKind::Unsupported));
             }
-        };
-        if autocommit != 1 {
-            connection.close_on_drop();
-            return Err(DbError::new(ErrorKind::Unsupported));
-        }
-        // SQLx sends UTF-8 SQL. Never scan a session whose server-side parser
-        // could interpret those bytes using a multibyte encoding such as GBK.
-        let utf8: i64 = match sqlx::query_scalar(
-            "SELECT @@SESSION.character_set_client = 'utf8mb4' AND \
-             @@SESSION.character_set_connection = 'utf8mb4' AND \
-             @@SESSION.character_set_results = 'utf8mb4'",
-        )
-        .fetch_one(&mut *connection)
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                connection.close_on_drop();
-                return Err(map_error(error));
+            // We send UTF-8 SQL. Never scan a session whose server-side parser
+            // could interpret those bytes using a multibyte encoding such as GBK.
+            let sets = guard
+                .conn_mut()
+                .wire
+                .fetch_text(
+                    "SELECT @@SESSION.character_set_client = 'utf8mb4' AND \
+                     @@SESSION.character_set_connection = 'utf8mb4' AND \
+                     @@SESSION.character_set_results = 'utf8mb4'",
+                    verify_limit,
+                )
+                .await?;
+            if first_scalar_i64(&sets)? != 1 {
+                return Err(DbError::new(ErrorKind::Unsupported));
             }
-        };
-        if utf8 != 1 {
-            connection.close_on_drop();
-            return Err(DbError::new(ErrorKind::Unsupported));
-        }
-        // The scanner assumes backslash escapes and double-quoted strings. Sessions that
-        // inherit NO_BACKSLASH_ESCAPES or ANSI_QUOTES would make quote boundaries ambiguous,
-        // so fail closed rather than guess. Changes through this provider are rejected separately.
-        let mode: String = match sqlx::query_scalar("SELECT @@SESSION.sql_mode")
-            .fetch_one(&mut *connection)
-            .await
-        {
-            Ok(mode) => mode,
-            Err(error) => {
-                connection.close_on_drop();
-                return Err(map_error(error));
+            // The scanner assumes backslash escapes and double-quoted strings. Sessions that
+            // inherit NO_BACKSLASH_ESCAPES or ANSI_QUOTES would make quote boundaries ambiguous,
+            // so fail closed rather than guess.
+            let sets = guard
+                .conn_mut()
+                .wire
+                .fetch_text("SELECT @@SESSION.sql_mode", verify_limit)
+                .await?;
+            let mode = first_scalar_string(&sets)?;
+            if [b"NO_BACKSLASH_ESCAPES".as_slice(), b"ANSI_QUOTES"]
+                .iter()
+                .any(|unsafe_mode| contains_ascii_case_insensitive(mode.as_bytes(), unsafe_mode))
+            {
+                return Err(DbError::new(ErrorKind::Unsupported));
             }
-        };
-        if [b"NO_BACKSLASH_ESCAPES".as_slice(), b"ANSI_QUOTES"]
-            .iter()
-            .any(|unsafe_mode| contains_ascii_case_insensitive(mode.as_bytes(), unsafe_mode))
-        {
-            connection.close_on_drop();
-            return Err(DbError::new(ErrorKind::Unsupported));
+            guard.finish(true);
         }
         Ok(Self {
             connection,
             interrupted: Arc::new(AtomicBool::new(false)),
             in_transaction: false,
+            dialect,
+            decode_policy,
         })
     }
 
@@ -421,14 +514,18 @@ impl MySqlSession {
     ///
     /// Use this when the caller owns a session-level lock and cannot guarantee that an explicit
     /// release will run, for example across a cancellable future. The connection is closed instead
-    /// of being returned to the pool, so MySQL releases its session locks on disconnect.
+    /// of being returned to the pool, so `MySQL` releases its session locks on disconnect.
     pub fn discard(&mut self) {
         self.invalidate();
     }
 
     fn ensure_live(&mut self) -> Result<(), DbError> {
-        if self.interrupted.load(Ordering::Acquire) {
-            self.connection.close_on_drop();
+        let alive = self
+            .connection
+            .conn()
+            .is_some_and(|conn| conn.wire.is_healthy());
+        if self.interrupted.load(Ordering::Acquire) || !alive {
+            self.connection.discard();
             Err(DbError::new(ErrorKind::Connection))
         } else {
             Ok(())
@@ -437,7 +534,7 @@ impl MySqlSession {
 
     fn invalidate(&mut self) {
         self.interrupted.store(true, Ordering::Release);
-        self.connection.close_on_drop();
+        self.connection.discard();
     }
 
     async fn execute_inner(
@@ -446,53 +543,40 @@ impl MySqlSession {
         parameters: &[Parameter],
         budget: Option<Duration>,
     ) -> Result<u64, DbError> {
-        let future = bind_query!(sql, parameters).execute(&mut *self.connection);
+        let mut guard = self.connection.guard()?;
+        let future = guard.conn_mut().wire.execute_binary(sql, parameters);
         let result = match budget {
-            None => future.await.map_err(map_write_error),
+            None => future.await,
             Some(duration) => match tokio::time::timeout(duration, future).await {
-                Ok(result) => result.map_err(map_write_error),
+                Ok(result) => result,
                 Err(_) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
             },
         };
-        result.map(|done| done.rows_affected())
+        if result.is_ok() {
+            guard.finish(true);
+        }
+        result
     }
 
-    #[allow(clippy::too_many_lines)] // One bounded decoder loop must stay auditable in place.
     async fn fetch_inner(
         &mut self,
         sql: &str,
         parameters: &[Parameter],
         limit: RowLimit,
     ) -> Result<Vec<Row>, DbError> {
-        let mut stream = bind_query!(sql, parameters).fetch(&mut *self.connection);
-        let mut result = Vec::new();
-        let mut bytes = 0usize;
-        loop {
-            let row = match stream.try_next().await {
-                Ok(Some(row)) => row,
-                Ok(None) => break,
-                Err(error) => return Err(map_write_error(error)),
-            };
-            if result.len() == limit.rows() {
-                return Err(overflow());
+        let mut guard = self.connection.guard()?;
+        let result = guard
+            .conn_mut()
+            .wire
+            .fetch_binary(sql, parameters, limit)
+            .await;
+        match result {
+            Ok(sets) => {
+                guard.finish(true);
+                Ok(sets.into_iter().next().unwrap_or_default())
             }
-            let mut cells = Vec::with_capacity(row.len());
-            for (index, column) in row.columns().iter().enumerate() {
-                let name = column.name().to_owned();
-                bytes = bytes.checked_add(name.len()).ok_or_else(overflow)?;
-                let value = decode(&row, index)?;
-                bytes = bytes
-                    .checked_add(value_bytes(&value))
-                    .ok_or_else(overflow)?;
-                if bytes > limit.bytes() {
-                    return Err(overflow());
-                }
-                cells.push((name, value));
-            }
-            result.push(Row::new(cells)?);
+            Err(error) => Err(error),
         }
-        drop(stream);
-        Ok(result)
     }
 
     async fn execute_script_inner(
@@ -500,17 +584,26 @@ impl MySqlSession {
         sql: &str,
         budget: Option<Duration>,
     ) -> Result<(), DbError> {
-        let future = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *self.connection);
-        match budget {
-            None => future.await.map(|_| ()).map_err(map_write_error),
+        let mut guard = self.connection.guard()?;
+        let future = guard.conn_mut().wire.execute_text(sql);
+        let result = match budget {
+            None => future.await,
             Some(duration) => match tokio::time::timeout(duration, future).await {
-                Ok(result) => result.map(|_| ()).map_err(map_write_error),
-                Err(_) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+                Ok(result) => result,
+                Err(_) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
             },
+        };
+        match result {
+            Ok(_) => {
+                guard.finish(true);
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 
     async fn begin_inner(&mut self, options: TxOptions) -> Result<(), DbError> {
+        let mut guard = self.connection.guard()?;
         if let Some(isolation) = options.isolation {
             let level = match isolation {
                 IsolationLevel::Serializable => "SERIALIZABLE",
@@ -519,10 +612,7 @@ impl MySqlSession {
                 IsolationLevel::ReadUncommitted => "READ UNCOMMITTED",
             };
             let sql = format!("SET TRANSACTION ISOLATION LEVEL {level}");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
-                .execute(&mut *self.connection)
-                .await
-                .map_err(map_error)?;
+            guard.conn_mut().wire.execute_text(&sql).await?;
         }
         let access = match options.read_only {
             Some(true) => " READ ONLY",
@@ -530,24 +620,42 @@ impl MySqlSession {
             None => "",
         };
         let sql = format!("START TRANSACTION{access}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(&mut *self.connection)
-            .await
-            .map_err(map_error)?;
+        guard.conn_mut().wire.execute_text(&sql).await?;
+        guard.finish(true);
         self.in_transaction = true;
         Ok(())
     }
 }
 
+fn first_scalar_i64(sets: &[Vec<Row>]) -> Result<i64, DbError> {
+    let row = sets
+        .first()
+        .and_then(|rows| rows.first())
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+    row.get_ordinal::<i64>(0)
+}
+
+fn first_scalar_string(sets: &[Vec<Row>]) -> Result<String, DbError> {
+    let row = sets
+        .first()
+        .and_then(|rows| rows.first())
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+    row.get_ordinal::<String>(0)
+}
+
 impl Drop for MySqlSession {
     fn drop(&mut self) {
         if self.in_transaction || self.interrupted.load(Ordering::Acquire) {
-            self.connection.close_on_drop();
+            self.connection.discard();
         }
     }
 }
 
 impl Session for MySqlSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(self.dialect)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -556,17 +664,17 @@ impl Session for MySqlSession {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, self.dialect)?;
+            let scan = scan_sql(&resolved_sql)?;
             check_one_statement(&scan)?;
-            check_arity(&scan, parameters)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
-            check_no_indirect_execution(sql, &scan)?;
+            check_arity(&scan, &parameters)?;
+            check_no_transaction_control(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.decode_policy)?;
+            check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
-            match self.execute_inner(sql, parameters, budget).await {
+            match self.execute_inner(&resolved_sql, &parameters, budget).await {
                 Ok(rows) => {
                     flight.disarm();
                     Ok(rows)
@@ -587,21 +695,24 @@ impl Session for MySqlSession {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, self.dialect)?;
+            let scan = scan_sql(&resolved_sql)?;
             check_one_statement(&scan)?;
-            check_arity(&scan, parameters)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
-            check_no_indirect_execution(sql, &scan)?;
+            check_arity(&scan, &parameters)?;
+            check_no_transaction_control(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.decode_policy)?;
+            check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
             let result = match budget {
-                None => self.fetch_inner(sql, parameters, limit).await,
+                None => self.fetch_inner(&resolved_sql, &parameters, limit).await,
                 Some(duration) => {
-                    match tokio::time::timeout(duration, self.fetch_inner(sql, parameters, limit))
-                        .await
+                    match tokio::time::timeout(
+                        duration,
+                        self.fetch_inner(&resolved_sql, &parameters, limit),
+                    )
+                    .await
                     {
                         Ok(result) => result,
                         Err(_) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
@@ -631,7 +742,7 @@ impl Session for MySqlSession {
             let budget = budget(options.provider_execute_options())?;
             let scan = scan_sql(sql)?;
             check_no_transaction_control(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
+            check_no_session_state_change(sql, &scan, self.decode_policy)?;
             check_no_indirect_execution(sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.ensure_live()?;
@@ -675,6 +786,10 @@ struct MySqlTransaction<'session> {
 }
 
 impl<'session> Transaction<'session> for MySqlTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(self.session.dialect)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -683,18 +798,22 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
+            let (resolved_sql, parameters) =
+                options.resolve_for_dialect(sql, self.session.dialect)?;
+            let scan = scan_sql(&resolved_sql)?;
             check_one_statement(&scan)?;
-            check_arity(&scan, parameters)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_implicit_commit(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
-            check_no_indirect_execution(sql, &scan)?;
+            check_arity(&scan, &parameters)?;
+            check_no_transaction_control(&resolved_sql, &scan)?;
+            check_no_implicit_commit(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.session.decode_policy)?;
+            check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
-            let result = self.session.execute_inner(sql, parameters, budget).await;
+            let result = self
+                .session
+                .execute_inner(&resolved_sql, &parameters, budget)
+                .await;
             match result {
                 Ok(rows) => {
                     flight.disarm();
@@ -716,23 +835,28 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            let scan = scan_sql(sql)?;
+            let (resolved_sql, parameters) =
+                options.resolve_for_dialect(sql, self.session.dialect)?;
+            let scan = scan_sql(&resolved_sql)?;
             check_one_statement(&scan)?;
-            check_arity(&scan, parameters)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_implicit_commit(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
-            check_no_indirect_execution(sql, &scan)?;
+            check_arity(&scan, &parameters)?;
+            check_no_transaction_control(&resolved_sql, &scan)?;
+            check_no_implicit_commit(&resolved_sql, &scan)?;
+            check_no_session_state_change(&resolved_sql, &scan, self.session.decode_policy)?;
+            check_no_indirect_execution(&resolved_sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = match budget {
-                None => self.session.fetch_inner(sql, parameters, limit).await,
+                None => {
+                    self.session
+                        .fetch_inner(&resolved_sql, &parameters, limit)
+                        .await
+                }
                 Some(duration) => {
                     match tokio::time::timeout(
                         duration,
-                        self.session.fetch_inner(sql, parameters, limit),
+                        self.session.fetch_inner(&resolved_sql, &parameters, limit),
                     )
                     .await
                     {
@@ -765,7 +889,7 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
             let scan = scan_sql(sql)?;
             check_no_transaction_control(sql, &scan)?;
             check_no_implicit_commit(sql, &scan)?;
-            check_no_session_state_change(sql, &scan)?;
+            check_no_session_state_change(sql, &scan, self.session.decode_policy)?;
             check_no_indirect_execution(sql, &scan)?;
             check_no_executable_comment(&scan)?;
             self.session.ensure_live()?;
@@ -793,9 +917,16 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
                 return Err(error);
             }
             let flight = Flight::new(&this.session.interrupted);
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe("COMMIT"))
-                .execute(&mut *this.session.connection)
-                .await;
+            let result = match this.session.connection.guard() {
+                Ok(mut guard) => {
+                    let res = guard.conn_mut().wire.execute_text("COMMIT").await;
+                    if res.is_ok() {
+                        guard.finish(true);
+                    }
+                    res
+                }
+                Err(error) => Err(error),
+            };
             this.session.in_transaction = false;
             this.done = true;
             if result.is_ok() {
@@ -817,9 +948,16 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
                 return Err(error);
             }
             let flight = Flight::new(&this.session.interrupted);
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
-                .execute(&mut *this.session.connection)
-                .await;
+            let result = match this.session.connection.guard() {
+                Ok(mut guard) => {
+                    let res = guard.conn_mut().wire.execute_text("ROLLBACK").await;
+                    if res.is_ok() {
+                        guard.finish(true);
+                    }
+                    res
+                }
+                Err(error) => Err(error),
+            };
             this.session.in_transaction = false;
             this.done = true;
             if result.is_ok() {
@@ -830,6 +968,62 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
                 Err(DbError::new(ErrorKind::Connection))
             }
         })
+    }
+
+    fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (sql, _, _) = savepoint_statements(self.session.dialect, &ident)?;
+            self.run_savepoint_sql(&sql).await
+        })
+    }
+
+    fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (_, release_sql, _) = savepoint_statements(self.session.dialect, &ident)?;
+            let sql = release_sql.ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            self.run_savepoint_sql(&sql).await
+        })
+    }
+
+    fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (_, _, rollback_sql) = savepoint_statements(self.session.dialect, &ident)?;
+            self.run_savepoint_sql(&rollback_sql).await
+        })
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidate();
+    }
+}
+
+impl MySqlTransaction<'_> {
+    async fn run_savepoint_sql(&mut self, sql: &str) -> Result<(), DbError> {
+        self.session.ensure_live()?;
+        let flight = Flight::new(&self.session.interrupted);
+        let result = match self.session.connection.guard() {
+            Ok(mut guard) => {
+                let res = guard.conn_mut().wire.execute_text(sql).await;
+                if res.is_ok() {
+                    guard.finish(true);
+                }
+                res
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => {
+                flight.disarm();
+                Ok(())
+            }
+            Err(error) => {
+                self.session.invalidate();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -899,12 +1093,8 @@ struct Scan {
 }
 
 /// Conservatively scans statement boundaries, placeholders, and executable comments.
-/// Both MySQL `/*! ... */` and MariaDB `/*M! ... */` forms are recorded, including a
+/// Both `MySQL` `/*! ... */` and `MariaDB` `/*M! ... */` forms are recorded, including a
 /// lowercase `/*m!` form rejected conservatively.
-///
-/// This is not a SQL parser. It understands `MySQL` quoting with backslash escapes, doubled quote
-/// characters, `#` and `-- ` line comments, and non-nested block comments. Executable version
-/// comments are recorded but their contents are not scanned as code. `DELIMITER` is not handled.
 #[allow(clippy::too_many_lines)] // A single state machine keeps boundary handling auditable.
 fn scan_sql(sql: &str) -> Result<Scan, DbError> {
     if sql.as_bytes().contains(&0) {
@@ -939,9 +1129,6 @@ fn scan_sql(sql: &str) -> Result<Scan, DbError> {
                         index += 2;
                     }
                     b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                        // MySQL uses `/*! ... */`; MariaDB also executes `/*M! ... */`.
-                        // The lowercase form is not executable on MariaDB 11.4, but it is
-                        // rejected conservatively so a future/case variant cannot bypass this.
                         let marker = bytes.get(index + 2).copied();
                         executable_comment |= marker == Some(b'!')
                             || matches!(marker, Some(b'M' | b'm'))
@@ -1158,12 +1345,11 @@ fn check_no_implicit_commit(sql: &str, scan: &Scan) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Rejects database selection and `SET` statements that invalidate session assumptions.
-///
-/// The check is deliberately a conservative byte scan: a statement that starts with `SET` is
-/// rejected when the same SQL text contains an invariant-related token, even in a
-/// string literal. Callers may still set unrelated session variables.
-fn check_no_session_state_change(sql: &str, scan: &Scan) -> Result<(), DbError> {
+fn check_no_session_state_change(
+    sql: &str,
+    scan: &Scan,
+    decode_policy: DecodePolicy,
+) -> Result<(), DbError> {
     if scan.statements.iter().any(|start| {
         leading_token(sql, *start).is_some_and(|token| token.eq_ignore_ascii_case(b"USE"))
     }) {
@@ -1172,18 +1358,21 @@ fn check_no_session_state_change(sql: &str, scan: &Scan) -> Result<(), DbError> 
     let sets_a_variable = scan.statements.iter().any(|start| {
         leading_token(sql, *start).is_some_and(|token| token.eq_ignore_ascii_case(b"SET"))
     });
+    let blocks_timezone = decode_policy == DecodePolicy::Extended
+        && contains_ascii_case_insensitive(sql.as_bytes(), b"time_zone");
     if sets_a_variable
-        && [
-            b"autocommit".as_slice(),
-            b"sql_mode",
-            b"transaction",
-            b"names",
-            b"character",
-            b"charset",
-            b"collation",
-        ]
-        .iter()
-        .any(|needle| contains_ascii_case_insensitive(sql.as_bytes(), needle))
+        && (blocks_timezone
+            || [
+                b"autocommit".as_slice(),
+                b"sql_mode",
+                b"transaction",
+                b"names",
+                b"character",
+                b"charset",
+                b"collation",
+            ]
+            .iter()
+            .any(|needle| contains_ascii_case_insensitive(sql.as_bytes(), needle)))
     {
         Err(DbError::new(ErrorKind::Unsupported))
     } else {
@@ -1191,11 +1380,6 @@ fn check_no_session_state_change(sql: &str, scan: &Scan) -> Result<(), DbError> 
     }
 }
 
-/// Rejects indirect execution that can hide transaction control or DDL from the leading-token scan.
-///
-/// `CALL` can run a procedure containing `COMMIT` or DDL. `EXECUTE` runs a prepared statement that
-/// the scanner never sees. `PREPARE` is rejected with them so a prepared statement cannot be
-/// created and run through another path.
 fn check_no_indirect_execution(sql: &str, scan: &Scan) -> Result<(), DbError> {
     for start in &scan.statements {
         if leading_token(sql, *start).is_some_and(|token| token_is(token, UNSAFE_INDIRECT)) {
@@ -1220,122 +1404,8 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn decode(row: &sqlx::mysql::MySqlRow, index: usize) -> Result<Value, DbError> {
-    let raw = row.try_get_raw(index).map_err(map_error)?;
-    let type_info = raw.type_info();
-    let name = type_info.name();
-    if raw.is_null() {
-        return Ok(Value::Null(null_type(name)?));
-    }
-    match name {
-        "BOOLEAN" | "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" => row
-            .try_get::<i64, _>(index)
-            .map(Value::I64)
-            .map_err(map_error),
-        "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "INT UNSIGNED" | "MEDIUMINT UNSIGNED"
-        | "BIGINT UNSIGNED" | "YEAR" | "BIT" => {
-            let value = row.try_get::<u64, _>(index).map_err(map_error)?;
-            let value = i64::try_from(value).map_err(|_| overflow())?;
-            Ok(Value::I64(value))
-        }
-        "FLOAT" | "DOUBLE" => row
-            .try_get::<f64, _>(index)
-            .map(Value::F64)
-            .map_err(map_error),
-        "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" => row
-            .try_get::<String, _>(index)
-            .map(Value::Text)
-            .map_err(map_error),
-        "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => row
-            .try_get::<Vec<u8>, _>(index)
-            .map(Value::Bytes)
-            .map_err(map_error),
-        _ => Err(DbError::new(ErrorKind::Decode)),
-    }
-}
-
-fn null_type(name: &str) -> Result<DbType, DbError> {
-    match name {
-        "NULL" => Ok(DbType::Text),
-        "BOOLEAN" | "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT"
-        | "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "INT UNSIGNED" | "MEDIUMINT UNSIGNED"
-        | "BIGINT UNSIGNED" | "YEAR" | "BIT" => Ok(DbType::I64),
-        "FLOAT" | "DOUBLE" => Ok(DbType::F64),
-        "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" => {
-            Ok(DbType::Text)
-        }
-        "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
-            Ok(DbType::Bytes)
-        }
-        _ => Err(DbError::new(ErrorKind::Decode)),
-    }
-}
-
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Text(text) => text.len(),
-        Value::Bytes(bytes) => bytes.len(),
-        _ => 0,
-    }
-}
-
 fn invalid() -> DbError {
     DbError::new(ErrorKind::InvalidArgument)
-}
-
-fn overflow() -> DbError {
-    DbError::new(ErrorKind::Overflow)
-}
-
-fn map_error(error: SqlxError) -> DbError {
-    match error {
-        SqlxError::InvalidArgument(_) | SqlxError::Encode(_) => invalid(),
-        SqlxError::ColumnDecode { .. } | SqlxError::Decode(_) => DbError::new(ErrorKind::Decode),
-        SqlxError::PoolTimedOut => DbError::new(ErrorKind::Timeout),
-        SqlxError::Database(database) => map_database_error(&*database),
-        _ => DbError::new(ErrorKind::Connection),
-    }
-}
-
-fn map_database_error(database: &(dyn sqlx::error::DatabaseError + 'static)) -> DbError {
-    use sqlx::error::ErrorKind as SqlxKind;
-
-    if matches!(
-        database.kind(),
-        SqlxKind::UniqueViolation
-            | SqlxKind::ForeignKeyViolation
-            | SqlxKind::NotNullViolation
-            | SqlxKind::CheckViolation
-            | SqlxKind::ExclusionViolation
-    ) {
-        return DbError::new(ErrorKind::Constraint);
-    }
-    let number = database
-        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
-        .map(sqlx::mysql::MySqlDatabaseError::number);
-    match number {
-        // Lock wait timeout, deadlock.
-        Some(1205 | 1213) => DbError::new(ErrorKind::Busy),
-        // Query interrupted by KILL.
-        Some(1317) => DbError::new(ErrorKind::Cancelled),
-        // Maximum statement execution time exceeded.
-        Some(3024) => DbError::new(ErrorKind::Timeout),
-        // Malformed SQL or unknown/ambiguous object, and write outside a read-only transaction.
-        Some(1051 | 1052 | 1054 | 1064 | 1066 | 1136 | 1146 | 1792) => invalid(),
-        // This statement is not supported by the prepared-statement protocol; use a trusted script.
-        Some(1295) => DbError::new(ErrorKind::Unsupported),
-        _ => DbError::new(ErrorKind::Connection),
-    }
-}
-
-fn map_write_error(error: SqlxError) -> DbError {
-    let mapped = map_error(error);
-    match mapped.kind() {
-        ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
-            DbError::new(ErrorKind::WriteOutcomeUnknown)
-        }
-        _ => mapped,
-    }
 }
 
 #[cfg(test)]
@@ -1344,9 +1414,9 @@ mod checkout_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        MySqlConfig, MySqlTls, check_arity, check_no_executable_comment, check_no_implicit_commit,
-        check_no_indirect_execution, check_no_session_state_change, check_no_transaction_control,
-        check_one_statement, scan_sql,
+        DecodePolicy, MySqlConfig, MySqlTls, check_arity, check_no_executable_comment,
+        check_no_implicit_commit, check_no_indirect_execution, check_no_session_state_change,
+        check_no_transaction_control, check_one_statement, scan_sql,
     };
     use neotales_dbapi::{DbType, ErrorKind, Parameter, Value};
 
@@ -1484,7 +1554,7 @@ mod tests {
         ] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported,
@@ -1492,9 +1562,33 @@ mod tests {
             );
         }
         let scan = scan_sql("SELECT 'autocommit' AS word").unwrap();
-        assert!(check_no_session_state_change("SELECT 'autocommit' AS word", &scan).is_ok());
+        assert!(
+            check_no_session_state_change(
+                "SELECT 'autocommit' AS word",
+                &scan,
+                DecodePolicy::StrictDbapi,
+            )
+            .is_ok()
+        );
         let scan = scan_sql("SET SESSION time_zone = '+00:00'").unwrap();
-        assert!(check_no_session_state_change("SET SESSION time_zone = '+00:00'", &scan).is_ok());
+        assert!(
+            check_no_session_state_change(
+                "SET SESSION time_zone = '+00:00'",
+                &scan,
+                DecodePolicy::StrictDbapi,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_no_session_state_change(
+                "SET SESSION time_zone = '+02:00'",
+                &scan,
+                DecodePolicy::Extended,
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Unsupported
+        );
     }
 
     #[test]
@@ -1502,7 +1596,7 @@ mod tests {
         for sql in ["USE other_db", "SELECT 1; /* comment */ uSe `other_db`"] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported
@@ -1524,7 +1618,7 @@ mod tests {
         ] {
             let scan = scan_sql(sql).unwrap();
             assert_eq!(
-                check_no_session_state_change(sql, &scan)
+                check_no_session_state_change(sql, &scan, DecodePolicy::StrictDbapi)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported,
@@ -1535,9 +1629,6 @@ mod tests {
 
     #[test]
     fn ansi_quotes_payload_is_one_statement_only_without_ansi_quotes() {
-        // Under ANSI_QUOTES this payload closes the identifier at the backslash-quote and
-        // executes COMMIT. The provider rejects an inherited ANSI_QUOTES session instead of
-        // scanning it as default-mode double-quoted text.
         let payload = "SELECT 1 AS \"a\\\"; COMMIT; SELECT 1 -- \"";
         let scan = scan_sql(payload).unwrap();
         assert_eq!(scan.statements.len(), 1);

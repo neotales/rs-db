@@ -1,8 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 use neotales_dbapi::{
-    Capabilities, DbError, DbFuture, Pool, QueryOptions, Reader, Session, Transaction, TxOptions,
+    Capabilities, DbError, DbFuture, Dialect, Pool, PoolDefaults, QueryOptions, Reader, Session,
+    Transaction, TxOptions,
 };
+pub use neotales_dbapi_mysql::DecodePolicy;
 use neotales_dbapi_mysql::{MySqlConfig, MySqlPoolProvider, MySqlSession, MySqlTls};
 use std::{fmt, path::PathBuf, time::Duration};
 
@@ -103,6 +105,13 @@ impl MariaDbConfig {
         self.inner = self.inner.acquire_timeout(timeout);
         self
     }
+
+    /// Selects the row decoding policy for wire responses.
+    #[must_use]
+    pub fn decode_policy(mut self, policy: DecodePolicy) -> Self {
+        self.inner = self.inner.decode_policy(policy);
+        self
+    }
 }
 
 impl fmt::Debug for MariaDbConfig {
@@ -136,7 +145,7 @@ impl MariaDbPoolProvider {
     /// budget elapses, or a sanitized `Connection` error.
     pub async fn connect(config: MariaDbConfig) -> Result<Self, DbError> {
         Ok(Self {
-            inner: MySqlPoolProvider::connect(config.inner).await?,
+            inner: MySqlPoolProvider::connect_with_dialect(config.inner, Dialect::MariaDb).await?,
         })
     }
 
@@ -168,6 +177,10 @@ impl MariaDbPoolProvider {
 }
 
 impl Pool for MariaDbPoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::MariaDb)
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -176,6 +189,14 @@ impl Pool for MariaDbPoolProvider {
         Box::pin(
             async move { Ok(Box::new(self.acquire_mariadb_session().await?) as Box<dyn Session>) },
         )
+    }
+
+    fn close(&self) {
+        Pool::close(&self.inner);
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        self.inner.wait_for_cleanup_async()
     }
 }
 
@@ -201,6 +222,10 @@ impl MariaDbSession {
 }
 
 impl Session for MariaDbSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::MariaDb)
+    }
+
     fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
         self.0.execute_async(sql, options)
     }
@@ -225,6 +250,65 @@ impl Session for MariaDbSession {
         &'a mut self,
         options: TxOptions,
     ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
-        self.0.begin_async(options)
+        Box::pin(async move {
+            let tx = self.0.begin_async(options).await?;
+            Ok(Box::new(MariaDbTransaction(tx)) as Box<dyn Transaction<'a> + 'a>)
+        })
+    }
+}
+
+struct MariaDbTransaction<'session>(Box<dyn Transaction<'session> + 'session>);
+
+impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::MariaDb)
+    }
+
+    fn defaults(&self) -> PoolDefaults {
+        self.0.defaults()
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        self.0.execute_async(sql, options)
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.0.fetch_async(sql, options)
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        self.0.execute_trusted_script_async(sql, options)
+    }
+
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.0.commit_async()
+    }
+
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.0.rollback_async()
+    }
+
+    fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        self.0.savepoint_async(name)
+    }
+
+    fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        self.0.release_savepoint_async(name)
+    }
+
+    fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        self.0.rollback_to_savepoint_async(name)
+    }
+
+    fn poison(&mut self) {
+        self.0.poison();
     }
 }

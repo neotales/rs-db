@@ -5,7 +5,8 @@
 
 #[cfg(test)]
 use neotales_dbapi::RowLimit;
-use neotales_dbapi::{Capabilities, DbError, DbType, ErrorKind, Row, Value};
+use neotales_dbapi::{Capabilities, ConstraintKind, DbError, DbType, ErrorKind, Row, Value};
+use std::sync::Arc;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
@@ -22,12 +23,17 @@ pub(crate) fn classify(message: Option<&str>) -> DbError {
     let Some(message) = message else {
         return DbError::new(ErrorKind::Connection);
     };
-    if message.contains("UNIQUE constraint failed")
-        || message.contains("FOREIGN KEY constraint failed")
-        || message.contains("NOT NULL constraint failed")
-        || message.contains("CHECK constraint failed")
-    {
-        return DbError::new(ErrorKind::Constraint);
+    if message.contains("UNIQUE constraint failed") {
+        return DbError::constraint(ConstraintKind::Unique);
+    }
+    if message.contains("FOREIGN KEY constraint failed") {
+        return DbError::constraint(ConstraintKind::ForeignKey);
+    }
+    if message.contains("NOT NULL constraint failed") {
+        return DbError::constraint(ConstraintKind::NotNull);
+    }
+    if message.contains("CHECK constraint failed") {
+        return DbError::constraint(ConstraintKind::Check);
     }
     if message.contains("database is locked") || message.contains("SQLITE_BUSY") {
         return DbError::new(ErrorKind::Busy);
@@ -133,16 +139,20 @@ impl D1Cell {
 /// Returns `Decode` for a width mismatch, the cell's conversion error, or a row that cannot be
 /// constructed.
 pub(crate) fn decode_raw(columns: &[String], rows: Vec<Vec<D1Cell>>) -> Result<Vec<Row>, DbError> {
+    let shared_names: Arc<[Arc<str>]> = columns
+        .iter()
+        .map(|name| Arc::<str>::from(name.as_str()))
+        .collect();
     let mut decoded = Vec::with_capacity(rows.len());
     for cells in rows {
         if cells.len() != columns.len() {
             return Err(DbError::new(ErrorKind::Decode));
         }
         let mut values = Vec::with_capacity(cells.len());
-        for (name, cell) in columns.iter().zip(cells) {
-            values.push((name.clone(), cell.into_value()?));
+        for cell in cells {
+            values.push(cell.into_value()?);
         }
-        decoded.push(Row::new(values)?);
+        decoded.push(Row::from_shared(Arc::clone(&shared_names), values)?);
     }
     Ok(decoded)
 }
@@ -164,6 +174,9 @@ pub(crate) fn decode_raw(columns: &[String], rows: Vec<Vec<D1Cell>>) -> Result<V
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn raw_with_columns(
     statement: &worker::D1PreparedStatement,
+    max_rows_decode: usize,
+    max_rows_overflow: usize,
+    max_columns: usize,
 ) -> Result<(Vec<String>, Vec<Vec<D1Cell>>), DbError> {
     use worker::{
         js_sys::{Array, futures::JsFuture},
@@ -194,6 +207,9 @@ pub(crate) async fn raw_with_columns(
     if header.length() == 0 {
         return Err(DbError::new(ErrorKind::Decode));
     }
+    if usize::try_from(header.length()).unwrap_or(usize::MAX) > max_columns {
+        return Err(DbError::new(ErrorKind::Overflow));
+    }
     let mut columns = Vec::with_capacity(header.length() as usize);
     for name in header.iter() {
         columns.push(
@@ -204,6 +220,12 @@ pub(crate) async fn raw_with_columns(
 
     let mut rows = Vec::new();
     for row in values {
+        if rows.len() >= max_rows_decode {
+            return Err(DbError::new(ErrorKind::Decode));
+        }
+        if rows.len() >= max_rows_overflow {
+            return Err(DbError::new(ErrorKind::Overflow));
+        }
         let Some(row) = row.dyn_ref::<Array>() else {
             return Err(DbError::new(ErrorKind::Decode));
         };
@@ -772,5 +794,26 @@ mod tests {
         assert_eq!(cell(nested.into()), D1Cell::Invalid);
 
         assert_eq!(cell(JsValue::from(Object::new())), D1Cell::Invalid);
+    }
+
+    #[test]
+    fn classify_preserves_constraint_kind() {
+        use neotales_dbapi::ConstraintKind;
+        assert_eq!(
+            classify(Some("UNIQUE constraint failed: u.email")).constraint_kind(),
+            Some(ConstraintKind::Unique)
+        );
+        assert_eq!(
+            classify(Some("FOREIGN KEY constraint failed")).constraint_kind(),
+            Some(ConstraintKind::ForeignKey)
+        );
+        assert_eq!(
+            classify(Some("NOT NULL constraint failed: u.name")).constraint_kind(),
+            Some(ConstraintKind::NotNull)
+        );
+        assert_eq!(
+            classify(Some("CHECK constraint failed: positive_age")).constraint_kind(),
+            Some(ConstraintKind::Check)
+        );
     }
 }

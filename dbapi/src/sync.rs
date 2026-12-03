@@ -26,10 +26,15 @@
 //! `crate::blocking` for that rule and the dedicated-worker implementation.
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::time::Duration;
 
 pub mod paging;
 
-use super::{Capabilities, DbError, ErrorKind, QueryOptions, Row, RowLimit, TxOptions, Value};
+use super::{
+    Capabilities, DbError, Dialect, ErrorKind, FromRow, FromValue, QueryOptions, QuerySetting,
+    ReplaySafety, Row, RowLimit, TimeoutSetting, TxOptions, Value, query,
+};
 
 /// A statement's bounded result sets, consumed synchronously row by row.
 ///
@@ -158,6 +163,12 @@ impl Reader for BufferedReader {
 pub trait Pool: Send + Sync {
     /// Returns capabilities for this provider/configuration.
     fn capabilities(&self) -> Capabilities;
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+    /// Closes the pool and rejects new acquisitions. Idempotent.
+    fn close(&self) {}
     /// Returns defaults used for inherited query settings.
     fn defaults(&self) -> super::PoolDefaults {
         super::PoolDefaults::default()
@@ -251,10 +262,28 @@ pub trait Pool: Send + Sync {
         let row = self.fetch_one(sql, options)?;
         row.value_at(0)
     }
+
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as<T: FromValue>(&self, sql: &str, options: QueryOptions) -> Result<T, DbError>
+    where
+        Self: Sized,
+    {
+        let value = self.fetch_scalar(sql, options)?;
+        T::from_value(&value)
+    }
 }
 
 /// An exclusively borrowed synchronous database session.
 pub trait Session: Send {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+
     /// Defaults inherited by this session.
     fn defaults(&self) -> super::PoolDefaults {
         super::PoolDefaults::default()
@@ -325,6 +354,23 @@ pub trait Session: Send {
         row.value_at(0)
     }
 
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as<T: FromValue>(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<T, DbError>
+    where
+        Self: Sized,
+    {
+        let value = self.fetch_scalar(sql, options)?;
+        T::from_value(&value)
+    }
+
     /// Executes a multi-statement unparameterized script. Input must be trusted; scripts must not
     /// manage transactions. An interrupted operation requires provider cleanup before session use.
     ///
@@ -350,6 +396,11 @@ pub trait Session: Send {
 /// reuse. A dispatched commit with unconfirmed success is [`ErrorKind::CommitOutcomeUnknown`], not
 /// a rollback.
 pub trait Transaction<'session>: Send {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+
     /// Defaults inherited by this transaction.
     fn defaults(&self) -> super::PoolDefaults {
         super::PoolDefaults::default()
@@ -415,11 +466,57 @@ pub trait Transaction<'session>: Send {
         row.value_at(0)
     }
 
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as<T: FromValue>(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<T, DbError>
+    where
+        Self: Sized,
+    {
+        let value = self.fetch_scalar(sql, options)?;
+        T::from_value(&value)
+    }
+
     /// Executes a trusted multi-statement script that must not manage transactions.
     ///
     /// # Errors
     /// Returns a sanitized provider error.
     fn execute_trusted_script(&mut self, sql: &str, options: QueryOptions) -> Result<(), DbError>;
+
+    /// Creates a named SQL savepoint inside this transaction (fails closed with `Unsupported` when
+    /// savepoints are unavailable).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Unsupported`] or a sanitized provider error.
+    fn savepoint(&mut self, _name: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
+
+    /// Releases a previously created SQL savepoint inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Unsupported`] or a sanitized provider error.
+    fn release_savepoint(&mut self, _name: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
+
+    /// Rolls back changes since the named SQL savepoint inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Unsupported`] or a sanitized provider error.
+    fn rollback_to_savepoint(&mut self, _name: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
+
+    /// Marks this transaction unusable so subsequent operations and commits fail closed and
+    /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    fn poison(&mut self) {}
 
     /// Commits and consumes this transaction.
     ///
@@ -456,7 +553,7 @@ fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Vec<Row>
     loop {
         let mut set = Vec::new();
         while let Some(row) = reader.next_row()? {
-            if rows == limit.rows() {
+            if rows == limit.rows() || row.len() > limit.max_columns() {
                 return Err(DbError::new(ErrorKind::Overflow));
             }
             let size = row.encoded_bytes()?;
@@ -481,4 +578,488 @@ fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Vec<Row>
     }
     reader.finish()?;
     Ok(sets)
+}
+
+macro_rules! sync_runner_decode_methods {
+    ($target:ident) => {
+        /// Renders, fetches, and decodes the first column of the single required row as `V`.
+        ///
+        /// # Errors
+        /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, rendering, or provider errors.
+        pub fn scalar_as<V: FromValue>(self) -> Result<V, DbError> {
+            let value = self.scalar()?;
+            V::from_value(&value)
+        }
+
+        /// Renders, fetches all bounded rows, and decodes each row as `T`.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+        pub fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
+            Row::decode_all(&self.all()?)
+        }
+
+        /// Renders, fetches at most the first row, and decodes it as `T`.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+        pub fn first_as<T: FromRow>(self) -> Result<Option<T>, DbError> {
+            match self.first()? {
+                Some(row) => row.decode::<T>().map(Some),
+                None => Ok(None),
+            }
+        }
+
+        /// Renders, fetches the single required row, and decodes it as `T`.
+        ///
+        /// # Errors
+        /// Returns `NoRows`, `TooManyRows`, decode, rendering, or provider errors.
+        pub fn one_as<T: FromRow>(self) -> Result<T, DbError> {
+            self.one()?.decode::<T>()
+        }
+
+        /// Returns `true` if the query yields at least one row.
+        ///
+        /// # Errors
+        /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+        pub fn exists(self) -> Result<bool, DbError> {
+            let (sql, options) = self
+                .config
+                .build_exists(self.$target.dialect(), self.query)?;
+            Ok(self.$target.fetch_first(&sql, options)?.is_some())
+        }
+    };
+}
+
+/// Fluent runner for executing a [`query::Query`] through a synchronous [`Pool`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is called"]
+pub struct PoolQueryRunner<'a, 'q> {
+    pool: &'a dyn Pool,
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for PoolQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PoolQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> PoolQueryRunner<'a, 'q> {
+    fn new(pool: &'a dyn Pool, query: &'q dyn query::Query) -> Self {
+        Self {
+            pool,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.execute(&sql, options)
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_all(&sql, options)
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_first(&sql, options)
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_one(&sql, options)
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_scalar(&sql, options)
+    }
+
+    sync_runner_decode_methods!(pool);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete synchronous [`Pool`] types.
+pub trait PoolQueryExt: Pool + Sized {
+    /// Starts a fluent query execution runner against this pool for any [`query::Query`].
+    fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Acquires a session and runs `work` inside a synchronous transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from session acquisition, beginning, running `work`, or committing.
+    fn transaction<F, T>(&self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> FnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        let mut session = self.acquire()?;
+        run_transaction(session.as_mut(), options, work)
+    }
+}
+
+impl<P: Pool> PoolQueryExt for P {}
+
+impl dyn Pool + '_ {
+    /// Starts a fluent query execution runner against this trait-object synchronous pool.
+    pub fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Acquires a session and runs `work` inside a synchronous transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from session acquisition, beginning, running `work`, or committing.
+    pub fn transaction<F, T>(&self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> FnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        let mut session = self.acquire()?;
+        run_transaction(session.as_mut(), options, work)
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] on a synchronous [`Session`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is called"]
+pub struct SessionQueryRunner<'a, 'q> {
+    session: &'a mut dyn Session,
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for SessionQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> SessionQueryRunner<'a, 'q> {
+    fn new(session: &'a mut dyn Session, query: &'q dyn query::Query) -> Self {
+        Self {
+            session,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.execute(&sql, options)
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_all(&sql, options)
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_first(&sql, options)
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_one(&sql, options)
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_scalar(&sql, options)
+    }
+
+    sync_runner_decode_methods!(session);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete synchronous [`Session`] types.
+pub trait SessionQueryExt: Session + Sized {
+    /// Starts a fluent query execution runner against this session for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a synchronous transaction on this session, committing on `Ok` and rolling
+    /// back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from beginning, running `work`, or committing.
+    fn transaction<F, T>(&mut self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> FnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        run_transaction(self, options, work)
+    }
+}
+
+impl<S: Session> SessionQueryExt for S {}
+
+impl dyn Session + '_ {
+    /// Starts a fluent query execution runner against this trait-object synchronous session.
+    pub fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a synchronous transaction on this trait-object session, committing on `Ok`
+    /// and rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from beginning, running `work`, or committing.
+    pub fn transaction<F, T>(&mut self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> FnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        run_transaction(self, options, work)
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] inside a synchronous [`Transaction`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is called"]
+pub struct TxQueryRunner<'a, 'q, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    query: &'q dyn query::Query,
+    config: super::QueryRunnerConfig,
+}
+
+impl fmt::Debug for TxQueryRunner<'_, '_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TxQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
+    fn new(
+        tx: &'a mut (dyn Transaction<'session> + 'session),
+        query: &'q dyn query::Query,
+    ) -> Self {
+        Self {
+            tx,
+            query,
+            config: super::QueryRunnerConfig::default(),
+        }
+    }
+
+    super::runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.execute(&sql, options)
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_all(&sql, options)
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_first(&sql, options)
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_one(&sql, options)
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_scalar(&sql, options)
+    }
+
+    sync_runner_decode_methods!(tx);
+}
+
+/// Extension trait adding fluent `.query(&q)` runners and `.with_savepoint(...)` to concrete synchronous [`Transaction`] types.
+pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'session {
+    /// Starts a fluent query execution runner against this transaction for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` panics or savepoint rollback fails, the outer transaction is poisoned so subsequent
+    /// operations fail closed.
+    ///
+    /// # Errors
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
+    fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx> FnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+    {
+        run_savepoint(self, name, work)
+    }
+}
+
+impl<'session, T: Transaction<'session> + 'session> TransactionQueryExt<'session> for T {}
+
+impl<'session> dyn Transaction<'session> + 'session {
+    /// Starts a fluent query execution runner against this trait-object synchronous transaction.
+    pub fn query<'a, 'q>(
+        &'a mut self,
+        query: &'q dyn query::Query,
+    ) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` panics or savepoint rollback fails, the outer transaction is poisoned so subsequent
+    /// operations fail closed.
+    ///
+    /// # Errors
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
+    pub fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx> FnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+    {
+        run_savepoint(self, name, work)
+    }
+}
+
+struct SavepointGuard<'a, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.poison();
+        }
+    }
+}
+
+fn run_savepoint<'session, F, T>(
+    tx: &mut (dyn Transaction<'session> + 'session),
+    name: &str,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx> FnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+{
+    tx.savepoint(name)?;
+    let mut guard = SavepointGuard { tx, armed: true };
+    let outcome = work(guard.tx);
+    match outcome {
+        Ok(value) => {
+            guard.tx.release_savepoint(name)?;
+            guard.armed = false;
+            Ok(value)
+        }
+        Err(err) => {
+            guard.tx.rollback_to_savepoint(name)?;
+            if let Err(release_err) = guard.tx.release_savepoint(name)
+                && release_err.kind() != ErrorKind::Unsupported
+            {
+                return Err(release_err);
+            }
+            guard.armed = false;
+            Err(err)
+        }
+    }
+}
+
+/// Executes `work` inside a synchronous interactive transaction on `session`, committing on `Ok`
+/// and attempting a best-effort rollback on `Err`.
+///
+/// # Errors
+/// Returns any error from beginning the transaction, running `work`, or committing on success.
+pub fn run_transaction<F, T>(
+    session: &mut dyn Session,
+    options: TxOptions,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx, 's> FnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+{
+    let mut tx = session.begin(options)?;
+    let outcome = work(&mut *tx);
+    match outcome {
+        Ok(value) => {
+            tx.commit()?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback();
+            Err(err)
+        }
+    }
 }

@@ -41,18 +41,18 @@ PACKAGES = [
     "neotales-klickhouse",
     "neotales-libsql",
     "neotales-tokio-postgres",
+    "neotales-dbapi-tls",
+    "neotales-dbapi-macros",
     "neotales-dbapi",
     "neotales-migration",
-    "neotales-sqlx-mssql",
+    "neotales-mysql-wire",
     "neotales-dbapi-d1",
     "neotales-dbapi-sqlite",
-    "neotales-dbapi-sqlite-direct",
     "neotales-dbapi-libsql",
     "neotales-dbapi-mysql",
     "neotales-dbapi-mariadb",
     "neotales-dbapi-mssql",
     "neotales-dbapi-clickhouse",
-    "neotales-dbapi-postgres-tls",
     "neotales-dbapi-postgres",
     "neotales-migration-sqlite",
     "neotales-migration-libsql",
@@ -85,7 +85,6 @@ def workspace_versions() -> dict[str, str]:
     return {
         package["name"]: package["version"]
         for package in json.loads(output)["packages"]
-        if not package["name"] in {"mssql-tds", "native-tls", "tokio-native-tls"}
     }
 
 

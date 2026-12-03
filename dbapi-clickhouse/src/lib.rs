@@ -23,8 +23,8 @@ use std::{
 use futures_util::StreamExt;
 use klickhouse::{Client, KlickhouseError, QueryEvent};
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, ErrorKind, ExecuteOptions, Parameter, Pool,
-    PoolDefaults, QueryOptions, QuerySetting, Reader, Session, TelemetryOutcome, Transaction,
+    BufferedReader, Capabilities, DbError, DbFuture, Dialect, ErrorKind, ExecuteOptions, Parameter,
+    Pool, PoolDefaults, QueryOptions, QuerySetting, Reader, Session, TelemetryOutcome, Transaction,
     TxOptions,
 };
 
@@ -67,6 +67,8 @@ fn prepare_no_count(sql: &str, parameters: &[Parameter]) -> Result<Vec<(String, 
 pub struct ClickHousePoolProvider {
     config: ClickHouseConfig,
     telemetry: Option<Arc<ClickHouseTelemetry>>,
+    tls_config: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for ClickHousePoolProvider {
@@ -90,10 +92,24 @@ impl ClickHousePoolProvider {
     /// server that is not ClickHouse 24.8.
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, DbError> {
         config.validate()?;
-        drop(connect::connect(&config).await?);
+        let max_conns =
+            usize::try_from(config.configured_max_connections()).map_err(|_| invalid())?;
+        let tls_config = connect::build_tls_config(&config).await?;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns));
+        let permit = tokio::time::timeout(
+            config.configured_connect_timeout(),
+            Arc::clone(&semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+        .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        drop(connect::connect(&config, tls_config.as_ref()).await?);
+        drop(permit);
         Ok(Self {
             config,
             telemetry: None,
+            tls_config,
+            semaphore,
         })
     }
 
@@ -110,20 +126,33 @@ impl ClickHousePoolProvider {
     ///
     /// # Errors
     /// Returns `InvalidArgument` for invalid configuration or an unreadable root bundle,
+    /// `Timeout` if waiting for concurrency capacity or connection times out,
     /// `Connection` when the connection or version probe fails, and `Unsupported` for a server
     /// that is not ClickHouse 24.8.
     pub async fn acquire_clickhouse(&self) -> Result<ClickHouseSession, DbError> {
-        let client = connect::connect(&self.config).await?;
+        let permit = tokio::time::timeout(
+            self.config.configured_connect_timeout(),
+            Arc::clone(&self.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+        .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        let client = connect::connect(&self.config, self.tls_config.as_ref()).await?;
         Ok(ClickHouseSession {
             client,
             defaults: self.config.defaults(),
             poisoned: Arc::new(AtomicBool::new(false)),
             telemetry: self.telemetry.clone(),
+            _permit: permit,
         })
     }
 }
 
 impl Pool for ClickHousePoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::ClickHouse)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: false,
@@ -153,6 +182,7 @@ pub struct ClickHouseSession {
     defaults: PoolDefaults,
     poisoned: Arc<AtomicBool>,
     telemetry: Option<Arc<ClickHouseTelemetry>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl fmt::Debug for ClickHouseSession {
@@ -217,13 +247,17 @@ impl ClickHouseSession {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(unknown());
         }
-        let parameters = prepare_no_count(sql, &options.parameters)?;
+        let (resolved_sql, resolved_params) =
+            options.resolve_for_dialect(sql, Dialect::ClickHouse)?;
+        let parameters = prepare_no_count(&resolved_sql, &resolved_params)?;
         let guard = PoisonGuard::arm(Arc::clone(&self.poisoned));
         let work = async {
             let result = if parameters.is_empty() {
-                self.client.query_events(sql, None).await
+                self.client.query_events(resolved_sql.as_ref(), None).await
             } else {
-                self.client.query_bound_validated(sql, parameters).await
+                self.client
+                    .query_bound_validated(resolved_sql.as_ref(), parameters)
+                    .await
             };
             let mut events = match result {
                 Ok(events) => events,
@@ -255,6 +289,10 @@ impl ClickHouseSession {
 }
 
 impl Session for ClickHouseSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::ClickHouse)
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.defaults
     }
@@ -284,15 +322,19 @@ impl Session for ClickHouseSession {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(unknown());
             }
-            let scan = sql::scan(sql)?;
-            sql::check_fetch(sql, &scan)?;
-            let parameters = params::bind(&scan, &options.parameters)?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::ClickHouse)?;
+            let scan = sql::scan(&resolved_sql)?;
+            sql::check_fetch(&resolved_sql, &scan)?;
+            let parameters = params::bind(&scan, &resolved_params)?;
             let guard = PoisonGuard::arm(Arc::clone(&self.poisoned));
             let work = async {
                 let events = if parameters.is_empty() {
-                    self.client.query_events(sql, None).await
+                    self.client.query_events(resolved_sql.as_ref(), None).await
                 } else {
-                    self.client.query_bound_validated(sql, parameters).await
+                    self.client
+                        .query_bound_validated(resolved_sql.as_ref(), parameters)
+                        .await
                 };
                 match events {
                     Ok(events) => collect::collect(events, limit).await,
@@ -413,6 +455,8 @@ mod tests {
             )
             .unwrap(),
             telemetry: None,
+            tls_config: None,
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
         };
         let capabilities = provider.capabilities();
         assert!(!capabilities.transactions);

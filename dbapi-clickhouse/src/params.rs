@@ -82,9 +82,18 @@ fn native_parameter<'a>(
             Ok(NativeParameter::NullableUInt64Null)
         }
         Value::Null(DbType::I64) => Ok(NativeParameter::NullableInt64Null),
-        Value::Null(DbType::Text | DbType::Bytes) => Ok(NativeParameter::NullableStringNull),
-        Value::F64(_) | Value::Null(_) => Err(unsupported()),
-        Value::Text(value) => Ok(NativeParameter::Text(value.as_str())),
+        Value::Null(DbType::Text | DbType::Bytes | DbType::Decimal | DbType::Json) => {
+            Ok(NativeParameter::NullableStringNull)
+        }
+        Value::F64(_)
+        | Value::Null(_)
+        | Value::Uuid(_)
+        | Value::Date(_)
+        | Value::Timestamp(_)
+        | Value::TimestampTz(_) => Err(unsupported()),
+        Value::Text(value) | Value::Decimal(value) | Value::Json(value) => {
+            Ok(NativeParameter::Text(value.as_str()))
+        }
         Value::Bytes(value) => Ok(NativeParameter::Bytes(value.as_slice())),
     }
 }
@@ -121,19 +130,39 @@ fn validate_declared(declared: &str, parameter: &Parameter) -> Result<(), DbErro
             }
         }
         (Kind::Float64, Value::F64(value)) if exact_float(*value) => Ok(()),
-        (Kind::String, Value::Text(value)) if value.len() <= MAX_STRING_PARAMETER => Ok(()),
+        (Kind::String, Value::Text(value) | Value::Decimal(value) | Value::Json(value))
+            if value.len() <= MAX_STRING_PARAMETER =>
+        {
+            Ok(())
+        }
         (Kind::String, Value::Bytes(value)) if value.len() <= MAX_STRING_PARAMETER => Ok(()),
         (Kind::NullableInt64, Value::I64(_) | Value::Null(DbType::I64)) => Ok(()),
         (Kind::NullableUInt64, Value::I64(value)) if *value >= 0 => Ok(()),
         (Kind::NullableUInt64, Value::Null(DbType::I64)) => Ok(()),
-        (Kind::NullableString, Value::Text(value)) if value.len() <= MAX_STRING_PARAMETER => Ok(()),
+        (Kind::NullableString, Value::Text(value) | Value::Decimal(value) | Value::Json(value))
+            if value.len() <= MAX_STRING_PARAMETER =>
+        {
+            Ok(())
+        }
         (Kind::NullableString, Value::Bytes(value)) if value.len() <= MAX_STRING_PARAMETER => {
             Ok(())
         }
-        (Kind::NullableString, Value::Null(DbType::Text | DbType::Bytes)) => Ok(()),
+        (
+            Kind::NullableString,
+            Value::Null(DbType::Text | DbType::Bytes | DbType::Decimal | DbType::Json),
+        ) => Ok(()),
         (Kind::Float64, Value::F64(_)) => Err(unsupported()),
-        (Kind::String, Value::Text(_) | Value::Bytes(_)) => Err(unsupported()),
-        (Kind::NullableString, Value::Text(_) | Value::Bytes(_)) => Err(unsupported()),
+        (Kind::String, Value::Text(_) | Value::Bytes(_) | Value::Decimal(_) | Value::Json(_)) => {
+            Err(unsupported())
+        }
+        (
+            Kind::NullableString,
+            Value::Text(_) | Value::Bytes(_) | Value::Decimal(_) | Value::Json(_),
+        ) => Err(unsupported()),
+        (_, Value::Uuid(_) | Value::Date(_) | Value::Timestamp(_) | Value::TimestampTz(_)) => {
+            Err(unsupported())
+        }
+        (_, Value::Null(DbType::Untyped)) => Err(invalid()),
         (_, Value::Null(_)) => Err(unsupported()),
         _ => Err(invalid()),
     }
@@ -283,6 +312,11 @@ mod tests {
 
     #[test]
     fn unsupported_parameter_types_are_rejected() {
+        let untyped_null = Parameter::null_untyped();
+        assert_eq!(
+            count("SELECT {p1:Nullable(String)}", &[untyped_null]),
+            Err(ErrorKind::InvalidArgument)
+        );
         let null = parameter(DbType::Text, Value::Null(DbType::Text));
         assert_eq!(
             count("SELECT {p1:String}", &[null]),
@@ -409,5 +443,23 @@ mod tests {
         assert_eq!(count("SELECT {p1:String}", &[empty_bytes]), Ok(1));
         let exact = parameter(DbType::Bytes, Value::Bytes(vec![b'x'; 8192]));
         assert_eq!(count("SELECT {p1:String}", &[exact]), Ok(1));
+
+        let dec = Parameter::decimal("42.5").unwrap();
+        let json = Parameter::json(r#"{"a":1}"#).unwrap();
+        assert_eq!(
+            count("SELECT {p1:String}, {p2:String}", &[dec, json]),
+            Ok(2)
+        );
+        assert_eq!(
+            count(
+                "SELECT {p1:Nullable(String)}",
+                &[Parameter::null(DbType::Decimal)]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            count("SELECT {p1:String}", &[Parameter::uuid([1u8; 16])]),
+            Err(ErrorKind::Unsupported)
+        );
     }
 }

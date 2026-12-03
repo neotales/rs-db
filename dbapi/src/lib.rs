@@ -1,11 +1,11 @@
-//! Driver-neutral async SQL execution and detached, bounded row access.
+//! Driver-neutral async SQL execution, detached bounded row access, and dialect-aware query building.
 //!
-//! This crate deliberately provides no query builder, ORM, runtime, or driver. A provider owns
-//! connection acquisition, type conversion, transaction behavior, and cleanup. All operations use
-//! boxed `Send` futures so the traits are object safe. This contract cannot directly wrap browser
-//! APIs whose futures are `!Send` (for example, D1 Workers bindings). The [`local`] module mirrors
-//! these traits without a `Send` future bound for that case; it is a local-thread API, not a
-//! thread-transfer grant.
+//! A provider owns connection acquisition, type conversion, transaction behavior, and cleanup. All
+//! operations use boxed `Send` futures so the traits are object safe. This contract cannot directly
+//! wrap browser APIs whose futures are `!Send` (for example, D1 Workers bindings). The [`local`]
+//! module mirrors these traits without a `Send` future bound for that case; it is a local-thread
+//! API, not a thread-transfer grant. The [`query`] module provides a typed SQL AST and dialect
+//! renderer with optional raw-SQL overrides.
 //!
 //! The [`sync`] module provides runtime-neutral synchronous counterparts that reuse the same rows,
 //! limits, options, and errors. The optional `blocking` feature adds `blocking::BlockingPool`,
@@ -68,21 +68,40 @@ compile_error!(
     "neotales-dbapi's blocking feature is unsupported on wasm32; disable it and consult your provider's supported APIs"
 );
 
+#[cfg(all(feature = "pool", target_arch = "wasm32"))]
+compile_error!(
+    "neotales-dbapi's pool feature is unsupported on wasm32; disable it and consult your provider's supported APIs"
+);
+
+pub mod bind;
 #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
 pub mod blocking;
+pub mod collect;
 pub mod local;
 pub mod paging;
+#[cfg(all(feature = "pool", not(target_arch = "wasm32")))]
+pub mod pool;
+pub mod query;
 pub mod sync;
+pub mod types;
+pub mod wire;
+
+pub use types::{DbDate, DbDecimal, DbJson, DbTimestamp, DbTimestampTz, DbUuid};
+
+#[cfg(feature = "macros")]
+pub use neotales_dbapi_macros::{FromRow, Table, sql};
 
 pub use neotales_resilience::{Cancellation, Delay};
 use neotales_resilience::{
     RetryOutcome, RetryPolicy as ResilienceRetryPolicy, execute_idempotent_retry,
 };
 use std::{
-    collections::VecDeque,
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
     error::Error,
     fmt,
     future::{Future, poll_fn},
+    num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
@@ -105,16 +124,30 @@ pub enum DbType {
     I64,
     /// 64-bit floating-point number.
     F64,
-    /// UTF-8 text.
+    /// Text string.
     Text,
-    /// Opaque bytes.
+    /// Opaque byte buffer.
     Bytes,
+    /// 128-bit UUID.
+    Uuid,
+    /// Gregorian calendar date (days since Unix epoch `1970-01-01`).
+    Date,
+    /// Timezone-naive timestamp (microseconds since `1970-01-01T00:00:00`).
+    Timestamp,
+    /// Timezone-aware UTC timestamp (microseconds since `1970-01-01T00:00:00Z`).
+    TimestampTz,
+    /// Exact base-10 decimal string.
+    Decimal,
+    /// RFC 8259 JSON payload string.
+    Json,
+    /// Untyped SQL null whose target column type is inferred by the database engine.
+    Untyped,
 }
 
 /// A supported, owned parameter or cell value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Value {
-    /// Null with an explicit SQL type.
+    /// Null with an explicit (or `Untyped`) SQL type.
     Null(DbType),
     /// Boolean.
     Bool(bool),
@@ -126,29 +159,165 @@ pub enum Value {
     Text(String),
     /// Opaque bytes.
     Bytes(Vec<u8>),
+    /// 128-bit UUID bytes (network byte order).
+    Uuid([u8; 16]),
+    /// Calendar date expressed as whole days since Unix epoch (`1970-01-01`).
+    Date(i32),
+    /// Timezone-naive timestamp expressed as microseconds since `1970-01-01T00:00:00`.
+    Timestamp(i64),
+    /// Timezone-aware UTC timestamp expressed as microseconds since `1970-01-01T00:00:00Z`.
+    TimestampTz(i64),
+    /// Validated base-10 decimal literal string.
+    Decimal(String),
+    /// Validated RFC 8259 JSON payload string.
+    Json(String),
+}
+impl fmt::Debug for Value {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null(db_type) => formatter.debug_tuple("Null").field(db_type).finish(),
+            Self::Bool(_) => formatter.write_str("Bool([redacted])"),
+            Self::I64(_) => formatter.write_str("I64([redacted])"),
+            Self::F64(_) => formatter.write_str("F64([redacted])"),
+            Self::Text(v) => write!(formatter, "Text([redacted; len={}])", v.len()),
+            Self::Bytes(v) => write!(formatter, "Bytes([redacted; len={}])", v.len()),
+            Self::Uuid(_) => formatter.write_str("Uuid([redacted])"),
+            Self::Date(_) => formatter.write_str("Date([redacted])"),
+            Self::Timestamp(_) => formatter.write_str("Timestamp([redacted])"),
+            Self::TimestampTz(_) => formatter.write_str("TimestampTz([redacted])"),
+            Self::Decimal(v) => write!(formatter, "Decimal([redacted; len={}])", v.len()),
+            Self::Json(v) => write!(formatter, "Json([redacted; len={}])", v.len()),
+        }
+    }
 }
 impl Value {
-    /// Rejects non-finite floating-point values; providers must preserve all other variants exactly.
+    /// Rejects non-finite floats, invalid decimals/JSON strings, or out-of-range dates/timestamps;
+    /// providers must preserve all other variants exactly.
     ///
     /// # Errors
-    /// Returns `InvalidArgument` for NaN or infinity.
+    /// Returns `InvalidArgument` for NaN/infinity, invalid decimal/JSON syntax, or out-of-range dates.
     pub fn validate(&self) -> Result<(), DbError> {
-        if matches!(self, Self::F64(value) if !value.is_finite()) {
-            Err(DbError::invalid(InvalidArgumentReason::NonFiniteFloat))
-        } else {
-            Ok(())
+        match self {
+            Self::F64(value) if !value.is_finite() => {
+                Err(DbError::invalid(InvalidArgumentReason::NonFiniteFloat))
+            }
+            Self::Date(days) if !wire::is_valid_unix_days(*days) => {
+                Err(DbError::new(ErrorKind::InvalidArgument))
+            }
+            Self::Timestamp(micros) | Self::TimestampTz(micros)
+                if !wire::is_valid_unix_micros(*micros) =>
+            {
+                Err(DbError::new(ErrorKind::InvalidArgument))
+            }
+            Self::Decimal(s) if !wire::validate_decimal_str(s) => {
+                Err(DbError::new(ErrorKind::InvalidArgument))
+            }
+            Self::Json(s) if !wire::validate_json_str(s) => {
+                Err(DbError::new(ErrorKind::InvalidArgument))
+            }
+            _ => Ok(()),
+        }
+    }
+    /// Returns the logical [`DbType`] associated with this value.
+    #[must_use]
+    pub const fn db_type(&self) -> DbType {
+        match self {
+            Self::Null(db_type) => *db_type,
+            Self::Bool(_) => DbType::Bool,
+            Self::I64(_) => DbType::I64,
+            Self::F64(_) => DbType::F64,
+            Self::Text(_) => DbType::Text,
+            Self::Bytes(_) => DbType::Bytes,
+            Self::Uuid(_) => DbType::Uuid,
+            Self::Date(_) => DbType::Date,
+            Self::Timestamp(_) => DbType::Timestamp,
+            Self::TimestampTz(_) => DbType::TimestampTz,
+            Self::Decimal(_) => DbType::Decimal,
+            Self::Json(_) => DbType::Json,
         }
     }
 }
 
-/// A positional parameter whose value must match its declared type exactly.
-#[derive(Clone, Debug, PartialEq)]
+/// A positional or named parameter whose value must match its declared type exactly.
+#[derive(Clone, PartialEq)]
 pub struct Parameter {
     db_type: DbType,
     value: Value,
 }
+
+impl fmt::Debug for Parameter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Parameter")
+            .field("db_type", &self.db_type)
+            .field("is_null", &matches!(self.value, Value::Null(_)))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Static mapping from a concrete Rust value type to its SQL [`DbType`].
+pub trait StaticDbType {
+    /// Logical [`DbType`] for this Rust type.
+    const DB_TYPE: DbType;
+}
+
+impl StaticDbType for bool {
+    const DB_TYPE: DbType = DbType::Bool;
+}
+impl StaticDbType for i8 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for i16 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for i32 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for i64 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for u8 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for u16 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for u32 {
+    const DB_TYPE: DbType = DbType::I64;
+}
+impl StaticDbType for f32 {
+    const DB_TYPE: DbType = DbType::F64;
+}
+impl StaticDbType for f64 {
+    const DB_TYPE: DbType = DbType::F64;
+}
+impl StaticDbType for str {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for &str {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for String {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for &String {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for Cow<'_, str> {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for Arc<str> {
+    const DB_TYPE: DbType = DbType::Text;
+}
+impl StaticDbType for Vec<u8> {
+    const DB_TYPE: DbType = DbType::Bytes;
+}
+impl StaticDbType for &[u8] {
+    const DB_TYPE: DbType = DbType::Bytes;
+}
+
 impl Parameter {
-    /// Creates and validates one positional parameter without coercion.
+    /// Creates and validates one parameter without coercion.
     ///
     /// # Errors
     /// Returns `InvalidArgument` for a type mismatch or non-finite float.
@@ -161,6 +330,12 @@ impl Parameter {
                     | (Value::F64(_), DbType::F64)
                     | (Value::Text(_), DbType::Text)
                     | (Value::Bytes(_), DbType::Bytes)
+                    | (Value::Uuid(_), DbType::Uuid)
+                    | (Value::Date(_), DbType::Date)
+                    | (Value::Timestamp(_), DbType::Timestamp)
+                    | (Value::TimestampTz(_), DbType::TimestampTz)
+                    | (Value::Decimal(_), DbType::Decimal)
+                    | (Value::Json(_), DbType::Json)
             );
         if !matches {
             return Err(DbError::invalid(
@@ -170,6 +345,115 @@ impl Parameter {
         value.validate()?;
         Ok(Self { db_type, value })
     }
+
+    /// Creates a boolean parameter.
+    #[must_use]
+    pub const fn bool(value: bool) -> Self {
+        Self {
+            db_type: DbType::Bool,
+            value: Value::Bool(value),
+        }
+    }
+
+    /// Creates a signed 64-bit integer parameter.
+    #[must_use]
+    pub const fn i64(value: i64) -> Self {
+        Self {
+            db_type: DbType::I64,
+            value: Value::I64(value),
+        }
+    }
+
+    /// Creates a validated finite 64-bit floating-point parameter.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if `value` is NaN or infinite.
+    pub fn f64(value: f64) -> Result<Self, DbError> {
+        Self::new(DbType::F64, Value::F64(value))
+    }
+
+    /// Creates a UTF-8 text parameter.
+    #[must_use]
+    pub fn text(value: impl Into<String>) -> Self {
+        Self {
+            db_type: DbType::Text,
+            value: Value::Text(value.into()),
+        }
+    }
+
+    /// Creates an opaque byte-slice parameter.
+    #[must_use]
+    pub fn bytes(value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            db_type: DbType::Bytes,
+            value: Value::Bytes(value.into()),
+        }
+    }
+
+    /// Creates a 128-bit UUID parameter.
+    #[must_use]
+    pub const fn uuid(bytes: [u8; 16]) -> Self {
+        Self {
+            db_type: DbType::Uuid,
+            value: Value::Uuid(bytes),
+        }
+    }
+
+    /// Creates a validated SQL `DATE` parameter from whole days since `1970-01-01`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if outside years `1..=9999`.
+    pub fn date(unix_days: i32) -> Result<Self, DbError> {
+        Self::new(DbType::Date, Value::Date(unix_days))
+    }
+
+    /// Creates a validated naive SQL `TIMESTAMP` parameter from Unix microseconds.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if outside years `1..=9999`.
+    pub fn timestamp(micros: i64) -> Result<Self, DbError> {
+        Self::new(DbType::Timestamp, Value::Timestamp(micros))
+    }
+
+    /// Creates a validated UTC `TIMESTAMPTZ` parameter from Unix microseconds.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if outside years `1..=9999`.
+    pub fn timestamp_tz(micros: i64) -> Result<Self, DbError> {
+        Self::new(DbType::TimestampTz, Value::TimestampTz(micros))
+    }
+
+    /// Creates a validated base-10 decimal parameter.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if not a finite decimal string.
+    pub fn decimal(value: impl Into<String>) -> Result<Self, DbError> {
+        Self::new(DbType::Decimal, Value::Decimal(value.into()))
+    }
+
+    /// Creates a validated RFC 8259 JSON payload parameter.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if not valid JSON.
+    pub fn json(value: impl Into<String>) -> Result<Self, DbError> {
+        Self::new(DbType::Json, Value::Json(value.into()))
+    }
+
+    /// Creates a typed SQL null parameter.
+    #[must_use]
+    pub const fn null(db_type: DbType) -> Self {
+        Self {
+            db_type,
+            value: Value::Null(db_type),
+        }
+    }
+
+    /// Creates an untyped SQL null parameter whose type is inferred by the database engine.
+    #[must_use]
+    pub const fn null_untyped() -> Self {
+        Self::null(DbType::Untyped)
+    }
+
     /// Returns the declared SQL type.
     #[must_use]
     pub const fn db_type(&self) -> DbType {
@@ -179,6 +463,189 @@ impl Parameter {
     #[must_use]
     pub fn value(&self) -> &Value {
         &self.value
+    }
+}
+
+impl From<bool> for Parameter {
+    fn from(value: bool) -> Self {
+        Self::bool(value)
+    }
+}
+impl From<i8> for Parameter {
+    fn from(value: i8) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<i16> for Parameter {
+    fn from(value: i16) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<i32> for Parameter {
+    fn from(value: i32) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<i64> for Parameter {
+    fn from(value: i64) -> Self {
+        Self::i64(value)
+    }
+}
+impl From<u8> for Parameter {
+    fn from(value: u8) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<u16> for Parameter {
+    fn from(value: u16) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<u32> for Parameter {
+    fn from(value: u32) -> Self {
+        Self::i64(i64::from(value))
+    }
+}
+impl From<&str> for Parameter {
+    fn from(value: &str) -> Self {
+        Self::text(value)
+    }
+}
+impl From<String> for Parameter {
+    fn from(value: String) -> Self {
+        Self::text(value)
+    }
+}
+impl From<Vec<u8>> for Parameter {
+    fn from(value: Vec<u8>) -> Self {
+        Self::bytes(value)
+    }
+}
+impl From<&[u8]> for Parameter {
+    fn from(value: &[u8]) -> Self {
+        Self::bytes(value.to_vec())
+    }
+}
+impl TryFrom<f64> for Parameter {
+    type Error = DbError;
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::f64(value)
+    }
+}
+impl TryFrom<f32> for Parameter {
+    type Error = DbError;
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        Self::f64(f64::from(value))
+    }
+}
+impl<T: Into<Self> + StaticDbType> From<Option<T>> for Parameter {
+    fn from(value: Option<T>) -> Self {
+        match value {
+            Some(inner) => inner.into(),
+            None => Self::null(T::DB_TYPE),
+        }
+    }
+}
+
+/// Database SQL dialect supported by `neotales-dbapi` providers, parameter binding, and query building.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Dialect {
+    /// SQLite.
+    Sqlite,
+    /// PostgreSQL.
+    Postgres,
+    /// MySQL.
+    MySql,
+    /// MariaDB.
+    MariaDb,
+    /// Microsoft SQL Server.
+    Mssql,
+    /// `ClickHouse`.
+    ClickHouse,
+    /// libSQL / Turso.
+    LibSql,
+    /// Cloudflare D1.
+    D1,
+}
+
+impl Dialect {
+    /// Returns the canonical lowercase dialect identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+            Self::MySql => "mysql",
+            Self::MariaDb => "mariadb",
+            Self::Mssql => "mssql",
+            Self::ClickHouse => "clickhouse",
+            Self::LibSql => "libsql",
+            Self::D1 => "d1",
+        }
+    }
+
+    /// Returns whether the native wire protocol supports referencing one bound parameter index multiple times.
+    #[must_use]
+    pub const fn supports_param_reuse(self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite
+                | Self::Postgres
+                | Self::Mssql
+                | Self::ClickHouse
+                | Self::LibSql
+                | Self::D1
+        )
+    }
+
+    /// Returns whether the dialect supports `RETURNING` clauses on writes.
+    #[must_use]
+    pub const fn supports_returning(self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite | Self::Postgres | Self::MariaDb | Self::LibSql | Self::D1
+        )
+    }
+
+    /// Returns whether the dialect supports SQL savepoints inside transactions.
+    #[must_use]
+    pub const fn supports_savepoints(self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite
+                | Self::Postgres
+                | Self::MySql
+                | Self::MariaDb
+                | Self::Mssql
+                | Self::LibSql
+        )
+    }
+
+    /// Returns the dialect's maximum parameter count per statement, if bounded by protocol/engine limits.
+    #[must_use]
+    pub const fn max_parameters(self) -> Option<u32> {
+        match self {
+            Self::Sqlite | Self::LibSql => Some(32_766),
+            Self::Postgres | Self::MySql | Self::MariaDb => Some(65_535),
+            Self::Mssql => Some(2_098),
+            Self::D1 => Some(100),
+            Self::ClickHouse => None,
+        }
+    }
+
+    /// Returns the dialect's standard identifier quote character.
+    #[must_use]
+    pub const fn quote_ident_char(self) -> char {
+        match self {
+            Self::MySql | Self::MariaDb | Self::ClickHouse => '`',
+            Self::Sqlite | Self::Postgres | Self::Mssql | Self::LibSql | Self::D1 => '"',
+        }
+    }
+}
+
+impl fmt::Display for Dialect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -466,11 +933,29 @@ impl fmt::Debug for PoolPolicy {
     }
 }
 
+/// Placeholder binding mode for SQL statements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParameterMode {
+    /// Pass native dialect SQL and positional parameters through without rewriting.
+    #[default]
+    Native,
+    /// Compile portable anonymous `?` placeholders in source order.
+    Positional,
+    /// Compile portable 1-based indexed placeholders (`$1`, `?1`, `@1`, `@p1`, `@P1`).
+    Indexed,
+    /// Compile portable named `@name` placeholders from [`QueryOptions::named_parameters`].
+    Named,
+}
+
 /// Owned parameters and policy overrides for one pool, session, transaction, or script operation.
 #[derive(Clone, Default)]
 pub struct QueryOptions {
     /// Ordered operation-local parameters. Never inherited from pool defaults.
     pub parameters: Vec<Parameter>,
+    /// Named operation-local parameters used when `parameter_mode == ParameterMode::Named`.
+    pub named_parameters: BTreeMap<String, Parameter>,
+    /// Placeholder binding mode for this statement.
+    pub parameter_mode: ParameterMode,
     /// Tri-state timeout override.
     pub timeout: TimeoutSetting,
     /// Tri-state bounded fetch-limit override.
@@ -497,6 +982,8 @@ impl fmt::Debug for QueryOptions {
         formatter
             .debug_struct("QueryOptions")
             .field("parameter_count", &self.parameters.len())
+            .field("named_parameter_count", &self.named_parameters.len())
+            .field("parameter_mode", &self.parameter_mode)
             .field("timeout", &self.timeout)
             .field("limit", &self.limit)
             .field("execute", &self.execute)
@@ -536,7 +1023,45 @@ impl QueryOptions {
         self
     }
 
-    /// Appends finite float, text, or byte parameters with exact declared types.
+    /// Appends owned parameters from a `Vec` without cloning.
+    #[must_use]
+    pub fn bind_vec(mut self, mut parameters: Vec<Parameter>) -> Self {
+        if self.parameters.is_empty() {
+            self.parameters = parameters;
+        } else {
+            self.parameters.append(&mut parameters);
+        }
+        self
+    }
+
+    /// Appends parameters from an iterator in positional order.
+    #[must_use]
+    pub fn bind_iter(mut self, parameters: impl IntoIterator<Item = Parameter>) -> Self {
+        self.parameters.extend(parameters);
+        self
+    }
+
+    /// Appends a boolean parameter in positional order.
+    #[must_use]
+    pub fn bind_bool(mut self, value: bool) -> Self {
+        self.parameters.push(Parameter {
+            db_type: DbType::Bool,
+            value: Value::Bool(value),
+        });
+        self
+    }
+
+    /// Appends a signed 64-bit integer parameter in positional order.
+    #[must_use]
+    pub fn bind_i64(mut self, value: i64) -> Self {
+        self.parameters.push(Parameter {
+            db_type: DbType::I64,
+            value: Value::I64(value),
+        });
+        self
+    }
+
+    /// Appends finite float parameter with exact declared type.
     ///
     /// # Errors
     /// Returns `InvalidArgument` for a non-finite float.
@@ -544,6 +1069,26 @@ impl QueryOptions {
         self.parameters
             .push(Parameter::new(DbType::F64, Value::F64(value))?);
         Ok(self)
+    }
+
+    /// Appends a UTF-8 text parameter in positional order.
+    #[must_use]
+    pub fn bind_text(mut self, value: impl Into<String>) -> Self {
+        self.parameters.push(Parameter {
+            db_type: DbType::Text,
+            value: Value::Text(value.into()),
+        });
+        self
+    }
+
+    /// Appends an opaque bytes parameter in positional order.
+    #[must_use]
+    pub fn bind_bytes(mut self, value: impl Into<Vec<u8>>) -> Self {
+        self.parameters.push(Parameter {
+            db_type: DbType::Bytes,
+            value: Value::Bytes(value.into()),
+        });
+        self
     }
 
     /// Appends a typed SQL null.
@@ -554,6 +1099,101 @@ impl QueryOptions {
             value: Value::Null(db_type),
         });
         self
+    }
+
+    /// Appends an untyped SQL null.
+    #[must_use]
+    pub fn bind_untyped_null(mut self) -> Self {
+        self.parameters.push(Parameter::null_untyped());
+        self
+    }
+
+    /// Sets portable anonymous `?` parameter mode and appends `parameters`.
+    #[must_use]
+    pub fn positional(mut self, parameters: impl IntoIterator<Item = Parameter>) -> Self {
+        self.parameter_mode = ParameterMode::Positional;
+        self.parameters.extend(parameters);
+        self
+    }
+
+    /// Sets portable 1-based indexed parameter mode and appends `parameters`.
+    #[must_use]
+    pub fn indexed(mut self, parameters: impl IntoIterator<Item = Parameter>) -> Self {
+        self.parameter_mode = ParameterMode::Indexed;
+        self.parameters.extend(parameters);
+        self
+    }
+
+    /// Sets portable `@name` named parameter mode and inserts `parameters`.
+    #[must_use]
+    pub fn named<I, K>(mut self, parameters: I) -> Self
+    where
+        I: IntoIterator<Item = (K, Parameter)>,
+        K: Into<String>,
+    {
+        self.parameter_mode = ParameterMode::Named;
+        for (name, parameter) in parameters {
+            self.named_parameters.insert(name.into(), parameter);
+        }
+        self
+    }
+
+    /// Sets portable `@name` named parameter mode and inserts one named parameter.
+    #[must_use]
+    pub fn bind_named(mut self, name: impl Into<String>, parameter: Parameter) -> Self {
+        self.parameter_mode = ParameterMode::Named;
+        self.named_parameters.insert(name.into(), parameter);
+        self
+    }
+
+    /// Resolves SQL placeholders and parameters for `dialect`.
+    ///
+    /// When `parameter_mode == ParameterMode::Native`, SQL and `parameters` are borrowed directly
+    /// with zero rewriting (rejecting non-empty `named_parameters`).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] for invalid SQL, mixed/missing/unused parameters, or
+    /// unsupported dialect placeholder forms.
+    pub fn resolve_for_dialect<'a>(
+        &'a self,
+        sql: &'a str,
+        dialect: Dialect,
+    ) -> Result<(Cow<'a, str>, Cow<'a, [Parameter]>), DbError> {
+        match self.parameter_mode {
+            ParameterMode::Native => {
+                if !self.named_parameters.is_empty() {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                Ok((Cow::Borrowed(sql), Cow::Borrowed(&self.parameters)))
+            }
+            ParameterMode::Positional => {
+                if !self.named_parameters.is_empty() {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                let compiled =
+                    bind::compile(sql, &bind::Params::Positional(&self.parameters), dialect)?;
+                let (sql, parameters) = compiled.into_parts();
+                Ok((Cow::Owned(sql), Cow::Owned(parameters)))
+            }
+            ParameterMode::Indexed => {
+                if !self.named_parameters.is_empty() {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                let compiled =
+                    bind::compile(sql, &bind::Params::Indexed(&self.parameters), dialect)?;
+                let (sql, parameters) = compiled.into_parts();
+                Ok((Cow::Owned(sql), Cow::Owned(parameters)))
+            }
+            ParameterMode::Named => {
+                if !self.parameters.is_empty() {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                let compiled =
+                    bind::compile(sql, &bind::Params::Named(&self.named_parameters), dialect)?;
+                let (sql, parameters) = compiled.into_parts();
+                Ok((Cow::Owned(sql), Cow::Owned(parameters)))
+            }
+        }
     }
 
     /// Replaces the pool timeout for this operation.
@@ -681,7 +1321,11 @@ impl QueryOptions {
     /// # Errors
     /// Returns `InvalidArgument` if parameters or a fetch limit were supplied.
     pub fn validate_script(&self) -> Result<(), DbError> {
-        if !self.parameters.is_empty() || !matches!(self.limit, LimitSetting::Inherit) {
+        if !self.parameters.is_empty()
+            || !self.named_parameters.is_empty()
+            || self.parameter_mode != ParameterMode::Native
+            || !matches!(self.limit, LimitSetting::Inherit)
+        {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
         Ok(())
@@ -756,13 +1400,54 @@ fn reject_session_retry(options: &QueryOptions) -> Result<(), DbError> {
 ///
 /// `rows` and `bytes` are aggregate across every result set. `max_sets` also counts empty
 /// sets, so a provider cannot return an unbounded number of empty boundaries.
+/// Sets hard row, byte, set, and column bounds for fetched batches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RowLimit {
     rows: usize,
     bytes: usize,
     max_sets: usize,
+    max_columns: usize,
 }
 impl RowLimit {
+    /// Default row limit: 1,000 rows, 1 MiB, 1 result set, 16,384 columns per row.
+    pub const DEFAULT: Self = Self {
+        rows: 1_000,
+        bytes: 1_048_576,
+        max_sets: 1,
+        max_columns: 16_384,
+    };
+
+    /// Single-row cardinality-probe limit: 2 rows, 1 MiB, 1 result set, 16,384 columns per row.
+    pub const ONE: Self = Self {
+        rows: 2,
+        bytes: 1_048_576,
+        max_sets: 1,
+        max_columns: 16_384,
+    };
+
+    /// Infallible const constructor from non-zero bounds.
+    #[must_use]
+    pub const fn from_non_zero(
+        rows: NonZeroUsize,
+        bytes: NonZeroUsize,
+        max_sets: NonZeroUsize,
+    ) -> Self {
+        Self {
+            rows: rows.get(),
+            bytes: bytes.get(),
+            max_sets: max_sets.get(),
+            max_columns: Self::DEFAULT.max_columns,
+        }
+    }
+
+    /// Creates a single-result-set limit with `rows` max rows and default byte/column bounds.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if `rows` is zero.
+    pub fn limit_rows(rows: usize) -> Result<Self, DbError> {
+        Self::DEFAULT.with_rows(rows)
+    }
+
     /// Creates a single-result-set limit with non-zero hard row and byte bounds.
     ///
     /// Use [`RowLimit::with_max_sets`] when the statement may return multiple sets.
@@ -793,8 +1478,46 @@ impl RowLimit {
             rows,
             bytes,
             max_sets,
+            max_columns: Self::DEFAULT.max_columns,
         })
     }
+
+    /// Replaces the maximum row bound, preserving byte, set, and column bounds.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if `rows` is zero.
+    pub fn with_rows(mut self, rows: usize) -> Result<Self, DbError> {
+        if rows == 0 {
+            return Err(DbError::invalid(InvalidArgumentReason::ZeroFetchRowLimit));
+        }
+        self.rows = rows;
+        Ok(self)
+    }
+
+    /// Replaces the maximum aggregate byte bound.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if `bytes` is zero.
+    pub fn with_bytes(mut self, bytes: usize) -> Result<Self, DbError> {
+        if bytes == 0 {
+            return Err(DbError::invalid(InvalidArgumentReason::ZeroByteLimit));
+        }
+        self.bytes = bytes;
+        Ok(self)
+    }
+
+    /// Replaces the maximum number of columns permitted per row.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if `max_columns` is zero.
+    pub fn with_max_columns(mut self, max_columns: usize) -> Result<Self, DbError> {
+        if max_columns == 0 {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        self.max_columns = max_columns;
+        Ok(self)
+    }
+
     /// Returns the maximum number of rows across all sets.
     #[must_use]
     pub const fn rows(self) -> usize {
@@ -810,16 +1533,17 @@ impl RowLimit {
     pub const fn max_sets(self) -> usize {
         self.max_sets
     }
+    /// Returns the maximum number of columns permitted per row.
+    #[must_use]
+    pub const fn max_columns(self) -> usize {
+        self.max_columns
+    }
 }
 
 impl Default for RowLimit {
-    /// A bounded default: 1,000 rows, 1 MiB, one result set.
+    /// A bounded default: 1,000 rows, 1 MiB, one result set, 16,384 columns per row.
     fn default() -> Self {
-        Self {
-            rows: 1_000,
-            bytes: 1_048_576,
-            max_sets: 1,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -922,6 +1646,19 @@ pub enum ErrorKind {
 pub struct DbError {
     kind: ErrorKind,
     reason: Option<InvalidArgumentReason>,
+    constraint: Option<ConstraintKind>,
+}
+/// Static, safe explanation for [`ErrorKind::Constraint`] failures without driver text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConstraintKind {
+    /// Uniqueness or primary-key violation (`UNIQUE` / `PRIMARY KEY`).
+    Unique,
+    /// Referential integrity violation (`FOREIGN KEY`).
+    ForeignKey,
+    /// Non-nullability violation (`NOT NULL`).
+    NotNull,
+    /// Check constraint violation (`CHECK`).
+    Check,
 }
 /// Static, safe explanation for invalid caller-supplied arguments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -936,12 +1673,34 @@ pub enum InvalidArgumentReason {
     ZeroByteLimit,
     /// Fetch result-set limit was zero.
     ZeroSetLimit,
+    /// Query identifier was empty, too long, or contained control/NUL bytes.
+    InvalidIdentifier,
+    /// SQL function name violated ASCII segment rules.
+    InvalidFunctionName,
+    /// `INSERT` column count and `VALUES` row arity disagreed.
+    InsertArityMismatch,
+    /// `UPDATE` or `DELETE` lacked both a `WHERE` clause and explicit `.unfiltered()`.
+    MissingWhereClause,
+    /// Bound parameter count exceeded the target dialect's limit.
+    TooManyParameters,
+    /// Raw SQL fragment `?` placeholder count disagreed with supplied parameters.
+    RawPlaceholderMismatch,
+    /// Query AST recursion exceeded the safe render depth budget.
+    ExpressionTooDeep,
+    /// `SELECT` or `RETURNING` projection list was empty.
+    EmptyProjection,
+    /// Interpolated SQL list parameter (`{...list}`) was empty.
+    EmptyListParameter,
 }
 impl DbError {
     /// Creates an error containing only its stable category.
     #[must_use]
     pub const fn new(kind: ErrorKind) -> Self {
-        Self { kind, reason: None }
+        Self {
+            kind,
+            reason: None,
+            constraint: None,
+        }
     }
     /// Creates an invalid-argument error with a static, non-sensitive reason.
     #[must_use]
@@ -949,12 +1708,27 @@ impl DbError {
         Self {
             kind: ErrorKind::InvalidArgument,
             reason: Some(reason),
+            constraint: None,
+        }
+    }
+    /// Creates a [`ErrorKind::Constraint`] error classified with a safe static [`ConstraintKind`].
+    #[must_use]
+    pub const fn constraint(constraint: ConstraintKind) -> Self {
+        Self {
+            kind: ErrorKind::Constraint,
+            reason: None,
+            constraint: Some(constraint),
         }
     }
     /// Returns the safe static invalid-argument reason, if present.
     #[must_use]
     pub const fn reason(self) -> Option<InvalidArgumentReason> {
         self.reason
+    }
+    /// Returns the safe static constraint classification, if present.
+    #[must_use]
+    pub const fn constraint_kind(self) -> Option<ConstraintKind> {
+        self.constraint
     }
     /// Returns the stable error category.
     #[must_use]
@@ -964,47 +1738,214 @@ impl DbError {
 }
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.reason {
-            Some(reason) => write!(f, "invalid database argument ({reason:?})"),
-            None => write!(f, "database operation failed ({:?})", self.kind),
+        match (self.reason, self.constraint) {
+            (Some(reason), _) => write!(f, "invalid database argument ({reason:?})"),
+            (_, Some(constraint)) => {
+                write!(f, "database constraint failed ({constraint:?})")
+            }
+            (None, None) => write!(f, "database operation failed ({:?})", self.kind),
         }
     }
 }
 impl Error for DbError {}
 
 /// A detached row of owned values in ordinal order with provider-supplied names.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
-    columns: Vec<(String, Value)>,
+    names: Arc<[Arc<str>]>,
+    values: Vec<Value>,
 }
+impl fmt::Debug for Row {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Row")
+            .field("column_count", &self.values.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Column selector for [`Row::at`] (`&str` name lookup or `usize` ordinal lookup).
+pub trait ColumnIndex {
+    /// Reads a typed cell from `row`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Missing`], [`ErrorKind::Ambiguous`], [`ErrorKind::Null`],
+    /// [`ErrorKind::WrongType`], or [`ErrorKind::Overflow`].
+    fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError>;
+}
+
+impl ColumnIndex for usize {
+    fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
+        row.get_ordinal(*self)
+    }
+}
+
+impl ColumnIndex for &str {
+    fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
+        row.get(self)
+    }
+}
+
+impl ColumnIndex for str {
+    fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
+        row.get(self)
+    }
+}
+
+/// Typed row-level decoder implemented for tuples `(T0,)`..`(T0, ..., T7)` and custom models.
+pub trait FromRow: Sized {
+    /// Decodes a full row into `Self`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Decode`], [`ErrorKind::Missing`], [`ErrorKind::Null`],
+    /// [`ErrorKind::WrongType`], or [`ErrorKind::Overflow`].
+    fn from_row(row: &Row) -> Result<Self, DbError>;
+
+    /// Decodes a batch of rows into `Vec<Self>`.
+    ///
+    /// Derived named-struct implementations cache column ordinals across rows sharing a schema.
+    ///
+    /// # Errors
+    /// Returns the first [`FromRow`] decode error encountered.
+    fn from_rows(rows: &[Row]) -> Result<Vec<Self>, DbError> {
+        rows.iter().map(Self::from_row).collect()
+    }
+}
+
+macro_rules! impl_from_row_tuple {
+    ($(($idx:tt, $ty:ident)),+ $(,)?) => {
+        impl<$($ty: FromValue),+> FromRow for ($($ty,)+) {
+            fn from_row(row: &Row) -> Result<Self, DbError> {
+                Ok(($(row.get_ordinal::<$ty>($idx)?,)+))
+            }
+        }
+    };
+}
+
+impl_from_row_tuple!((0, T0));
+impl_from_row_tuple!((0, T0), (1, T1));
+impl_from_row_tuple!((0, T0), (1, T1), (2, T2));
+impl_from_row_tuple!((0, T0), (1, T1), (2, T2), (3, T3));
+impl_from_row_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4));
+impl_from_row_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5));
+impl_from_row_tuple!(
+    (0, T0),
+    (1, T1),
+    (2, T2),
+    (3, T3),
+    (4, T4),
+    (5, T5),
+    (6, T6)
+);
+impl_from_row_tuple!(
+    (0, T0),
+    (1, T1),
+    (2, T2),
+    (3, T3),
+    (4, T4),
+    (5, T5),
+    (6, T6),
+    (7, T7)
+);
+
 impl Row {
     /// Creates a row from owned name/value pairs; duplicate names remain representable but name lookup is ambiguous.
     ///
     /// # Errors
     /// Returns `InvalidArgument` with a static reason if a cell contains a non-finite float.
     pub fn new(columns: Vec<(String, Value)>) -> Result<Self, DbError> {
-        for (_, value) in &columns {
+        let mut names = Vec::with_capacity(columns.len());
+        let mut values = Vec::with_capacity(columns.len());
+        for (name, value) in columns {
+            value.validate()?;
+            names.push(Arc::<str>::from(name));
+            values.push(value);
+        }
+        Ok(Self {
+            names: Arc::from(names),
+            values,
+        })
+    }
+
+    /// Creates a row sharing column names across rows in a result set without reallocating strings.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` if `names.len() != values.len()` or any value is a non-finite float.
+    pub fn from_shared(names: Arc<[Arc<str>]>, values: Vec<Value>) -> Result<Self, DbError> {
+        if names.len() != values.len() {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        for value in &values {
             value.validate()?;
         }
-        Ok(Self { columns })
+        Ok(Self { names, values })
     }
+
     /// Returns the number of columns.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.columns.len()
+        self.values.len()
     }
     /// Returns whether the row has no columns.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty()
+        self.values.is_empty()
     }
+    /// Returns all `(name, value)` cells in ordinal order.
+    pub fn columns(&self) -> impl ExactSizeIterator<Item = (&str, &Value)> {
+        self.names
+            .iter()
+            .zip(&self.values)
+            .map(|(name, value)| (name.as_ref(), value))
+    }
+    /// Returns the shared column name slice in ordinal order.
+    #[must_use]
+    pub fn column_names(&self) -> &[Arc<str>] {
+        &self.names
+    }
+    /// Returns the owned values slice in ordinal order.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+    /// Returns the column name at zero-based `ordinal`, or `None` if out of bounds.
+    #[must_use]
+    pub fn column_name(&self, ordinal: usize) -> Option<&str> {
+        self.names.get(ordinal).map(AsRef::as_ref)
+    }
+
+    /// Reads a typed cell by column name or zero-based ordinal.
+    ///
+    /// # Errors
+    /// Returns `Missing`, `Ambiguous`, `Null`, `WrongType`, or `Overflow`.
+    pub fn at<T: FromValue>(&self, index: &(impl ColumnIndex + ?Sized)) -> Result<T, DbError> {
+        index.read_cell(self)
+    }
+
+    /// Decodes the entire row via [`FromRow`] (for example `(i64, String)` tuples).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Missing`], [`ErrorKind::Null`], [`ErrorKind::WrongType`], or
+    /// [`ErrorKind::Overflow`].
+    pub fn decode<T: FromRow>(&self) -> Result<T, DbError> {
+        T::from_row(self)
+    }
+
+    /// Decodes every row in `rows` into `Vec<T>` via [`FromRow::from_rows`].
+    ///
+    /// # Errors
+    /// Returns the first [`FromRow`] decode error encountered.
+    pub fn decode_all<T: FromRow>(rows: &[Self]) -> Result<Vec<T>, DbError> {
+        T::from_rows(rows)
+    }
+
     /// Returns a cell by zero-based ordinal, distinguishing missing columns and null values.
     ///
     /// # Errors
     /// Returns `Missing`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn get_ordinal<T: FromValue>(&self, ordinal: usize) -> Result<T, DbError> {
-        let (_, value) = self
-            .columns
+        let value = self
+            .values
             .get(ordinal)
             .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
         T::from_value(value)
@@ -1014,14 +1955,7 @@ impl Row {
     /// # Errors
     /// Returns `Missing`, `Ambiguous`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn get<T: FromValue>(&self, name: &str) -> Result<T, DbError> {
-        let mut found = self.columns.iter().filter(|(column, _)| column == name);
-        let (_, value) = found
-            .next()
-            .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
-        if found.next().is_some() {
-            return Err(DbError::new(ErrorKind::Ambiguous));
-        }
-        T::from_value(value)
+        T::from_value(self.value_ref(name)?)
     }
     /// Reads a cell by exact name with the same exact typing rules as [`Row::get`].
     ///
@@ -1043,10 +1977,53 @@ impl Row {
     /// # Errors
     /// Returns `Missing` when the ordinal is absent.
     pub fn value_at(&self, ordinal: usize) -> Result<Value, DbError> {
-        self.columns
+        self.values
             .get(ordinal)
-            .map(|(_, value)| value.clone())
+            .cloned()
             .ok_or_else(|| DbError::new(ErrorKind::Missing))
+    }
+    /// Returns a borrowed cell by zero-based ordinal, without cloning.
+    ///
+    /// # Errors
+    /// Returns `Missing` when the ordinal is absent.
+    pub fn value_ref_at(&self, ordinal: usize) -> Result<&Value, DbError> {
+        self.values
+            .get(ordinal)
+            .ok_or_else(|| DbError::new(ErrorKind::Missing))
+    }
+    /// Returns an opaque identifier for this row's column-name schema allocation.
+    ///
+    /// Rows produced from the same result set via [`Row::from_shared`] share the same `schema_id`
+    /// while live in memory, enabling schema-cached column ordinal resolution across a slice.
+    #[must_use]
+    pub fn schema_id(&self) -> usize {
+        Arc::as_ptr(&self.names).cast::<()>().addr()
+    }
+    /// Resolves a unique zero-based column ordinal by exact name, rejecting missing or duplicates.
+    ///
+    /// # Errors
+    /// Returns `Missing` or `Ambiguous`.
+    pub fn resolve_ordinal(&self, name: &str) -> Result<usize, DbError> {
+        let mut found = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.as_ref() == name);
+        let (ordinal, _) = found
+            .next()
+            .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
+        if found.next().is_some() {
+            return Err(DbError::new(ErrorKind::Ambiguous));
+        }
+        Ok(ordinal)
+    }
+    /// Returns a borrowed cell by exact name, rejecting missing or duplicate names.
+    ///
+    /// # Errors
+    /// Returns `Missing` or `Ambiguous`.
+    pub fn value_ref(&self, name: &str) -> Result<&Value, DbError> {
+        let ordinal = self.resolve_ordinal(name)?;
+        self.value_ref_at(ordinal)
     }
     /// Returns the row's portable byte cost: column-name UTF-8 bytes plus value payload bytes.
     ///
@@ -1056,14 +2033,19 @@ impl Row {
     /// # Errors
     /// Returns `Overflow` if the aggregate cannot be represented in `usize`.
     pub fn encoded_bytes(&self) -> Result<usize, DbError> {
-        self.columns
+        self.names
             .iter()
+            .zip(&self.values)
             .try_fold(0usize, |total, (name, value)| {
                 let payload = match value {
                     Value::Null(_) => 0,
                     Value::Bool(_) => 1,
-                    Value::I64(_) | Value::F64(_) => 8,
-                    Value::Text(value) => value.len(),
+                    Value::Date(_) => 4,
+                    Value::I64(_) | Value::F64(_) | Value::Timestamp(_) | Value::TimestampTz(_) => {
+                        8
+                    }
+                    Value::Uuid(_) => 16,
+                    Value::Text(value) | Value::Decimal(value) | Value::Json(value) => value.len(),
                     Value::Bytes(value) => value.len(),
                 };
                 total
@@ -1072,24 +2054,51 @@ impl Row {
                     .ok_or_else(|| DbError::new(ErrorKind::Overflow))
             })
     }
+
+    /// Estimates actual inline and heap bytes owned by this row (saturating at `usize::MAX`).
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let inline = size_of::<Self>()
+            .saturating_add(self.values.capacity().saturating_mul(size_of::<Value>()));
+        let dynamic: usize = self
+            .names
+            .iter()
+            .zip(&self.values)
+            .map(|(name, value)| {
+                let buf = match value {
+                    Value::Text(s) | Value::Decimal(s) | Value::Json(s) => s.capacity(),
+                    Value::Bytes(b) => b.capacity(),
+                    Value::Null(_)
+                    | Value::Bool(_)
+                    | Value::I64(_)
+                    | Value::F64(_)
+                    | Value::Uuid(_)
+                    | Value::Date(_)
+                    | Value::Timestamp(_)
+                    | Value::TimestampTz(_) => 0,
+                };
+                size_of::<Arc<str>>()
+                    .saturating_add(name.len())
+                    .saturating_add(buf)
+            })
+            .fold(0usize, usize::saturating_add);
+        inline.saturating_add(dynamic)
+    }
+
     /// Reads a non-null value by exact name.
     ///
     /// # Errors
     /// Returns `Missing`, `Ambiguous`, `Null`, `WrongType`, or `Overflow`.
     pub fn require<T: FromValue>(&self, name: &str) -> Result<T, DbError> {
-        let mut found = self.columns.iter().filter(|(column, _)| column == name);
-        let (_, value) = found
-            .next()
-            .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
-        if found.next().is_some() {
-            return Err(DbError::new(ErrorKind::Ambiguous));
-        }
+        let value = self.value_ref(name)?;
         if let Value::Null(actual_type) = value {
-            return Err(DbError::new(if *actual_type == T::DB_TYPE {
-                ErrorKind::Null
-            } else {
-                ErrorKind::WrongType
-            }));
+            return Err(DbError::new(
+                if *actual_type == T::DB_TYPE || *actual_type == DbType::Untyped {
+                    ErrorKind::Null
+                } else {
+                    ErrorKind::WrongType
+                },
+            ));
         }
         T::from_value(value)
     }
@@ -1098,29 +2107,31 @@ impl Row {
     /// # Errors
     /// Returns `Missing`, `Null`, `WrongType`, or `Overflow`.
     pub fn require_ordinal<T: FromValue>(&self, ordinal: usize) -> Result<T, DbError> {
-        let (_, value) = self
-            .columns
+        let value = self
+            .values
             .get(ordinal)
             .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
         if let Value::Null(actual_type) = value {
-            return Err(DbError::new(if *actual_type == T::DB_TYPE {
-                ErrorKind::Null
-            } else {
-                ErrorKind::WrongType
-            }));
+            return Err(DbError::new(
+                if *actual_type == T::DB_TYPE || *actual_type == DbType::Untyped {
+                    ErrorKind::Null
+                } else {
+                    ErrorKind::WrongType
+                },
+            ));
         }
         T::from_value(value)
     }
 }
-/// Exact typed conversion from a row value; `Option<T>` represents a matching typed SQL null.
+/// Exact typed conversion from a row value; `Option<T>` represents a matching typed or untyped SQL null.
 pub trait FromValue: Sized {
     /// SQL type accepted by this decoder.
     const DB_TYPE: DbType;
     /// Converts without lossy coercion.
     ///
     /// # Errors
-    /// For non-nullable targets, returns `Null` for a matching typed SQL null, `WrongType` for
-    /// incompatible types/null types, or `Overflow`.
+    /// For non-nullable targets, returns `Null` for a matching typed or untyped SQL null,
+    /// `WrongType` for incompatible types/null types, or `Overflow`.
     fn from_value(value: &Value) -> Result<Self, DbError>;
 }
 macro_rules! exact_from {
@@ -1129,7 +2140,9 @@ macro_rules! exact_from {
             const DB_TYPE: DbType = DbType::$db;
             fn from_value(value: &Value) -> Result<Self, DbError> {
                 match value {
-                    Value::Null(DbType::$db) => Err(DbError::new(ErrorKind::Null)),
+                    Value::Null(DbType::$db | DbType::Untyped) => {
+                        Err(DbError::new(ErrorKind::Null))
+                    }
                     Value::Null(_) => Err(DbError::new(ErrorKind::WrongType)),
                     Value::$variant(value) => Ok(value.clone()),
                     _ => Err(DbError::new(ErrorKind::WrongType)),
@@ -1142,7 +2155,9 @@ impl<T: FromValue> FromValue for Option<T> {
     const DB_TYPE: DbType = T::DB_TYPE;
     fn from_value(value: &Value) -> Result<Self, DbError> {
         match value {
-            Value::Null(db_type) if *db_type == T::DB_TYPE => Ok(None),
+            Value::Null(db_type) if *db_type == T::DB_TYPE || *db_type == DbType::Untyped => {
+                Ok(None)
+            }
             Value::Null(_) => Err(DbError::new(ErrorKind::WrongType)),
             non_null => T::from_value(non_null).map(Some),
         }
@@ -1153,15 +2168,61 @@ exact_from!(i64, I64, I64);
 exact_from!(f64, F64, F64);
 exact_from!(String, Text, Text);
 exact_from!(Vec<u8>, Bytes, Bytes);
-/// Exact conversion from an SQL integer to a 32-bit integer.
-impl FromValue for i32 {
-    const DB_TYPE: DbType = DbType::I64;
+
+macro_rules! exact_int_from {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromValue for $ty {
+                const DB_TYPE: DbType = DbType::I64;
+                fn from_value(value: &Value) -> Result<Self, DbError> {
+                    match value {
+                        Value::Null(DbType::I64 | DbType::Untyped) => Err(DbError::new(ErrorKind::Null)),
+                        Value::I64(value) => {
+                            Self::try_from(*value).map_err(|_| DbError::new(ErrorKind::Overflow))
+                        }
+                        _ => Err(DbError::new(ErrorKind::WrongType)),
+                    }
+                }
+            }
+        )+
+    };
+}
+exact_int_from!(i8, i16, i32, u8, u16, u32);
+
+impl FromValue for f32 {
+    const DB_TYPE: DbType = DbType::F64;
     fn from_value(value: &Value) -> Result<Self, DbError> {
         match value {
-            Value::Null(DbType::I64) => Err(DbError::new(ErrorKind::Null)),
-            Value::I64(value) => {
-                i32::try_from(*value).map_err(|_| DbError::new(ErrorKind::Overflow))
+            Value::Null(DbType::F64 | DbType::Untyped) => Err(DbError::new(ErrorKind::Null)),
+            Value::F64(value) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let narrow = *value as Self;
+                if (f64::from(narrow) - *value).abs() == 0.0
+                    && f64::from(narrow).is_sign_negative() == value.is_sign_negative()
+                {
+                    Ok(narrow)
+                } else {
+                    Err(DbError::new(ErrorKind::Overflow))
+                }
             }
+            _ => Err(DbError::new(ErrorKind::WrongType)),
+        }
+    }
+}
+
+impl FromValue for Box<str> {
+    const DB_TYPE: DbType = DbType::Text;
+    fn from_value(value: &Value) -> Result<Self, DbError> {
+        String::from_value(value).map(String::into_boxed_str)
+    }
+}
+
+impl FromValue for Arc<str> {
+    const DB_TYPE: DbType = DbType::Text;
+    fn from_value(value: &Value) -> Result<Self, DbError> {
+        match value {
+            Value::Null(DbType::Text | DbType::Untyped) => Err(DbError::new(ErrorKind::Null)),
+            Value::Text(value) => Ok(Self::from(value.as_str())),
             _ => Err(DbError::new(ErrorKind::WrongType)),
         }
     }
@@ -1323,6 +2384,16 @@ fn row_cardinality_error(more_than_one: bool) -> DbError {
 pub trait Pool: Send + Sync {
     /// Returns capabilities for this provider/configuration.
     fn capabilities(&self) -> Capabilities;
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
+    /// Closes the pool and rejects new acquisitions. Idempotent.
+    fn close(&self) {}
+    /// Waits for outstanding background connection cleanup/reset tasks to settle.
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// Returns defaults used for options inherited by this pool.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -1432,9 +2503,98 @@ pub trait Pool: Send + Sync {
             row.value_at(0)
         })
     }
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as_async<'a, T: FromValue + Send + 'a>(
+        &'a self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
+    /// Renders `query` for [`Self::dialect`] and executes it through this pool.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` if the pool does not report a [`Dialect`] or the dialect cannot
+    /// represent the query, or a sanitized provider error.
+    fn execute_query_async<'a>(&'a self, query: &'a dyn query::Query) -> DbFuture<'a, u64> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.execute_async(&sql, options).await
+        })
+    }
+    /// Renders `query` for [`Self::dialect`] and fetches all bounded rows through this pool.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` if the pool does not report a [`Dialect`] or the dialect cannot
+    /// represent the query, or a sanitized provider error.
+    fn fetch_all_query_async<'a>(
+        &'a self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_all_async(&sql, options.limit(limit)).await
+        })
+    }
+    /// Renders `query` for [`Self::dialect`] and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` if the pool does not report a [`Dialect`] or the dialect cannot
+    /// represent the query, or a sanitized provider error.
+    fn fetch_first_query_async<'a>(
+        &'a self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_first_async(&sql, options.limit(limit)).await
+        })
+    }
+    /// Renders `query` for [`Self::dialect`] and fetches a single required row.
+    ///
+    /// # Errors
+    /// Returns `Unsupported`, `NoRows`, `TooManyRows`, or a sanitized provider error.
+    fn fetch_one_query_async<'a>(
+        &'a self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_one_async(&sql, options.limit(limit)).await
+        })
+    }
 }
 /// An exclusively borrowed database session.
 pub trait Session: Send {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
     /// Defaults inherited by operations on this session.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -1524,6 +2684,24 @@ pub trait Session: Send {
             row.value_at(0)
         })
     }
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as_async<'a, T: FromValue + Send + 'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
     /// Executes a multi-statement unparameterized script. Input must be trusted; scripts must not manage transactions.
     /// An interrupted operation requires provider cleanup before session reuse.
     fn execute_trusted_script_async<'a>(
@@ -1545,6 +2723,10 @@ pub trait Session: Send {
 /// or discard that connection before allowing reuse. Dropping a Rust value alone is not proof of
 /// rollback. A dispatched commit with unconfirmed success is an unknown outcome, not a rollback.
 pub trait Transaction<'session>: Send {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect> {
+        None
+    }
     /// Defaults inherited by operations on this transaction.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -1632,6 +2814,24 @@ pub trait Transaction<'session>: Send {
             row.value_at(0)
         })
     }
+    /// Fetches exactly one row and converts its first column to `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, or a sanitized
+    /// provider error found while reading.
+    fn fetch_scalar_as_async<'a, T: FromValue + Send + 'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, T>
+    where
+        Self: Sized,
+    {
+        Box::pin(async move {
+            let value = self.fetch_scalar_async(sql, options).await?;
+            T::from_value(&value)
+        })
+    }
     /// Executes a trusted multi-statement script that must not manage transactions. Interrupted work
     /// requires provider cleanup before transaction reuse.
     fn execute_trusted_script_async<'a>(
@@ -1639,6 +2839,22 @@ pub trait Transaction<'session>: Send {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, ()>;
+    /// Creates a named SQL savepoint inside this transaction (fails closed with `Unsupported` when
+    /// savepoints are unavailable).
+    fn savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+    /// Releases a previously created SQL savepoint inside this transaction.
+    fn release_savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+    /// Rolls back changes since the named SQL savepoint inside this transaction.
+    fn rollback_to_savepoint_async<'a>(&'a mut self, _name: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+    /// Marks this transaction unusable so subsequent operations and commits fail closed and
+    /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    fn poison(&mut self) {}
     /// Commits and consumes this transaction. Before reuse, the provider must establish transaction
     /// closure and cleanup or discard the connection, including if this future is interrupted. If
     /// commit was dispatched but success is unknown, return `CommitOutcomeUnknown`; this does not
@@ -1665,6 +2881,874 @@ pub trait SqlitePool: Pool {
 
     /// Acquires a session capable of starting `BEGIN IMMEDIATE`.
     fn acquire_sqlite_async(&self) -> DbFuture<'_, Box<dyn ImmediateTransaction>>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueryRunnerConfig {
+    pub(crate) timeout: TimeoutSetting,
+    pub(crate) limit: Option<RowLimit>,
+    pub(crate) replay_safety: ReplaySafety,
+    pub(crate) telemetry: QuerySetting,
+    pub(crate) sql_capture: QuerySetting,
+}
+
+impl Default for QueryRunnerConfig {
+    fn default() -> Self {
+        Self {
+            timeout: TimeoutSetting::Inherit,
+            limit: None,
+            replay_safety: ReplaySafety::Never,
+            telemetry: QuerySetting::Inherit,
+            sql_capture: QuerySetting::Inherit,
+        }
+    }
+}
+
+impl QueryRunnerConfig {
+    fn build_parts(
+        self,
+        dialect: Option<Dialect>,
+        render: impl FnOnce(Dialect) -> Result<query::BuiltQuery, DbError>,
+    ) -> Result<(String, QueryOptions), DbError> {
+        let dialect = dialect.ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        let (sql, mut options) = render(dialect)?.into_sql_and_options();
+        options.timeout = self.timeout;
+        options.replay_safety = self.replay_safety;
+        options.telemetry = self.telemetry;
+        options.sql_capture = self.sql_capture;
+        if let Some(limit) = self.limit {
+            options.limit = LimitSetting::Set(limit);
+        }
+        Ok((sql, options))
+    }
+
+    pub(crate) fn build(
+        self,
+        dialect: Option<Dialect>,
+        query: &dyn query::Query,
+    ) -> Result<(String, QueryOptions), DbError> {
+        self.build_parts(dialect, |d| query.render(d))
+    }
+
+    pub(crate) fn build_exists(
+        self,
+        dialect: Option<Dialect>,
+        query: &dyn query::Query,
+    ) -> Result<(String, QueryOptions), DbError> {
+        self.build_parts(dialect, |d| query.render_exists_with(query::dialect_for(d)))
+    }
+}
+
+macro_rules! runner_config_methods {
+    () => {
+        /// Overrides the timeout for this query execution.
+        #[must_use]
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.config.timeout = TimeoutSetting::Set(timeout);
+            self
+        }
+
+        /// Disables timeouts for this query execution.
+        #[must_use]
+        pub fn no_timeout(mut self) -> Self {
+            self.config.timeout = TimeoutSetting::Disabled;
+            self
+        }
+
+        /// Overrides the fetch row/byte/set/column limit for this query execution.
+        #[must_use]
+        pub fn limit(mut self, limit: RowLimit) -> Self {
+            self.config.limit = Some(limit);
+            self
+        }
+
+        /// Marks this query explicitly safe to replay if the pool retry policy permits retries.
+        #[must_use]
+        pub fn replay_safe(mut self) -> Self {
+            self.config.replay_safety = ReplaySafety::ExplicitlyReplaySafe;
+            self
+        }
+
+        /// Controls telemetry emission for this query execution.
+        #[must_use]
+        pub fn telemetry(mut self, setting: QuerySetting) -> Self {
+            self.config.telemetry = setting;
+            self
+        }
+
+        /// Controls SQL capture for telemetry on this query execution.
+        #[must_use]
+        pub fn sql_capture(mut self, setting: QuerySetting) -> Self {
+            self.config.sql_capture = setting;
+            self
+        }
+    };
+}
+pub(crate) use runner_config_methods;
+
+/// Fluent runner for executing a [`query::Query`] through a [`Pool`] (preserving retries,
+/// telemetry, timeouts, and inherited defaults).
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct PoolQueryRunner<'a, 'q> {
+    pool: &'a dyn Pool,
+    query: &'q dyn query::Query,
+    config: QueryRunnerConfig,
+}
+
+impl fmt::Debug for PoolQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PoolQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> PoolQueryRunner<'a, 'q> {
+    fn new(pool: &'a dyn Pool, query: &'q dyn query::Query) -> Self {
+        Self {
+            pool,
+            query,
+            config: QueryRunnerConfig::default(),
+        }
+    }
+
+    runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows (inheriting [`Pool::defaults`] when `.limit(...)` is unset).
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row (inheriting [`Pool::defaults`] when `.limit(...)` is unset).
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        self.pool.fetch_scalar_async(&sql, options).await
+    }
+
+    /// Renders, fetches, and decodes the first column of the single required row as `V`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, rendering, or provider errors.
+    pub async fn scalar_as<V: FromValue>(self) -> Result<V, DbError> {
+        let value = self.scalar().await?;
+        V::from_value(&value)
+    }
+
+    /// Renders, fetches all bounded rows, and decodes each row as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
+        Row::decode_all(&self.all().await?)
+    }
+
+    /// Renders, fetches at most the first row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn first_as<T: FromRow>(self) -> Result<Option<T>, DbError> {
+        match self.first().await? {
+            Some(row) => row.decode::<T>().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Renders, fetches the single required row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, decode, rendering, or provider errors.
+    pub async fn one_as<T: FromRow>(self) -> Result<T, DbError> {
+        self.one().await?.decode::<T>()
+    }
+
+    /// Returns `true` if the query yields at least one row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn exists(self) -> Result<bool, DbError> {
+        let (sql, options) = self.config.build_exists(self.pool.dialect(), self.query)?;
+        Ok(self.pool.fetch_first_async(&sql, options).await?.is_some())
+    }
+}
+
+/// Extension trait adding fluent query runners and builders to concrete [`Pool`] implementations.
+pub trait PoolQueryExt: Pool + Sized {
+    /// Starts a fluent query execution runner against this pool for any [`query::Query`].
+    fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this pool.
+    fn from(&self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'static> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this pool.
+    fn insert_into(&self, table: impl query::IntoTableRef) -> query::InsertBuilder<'_, 'static> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this pool.
+    fn update(&self, table: impl query::IntoTableRef) -> query::UpdateBuilder<'_, 'static> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this pool.
+    fn delete_from(&self, table: impl query::IntoTableRef) -> query::DeleteBuilder<'_, 'static> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Acquires a session and runs an async closure inside a transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    fn transaction<F, T>(
+        &self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        async move {
+            let mut session = self.acquire_async().await?;
+            run_transaction(session.as_mut(), options, work).await
+        }
+    }
+}
+
+impl<P: Pool> PoolQueryExt for P {}
+
+impl dyn Pool + '_ {
+    /// Starts a fluent query execution runner against this trait-object pool.
+    pub fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
+        PoolQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this trait-object pool.
+    pub fn from(&self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'static> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this trait-object pool.
+    pub fn insert_into(
+        &self,
+        table: impl query::IntoTableRef,
+    ) -> query::InsertBuilder<'_, 'static> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this trait-object pool.
+    pub fn update(&self, table: impl query::IntoTableRef) -> query::UpdateBuilder<'_, 'static> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this trait-object pool.
+    pub fn delete_from(
+        &self,
+        table: impl query::IntoTableRef,
+    ) -> query::DeleteBuilder<'_, 'static> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Acquires a session and runs an async closure inside a transaction, committing on `Ok` and
+    /// rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from session acquisition, beginning, running `work`, or committing.
+    pub async fn transaction<F, T>(&self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        let mut session = self.acquire_async().await?;
+        run_transaction(session.as_mut(), options, work).await
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] on an acquired [`Session`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct SessionQueryRunner<'a, 'q> {
+    session: &'a mut dyn Session,
+    query: &'q dyn query::Query,
+    config: QueryRunnerConfig,
+}
+
+impl fmt::Debug for SessionQueryRunner<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q> SessionQueryRunner<'a, 'q> {
+    fn new(session: &'a mut dyn Session, query: &'q dyn query::Query) -> Self {
+        Self {
+            session,
+            query,
+            config: QueryRunnerConfig::default(),
+        }
+    }
+
+    runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        self.session.fetch_scalar_async(&sql, options).await
+    }
+
+    /// Renders, fetches, and decodes the first column of the single required row as `V`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, rendering, or provider errors.
+    pub async fn scalar_as<V: FromValue>(self) -> Result<V, DbError> {
+        let value = self.scalar().await?;
+        V::from_value(&value)
+    }
+
+    /// Renders, fetches all bounded rows, and decodes each row as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
+        Row::decode_all(&self.all().await?)
+    }
+
+    /// Renders, fetches at most the first row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn first_as<T: FromRow>(self) -> Result<Option<T>, DbError> {
+        match self.first().await? {
+            Some(row) => row.decode::<T>().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Renders, fetches the single required row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, decode, rendering, or provider errors.
+    pub async fn one_as<T: FromRow>(self) -> Result<T, DbError> {
+        self.one().await?.decode::<T>()
+    }
+
+    /// Returns `true` if the query yields at least one row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn exists(self) -> Result<bool, DbError> {
+        let (sql, options) = self
+            .config
+            .build_exists(self.session.dialect(), self.query)?;
+        Ok(self
+            .session
+            .fetch_first_async(&sql, options)
+            .await?
+            .is_some())
+    }
+}
+
+/// Extension trait adding fluent query runners and builders to concrete [`Session`] implementations.
+pub trait SessionQueryExt: Session + Sized {
+    /// Starts a fluent query execution runner against this session for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this session.
+    fn from(&mut self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'static> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this session.
+    fn insert_into(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::InsertBuilder<'_, 'static> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this session.
+    fn update(&mut self, table: impl query::IntoTableRef) -> query::UpdateBuilder<'_, 'static> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this session.
+    fn delete_from(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::DeleteBuilder<'_, 'static> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Runs an async closure inside a transaction on this session, committing on `Ok` and rolling
+    /// back on `Err`.
+    fn transaction<F, T>(
+        &mut self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        async move { run_transaction(self, options, work).await }
+    }
+}
+
+impl<S: Session> SessionQueryExt for S {}
+
+impl dyn Session + '_ {
+    /// Starts a fluent query execution runner against this trait-object session.
+    pub fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
+        SessionQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this trait-object session.
+    pub fn from(&mut self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'static> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this trait-object session.
+    pub fn insert_into(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::InsertBuilder<'_, 'static> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this trait-object session.
+    pub fn update(&mut self, table: impl query::IntoTableRef) -> query::UpdateBuilder<'_, 'static> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this trait-object session.
+    pub fn delete_from(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::DeleteBuilder<'_, 'static> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Runs an async closure inside a transaction on this trait-object session, committing on `Ok`
+    /// and rolling back on `Err`.
+    ///
+    /// # Errors
+    /// Returns any error from beginning, running `work`, or committing.
+    pub async fn transaction<F, T>(&mut self, options: TxOptions, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        run_transaction(self, options, work).await
+    }
+}
+
+/// Fluent runner for executing a [`query::Query`] inside an active [`Transaction`].
+#[must_use = "a query runner does nothing unless .execute(), .all(), .first(), .one(), .scalar(), or .scalar_as() is awaited"]
+pub struct TxQueryRunner<'a, 'q, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    query: &'q dyn query::Query,
+    config: QueryRunnerConfig,
+}
+
+impl fmt::Debug for TxQueryRunner<'_, '_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TxQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
+    fn new(
+        tx: &'a mut (dyn Transaction<'session> + 'session),
+        query: &'q dyn query::Query,
+    ) -> Self {
+        Self {
+            tx,
+            query,
+            config: QueryRunnerConfig::default(),
+        }
+    }
+
+    runner_config_methods!();
+
+    /// Renders and executes the statement, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, validation, or provider errors.
+    pub async fn execute(self) -> Result<u64, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.execute_async(&sql, options).await
+    }
+
+    /// Renders and fetches all bounded rows.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn all(self) -> Result<Vec<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_all_async(&sql, options).await
+    }
+
+    /// Renders and fetches at most the first row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn first(self) -> Result<Option<Row>, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_first_async(&sql, options).await
+    }
+
+    /// Renders and fetches the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, or provider errors.
+    pub async fn one(self) -> Result<Row, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_one_async(&sql, options).await
+    }
+
+    /// Renders and fetches the first column of the single required row.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, rendering, or provider errors.
+    pub async fn scalar(self) -> Result<Value, DbError> {
+        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        self.tx.fetch_scalar_async(&sql, options).await
+    }
+
+    /// Renders, fetches, and decodes the first column of the single required row as `V`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, `Missing`, `TypeMismatch`/`Decode`, rendering, or provider errors.
+    pub async fn scalar_as<V: FromValue>(self) -> Result<V, DbError> {
+        let value = self.scalar().await?;
+        V::from_value(&value)
+    }
+
+    /// Renders, fetches all bounded rows, and decodes each row as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
+        Row::decode_all(&self.all().await?)
+    }
+
+    /// Renders, fetches at most the first row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
+    pub async fn first_as<T: FromRow>(self) -> Result<Option<T>, DbError> {
+        match self.first().await? {
+            Some(row) => row.decode::<T>().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Renders, fetches the single required row, and decodes it as `T`.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, decode, rendering, or provider errors.
+    pub async fn one_as<T: FromRow>(self) -> Result<T, DbError> {
+        self.one().await?.decode::<T>()
+    }
+
+    /// Returns `true` if the query yields at least one row.
+    ///
+    /// # Errors
+    /// Returns rendering, unsupported-dialect, overflow, or provider errors.
+    pub async fn exists(self) -> Result<bool, DbError> {
+        let (sql, options) = self.config.build_exists(self.tx.dialect(), self.query)?;
+        Ok(self.tx.fetch_first_async(&sql, options).await?.is_some())
+    }
+}
+
+/// Extension trait adding fluent query runners and builders to concrete [`Transaction`]
+/// implementations.
+pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'session {
+    /// Starts a fluent query execution runner against this transaction for any [`query::Query`].
+    fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this transaction.
+    fn from(&mut self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'session> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this transaction.
+    fn insert_into(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::InsertBuilder<'_, 'session> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this transaction.
+    fn update(&mut self, table: impl query::IntoTableRef) -> query::UpdateBuilder<'_, 'session> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this transaction.
+    fn delete_from(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::DeleteBuilder<'_, 'session> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    fn with_savepoint<F, T>(
+        &mut self,
+        name: &str,
+        work: F,
+    ) -> impl Future<Output = Result<T, DbError>>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        async move { run_savepoint(self, name, work).await }
+    }
+}
+
+impl<'session, T: Transaction<'session> + 'session> TransactionQueryExt<'session> for T {}
+
+impl<'session> dyn Transaction<'session> + 'session {
+    /// Starts a fluent query execution runner against this trait-object transaction.
+    pub fn query<'a, 'q>(
+        &'a mut self,
+        query: &'q dyn query::Query,
+    ) -> TxQueryRunner<'a, 'q, 'session> {
+        TxQueryRunner::new(self, query)
+    }
+
+    /// Starts a direct fluent `SELECT ... FROM table` builder against this trait-object transaction.
+    pub fn from(&mut self, table: impl query::IntoTableRef) -> query::SelectBuilder<'_, 'session> {
+        query::SelectBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `INSERT INTO table` builder against this trait-object transaction.
+    pub fn insert_into(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::InsertBuilder<'_, 'session> {
+        query::InsertBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `UPDATE table` builder against this trait-object transaction.
+    pub fn update(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::UpdateBuilder<'_, 'session> {
+        query::UpdateBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Starts a direct fluent `DELETE FROM table` builder against this trait-object transaction.
+    pub fn delete_from(
+        &mut self,
+        table: impl query::IntoTableRef,
+    ) -> query::DeleteBuilder<'_, 'session> {
+        query::DeleteBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
+    ///
+    /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
+    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    ///
+    /// # Errors
+    /// Returns any error from savepoint creation, `work`, rollback, or release.
+    pub async fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        run_savepoint(self, name, work).await
+    }
+}
+
+struct SavepointGuard<'a, 'session> {
+    tx: &'a mut (dyn Transaction<'session> + 'session),
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.poison();
+        }
+    }
+}
+
+async fn run_savepoint<'session, F, T>(
+    tx: &mut (dyn Transaction<'session> + 'session),
+    name: &str,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+{
+    tx.savepoint_async(name).await?;
+    let mut guard = SavepointGuard { tx, armed: true };
+    let outcome = work(guard.tx).await;
+    match outcome {
+        Ok(value) => {
+            guard.tx.release_savepoint_async(name).await?;
+            guard.armed = false;
+            Ok(value)
+        }
+        Err(err) => {
+            guard.tx.rollback_to_savepoint_async(name).await?;
+            if let Err(release_err) = guard.tx.release_savepoint_async(name).await
+                && release_err.kind() != ErrorKind::Unsupported
+            {
+                return Err(release_err);
+            }
+            guard.armed = false;
+            Err(err)
+        }
+    }
+}
+
+/// Executes an Edition 2024 `AsyncFnOnce` closure inside an interactive transaction on
+/// `session`, committing on `Ok` and attempting a best-effort rollback on `Err`.
+///
+/// If rollback fails after `work` returned `Err(err)`, the original `err` is preserved and
+/// returned.
+///
+/// # Errors
+/// Returns any error from beginning the transaction, running `work`, or committing on success.
+pub async fn run_transaction<F, T>(
+    session: &mut dyn Session,
+    options: TxOptions,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+{
+    let mut tx = session.begin_async(options).await?;
+    let outcome = work(&mut *tx).await;
+    match outcome {
+        Ok(value) => {
+            tx.commit_async().await?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback_async().await;
+            Err(err)
+        }
+    }
+}
+
+/// Executes an asynchronous closure inside an interactive transaction on `session`, committing on
+/// `Ok` and attempting a best-effort rollback on `Err`.
+///
+/// If rollback fails after `work` returned `Err(err)`, the original `err` is preserved and
+/// returned.
+///
+/// # Errors
+/// Returns any error from beginning the transaction, running `work`, or committing on success.
+pub async fn with_transaction<'a, F, T>(
+    session: &'a mut dyn Session,
+    options: TxOptions,
+    work: F,
+) -> Result<T, DbError>
+where
+    F: for<'tx> FnOnce(&'tx mut (dyn Transaction<'a> + 'a)) -> DbFuture<'tx, T>,
+{
+    let mut tx = session.begin_async(options).await?;
+    let outcome = work(&mut *tx).await;
+    match outcome {
+        Ok(value) => {
+            tx.commit_async().await?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback_async().await;
+            Err(err)
+        }
+    }
 }
 
 /// Policy and telemetry decorator for pool, session, transaction, and script operations.
@@ -1717,6 +3801,18 @@ impl Pool for PolicyPool {
         self.inner.capabilities()
     }
 
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        self.inner.wait_for_cleanup_async()
+    }
+
     fn defaults(&self) -> PoolDefaults {
         policy_defaults(&self.policy)
     }
@@ -1726,7 +3822,12 @@ impl Pool for PolicyPool {
         let policy = Arc::clone(&self.policy);
         Box::pin(async move {
             let session = inner.acquire_async().await?;
-            Ok(Box::new(PolicySession { session, policy }) as Box<dyn Session>)
+            let dialect = session.dialect().or_else(|| inner.dialect());
+            Ok(Box::new(PolicySession {
+                session,
+                policy,
+                dialect,
+            }) as Box<dyn Session>)
         })
     }
 
@@ -2092,6 +4193,18 @@ impl Pool for SqlitePolicyPool {
         self.policy_pool.capabilities()
     }
 
+    fn dialect(&self) -> Option<Dialect> {
+        self.policy_pool.dialect()
+    }
+
+    fn close(&self) {
+        self.policy_pool.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        self.policy_pool.wait_for_cleanup_async()
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.policy_pool.defaults()
     }
@@ -2123,7 +4236,12 @@ impl SqlitePool for SqlitePolicyPool {
         let policy = Arc::clone(&self.policy_pool.policy);
         Box::pin(async move {
             let session = inner.acquire_sqlite_async().await?;
-            Ok(Box::new(PolicySqliteSession { session, policy }) as Box<dyn ImmediateTransaction>)
+            let dialect = session.dialect().or_else(|| inner.dialect());
+            Ok(Box::new(PolicySqliteSession {
+                session,
+                policy,
+                dialect,
+            }) as Box<dyn ImmediateTransaction>)
         })
     }
 }
@@ -2131,8 +4249,13 @@ impl SqlitePool for SqlitePolicyPool {
 struct PolicySession {
     session: Box<dyn Session>,
     policy: Arc<PoolPolicy>,
+    dialect: Option<Dialect>,
 }
 impl Session for PolicySession {
+    fn dialect(&self) -> Option<Dialect> {
+        self.dialect
+    }
+
     fn defaults(&self) -> PoolDefaults {
         policy_defaults(&self.policy)
     }
@@ -2203,11 +4326,14 @@ impl Session for PolicySession {
     ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
         let session = &mut self.session;
         let policy = Arc::clone(&self.policy);
+        let fallback_dialect = self.dialect;
         Box::pin(async move {
             let transaction = session.begin_async(options).await?;
+            let dialect = transaction.dialect().or(fallback_dialect);
             Ok(Box::new(PolicyTransaction {
                 transaction,
                 policy,
+                dialect,
             }) as Box<dyn Transaction<'a> + 'a>)
         })
     }
@@ -2216,9 +4342,14 @@ impl Session for PolicySession {
 struct PolicySqliteSession {
     session: Box<dyn ImmediateTransaction>,
     policy: Arc<PoolPolicy>,
+    dialect: Option<Dialect>,
 }
 
 impl Session for PolicySqliteSession {
+    fn dialect(&self) -> Option<Dialect> {
+        self.dialect
+    }
+
     fn defaults(&self) -> PoolDefaults {
         policy_defaults(&self.policy)
     }
@@ -2289,11 +4420,14 @@ impl Session for PolicySqliteSession {
     ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
         let session = &mut self.session;
         let policy = Arc::clone(&self.policy);
+        let fallback_dialect = self.dialect;
         Box::pin(async move {
             let transaction = session.begin_async(options).await?;
+            let dialect = transaction.dialect().or(fallback_dialect);
             Ok(Box::new(PolicyTransaction {
                 transaction,
                 policy,
+                dialect,
             }) as Box<dyn Transaction<'a> + 'a>)
         })
     }
@@ -2303,11 +4437,14 @@ impl ImmediateTransaction for PolicySqliteSession {
     fn begin_immediate_async<'a>(&'a mut self) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
         let session = &mut self.session;
         let policy = Arc::clone(&self.policy);
+        let fallback_dialect = self.dialect;
         Box::pin(async move {
             let transaction = session.begin_immediate_async().await?;
+            let dialect = transaction.dialect().or(fallback_dialect);
             Ok(Box::new(PolicyTransaction {
                 transaction,
                 policy,
+                dialect,
             }) as Box<dyn Transaction<'a> + 'a>)
         })
     }
@@ -2316,8 +4453,13 @@ impl ImmediateTransaction for PolicySqliteSession {
 struct PolicyTransaction<'session> {
     transaction: Box<dyn Transaction<'session> + 'session>,
     policy: Arc<PoolPolicy>,
+    dialect: Option<Dialect>,
 }
 impl<'session> Transaction<'session> for PolicyTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        self.dialect
+    }
+
     fn defaults(&self) -> PoolDefaults {
         policy_defaults(&self.policy)
     }
@@ -2387,6 +4529,22 @@ impl<'session> Transaction<'session> for PolicyTransaction<'session> {
         transaction.commit_async()
     }
 
+    fn savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.transaction.savepoint_async(name)
+    }
+
+    fn release_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.transaction.release_savepoint_async(name)
+    }
+
+    fn rollback_to_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.transaction.rollback_to_savepoint_async(name)
+    }
+
+    fn poison(&mut self) {
+        self.transaction.poison();
+    }
+
     fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
         let transaction = self.transaction;
         transaction.rollback_async()
@@ -2421,9 +4579,11 @@ fn contain_callback_panic<T>(result: Result<T, Box<dyn std::any::Any + Send>>) -
     match result {
         Ok(value) => Some(value),
         Err(payload) => {
-            // A panic payload may have a destructor that panics. Forget it so this callback
-            // boundary cannot unwind while unwinding a post-operation observer/hook.
-            std::mem::forget(payload);
+            // Try dropping the panic payload inside a nested catch_unwind so benign hooks do not
+            // leak memory on repeated panics, while still preventing a double-panic unwind.
+            if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                std::mem::forget(nested);
+            }
             None
         }
     }
@@ -2435,9 +4595,9 @@ fn emit(
     result: Result<(), DbError>,
     sql: Option<String>,
     policy: &PoolPolicy,
-    options: &QueryOptions,
+    telemetry_setting: QuerySetting,
 ) {
-    if !resolve_setting(options.telemetry, policy.telemetry_enabled) {
+    if !resolve_setting(telemetry_setting, policy.telemetry_enabled) {
         return;
     }
     let Some(observer) = &policy.observer else {
@@ -2461,7 +4621,7 @@ struct ObservationGuard {
     started: Instant,
     captured: Option<String>,
     policy: Arc<PoolPolicy>,
-    options: QueryOptions,
+    telemetry: QuerySetting,
     active: bool,
 }
 
@@ -2471,14 +4631,14 @@ impl ObservationGuard {
         started: Instant,
         captured: Option<String>,
         policy: Arc<PoolPolicy>,
-        options: QueryOptions,
+        telemetry: QuerySetting,
     ) -> Self {
         Self {
             operation,
             started,
             captured,
             policy,
-            options,
+            telemetry,
             active: true,
         }
     }
@@ -2492,7 +4652,7 @@ impl ObservationGuard {
                 result,
                 self.captured.take(),
                 &self.policy,
-                &self.options,
+                self.telemetry,
             );
         }
     }
@@ -2584,7 +4744,7 @@ impl StatementExecutor for dyn Transaction<'_> + '_ {
 fn script_observed<'a, S: StatementExecutor + ?Sized>(
     session: &'a mut S,
     sql: &'a str,
-    query_options: QueryOptions,
+    mut query_options: QueryOptions,
     policy: Arc<PoolPolicy>,
 ) -> DbFuture<'a, ()> {
     Box::pin(async move {
@@ -2595,11 +4755,10 @@ fn script_observed<'a, S: StatementExecutor + ?Sized>(
             started,
             captured,
             Arc::clone(&policy),
-            query_options.clone(),
+            query_options.telemetry,
         );
-        let mut provider_options = query_options.clone();
-        provider_options.policy_applied = true;
-        let result = session.execute_script(sql, provider_options).await;
+        query_options.policy_applied = true;
+        let result = session.execute_script(sql, query_options).await;
         let observer_result = match &result {
             Ok(()) => Ok(()),
             Err(error) => Err(DbError::new(error.kind())),
@@ -2616,7 +4775,7 @@ fn operation_dispatch(options: &QueryOptions) -> Option<Arc<RetryDispatch>> {
 fn execute_observed<'a, S: StatementExecutor + ?Sized>(
     session: &'a mut S,
     sql: &'a str,
-    options: QueryOptions,
+    mut options: QueryOptions,
     policy: Arc<PoolPolicy>,
 ) -> DbFuture<'a, u64> {
     Box::pin(async move {
@@ -2631,11 +4790,10 @@ fn execute_observed<'a, S: StatementExecutor + ?Sized>(
             started,
             captured,
             Arc::clone(&policy),
-            options.clone(),
+            options.telemetry,
         );
-        let mut provider_options = options.clone();
-        provider_options.policy_applied = true;
-        let result = session.execute_statement(sql, provider_options).await;
+        options.policy_applied = true;
+        let result = session.execute_statement(sql, options).await;
         // An inner hook can stop this operation before reaching the provider. Preserve that
         // rejection through every outer wrapper: it is neither a write nor a statement event.
         if let Some(error) = dispatch.as_ref().and_then(|dispatch| dispatch.rejection()) {
@@ -2667,7 +4825,7 @@ async fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Ve
     loop {
         let mut set = Vec::new();
         while let Some(row) = reader.next_row_async().await? {
-            if rows == limit.rows() {
+            if rows == limit.rows() || row.len() > limit.max_columns() {
                 return Err(DbError::new(ErrorKind::Overflow));
             }
             let size = row.encoded_bytes()?;
@@ -2698,7 +4856,7 @@ fn fetch_observed<'a, S: StatementExecutor + ?Sized>(
     session: &'a mut S,
     sql: &'a str,
     limit: RowLimit,
-    options: QueryOptions,
+    mut options: QueryOptions,
     policy: Arc<PoolPolicy>,
 ) -> DbFuture<'a, BufferedReader> {
     Box::pin(async move {
@@ -2713,12 +4871,11 @@ fn fetch_observed<'a, S: StatementExecutor + ?Sized>(
             started,
             captured,
             Arc::clone(&policy),
-            options.clone(),
+            options.telemetry,
         );
         let result = async {
-            let mut provider_options = options.clone();
-            provider_options.policy_applied = true;
-            let mut reader = session.fetch_statement(sql, provider_options).await?;
+            options.policy_applied = true;
+            let mut reader = session.fetch_statement(sql, options).await?;
             collect_sets(reader.as_mut(), limit).await
         }
         .await;

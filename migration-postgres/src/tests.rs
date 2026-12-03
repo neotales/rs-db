@@ -64,7 +64,7 @@ async fn empty_advisory_result_is_lock_decode_error_not_history_corruption() {
 #[tokio::test]
 async fn unsupported_major_is_rejected_after_lock_before_inspection_or_ddl() {
     let backend = PostgresBackend::new("app", "history", Duration::from_secs(1)).unwrap();
-    for version in [160_008, 180_001, 0, -1] {
+    for version in [120_020, 0, -1] {
         let mut transaction = ReplyTransaction(VecDeque::from([
             (LOCK_SQL, vec![row("locked", Value::Bool(true))]),
             (VERSION_SQL, vec![row("version", Value::I64(version))]),
@@ -79,16 +79,60 @@ async fn unsupported_major_is_rejected_after_lock_before_inspection_or_ddl() {
     }
 }
 
-// Unit scope: private major-version bounds check, independent of installed server minors.
+// Unit scope: private major-version bounds check, supporting PostgreSQL 13+.
 #[tokio::test]
-async fn postgres_17_minor_versions_are_supported() {
-    for version in [170_000, 170_005, 179_999] {
+async fn postgres_13_plus_versions_are_supported() {
+    for version in [130_000, 160_008, 170_005, 179_999, 180_001] {
         let mut transaction = ReplyTransaction(VecDeque::from([(
             VERSION_SQL,
             vec![row("version", Value::I64(version))],
         )]));
         ensure_supported_version(&mut transaction).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn inspect_returns_none_when_ledger_absent_without_ddl() {
+    const REL_SQL: &str = "SELECT c.relkind::text AS kind FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1 AND c.relname = $2";
+    struct InspectTx(VecDeque<(&'static str, Vec<Row>)>);
+    impl<'session> Transaction<'session> for InspectTx {
+        fn fetch_async<'a>(
+            &'a mut self,
+            sql: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+            let (expected, rows) = self.0.pop_front().expect("unexpected fetch");
+            assert_eq!(sql, expected);
+            Box::pin(async move { Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader>) })
+        }
+        fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+            panic!("inspect must never write");
+        }
+        fn execute_trusted_script_async<'a>(
+            &'a mut self,
+            sql: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, ()> {
+            assert_eq!(sql, "SET LOCAL search_path = pg_catalog");
+            Box::pin(async { Ok(()) })
+        }
+        fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+            panic!("inspect does not commit");
+        }
+        fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+            panic!("private helper test");
+        }
+    }
+    let backend = PostgresBackend::new("app", "history", Duration::from_secs(1)).unwrap();
+    let mut tx = InspectTx(VecDeque::from([
+        (VERSION_SQL, vec![row("version", Value::I64(160_008))]),
+        (REL_SQL, vec![]),
+        (REL_SQL, vec![]),
+    ]));
+    assert_eq!(backend.inspect_locked(&mut tx, "mod").await.unwrap(), None);
+    assert_eq!(tx.0.len(), 0);
 }
 
 // Unit scope: private version decoding branch, not reachable with a healthy PostgreSQL reply.
