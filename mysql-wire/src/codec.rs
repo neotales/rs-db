@@ -116,7 +116,7 @@ impl ColumnDef {
             MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG
             | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_YEAR | MYSQL_TYPE_BIT => Ok(DbType::I64),
             MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => Ok(DbType::F64),
-            MYSQL_TYPE_ENUM => Ok(DbType::Text),
+            MYSQL_TYPE_ENUM | MYSQL_TYPE_SET => Ok(DbType::Text),
             MYSQL_TYPE_STRING
             | MYSQL_TYPE_VAR_STRING
             | MYSQL_TYPE_VARCHAR
@@ -124,19 +124,13 @@ impl ColumnDef {
             | MYSQL_TYPE_MEDIUM_BLOB
             | MYSQL_TYPE_LONG_BLOB
             | MYSQL_TYPE_BLOB => {
-                if self.is_set() {
-                    return match policy {
-                        DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
-                        DecodePolicy::Extended => Ok(DbType::Text),
-                    };
-                }
-                if self.is_enum() || !self.is_binary_charset() {
+                if self.is_enum() || self.is_set() || !self.is_binary_charset() {
                     Ok(DbType::Text)
                 } else {
                     Ok(DbType::Bytes)
                 }
             }
-            MYSQL_TYPE_SET | MYSQL_TYPE_TIME => match policy {
+            MYSQL_TYPE_TIME => match policy {
                 DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
                 DecodePolicy::Extended => Ok(DbType::Text),
             },
@@ -436,7 +430,7 @@ fn decode_binary_cell(
             }
             Ok(Value::F64(v))
         }
-        MYSQL_TYPE_ENUM => decode_utf8_lenenc(cur),
+        MYSQL_TYPE_ENUM | MYSQL_TYPE_SET => decode_utf8_lenenc(cur),
         MYSQL_TYPE_STRING
         | MYSQL_TYPE_VAR_STRING
         | MYSQL_TYPE_VARCHAR
@@ -444,13 +438,7 @@ fn decode_binary_cell(
         | MYSQL_TYPE_MEDIUM_BLOB
         | MYSQL_TYPE_LONG_BLOB
         | MYSQL_TYPE_BLOB => {
-            if col.is_set() {
-                return match policy {
-                    DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
-                    DecodePolicy::Extended => decode_utf8_lenenc(cur),
-                };
-            }
-            if col.is_enum() || !col.is_binary_charset() {
+            if col.is_enum() || col.is_set() || !col.is_binary_charset() {
                 decode_utf8_lenenc(cur)
             } else {
                 let raw = cur
@@ -459,10 +447,6 @@ fn decode_binary_cell(
                 Ok(Value::Bytes(raw.to_vec()))
             }
         }
-        MYSQL_TYPE_SET => match policy {
-            DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
-            DecodePolicy::Extended => decode_utf8_lenenc(cur),
-        },
         MYSQL_TYPE_JSON => match policy {
             DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
             DecodePolicy::Extended => {
@@ -573,7 +557,7 @@ fn decode_text_cell(raw: &[u8], col: &ColumnDef, policy: DecodePolicy) -> Result
             }
             Ok(Value::F64(v))
         }
-        MYSQL_TYPE_ENUM => {
+        MYSQL_TYPE_ENUM | MYSQL_TYPE_SET => {
             let s = std::str::from_utf8(raw).map_err(|_| DbError::new(ErrorKind::Decode))?;
             Ok(Value::Text(s.to_owned()))
         }
@@ -584,25 +568,14 @@ fn decode_text_cell(raw: &[u8], col: &ColumnDef, policy: DecodePolicy) -> Result
         | MYSQL_TYPE_MEDIUM_BLOB
         | MYSQL_TYPE_LONG_BLOB
         | MYSQL_TYPE_BLOB => {
-            if col.is_set() {
-                return match policy {
-                    DecodePolicy::StrictDbapi => Err(DbError::new(ErrorKind::Decode)),
-                    DecodePolicy::Extended => {
-                        let s = std::str::from_utf8(raw)
-                            .map_err(|_| DbError::new(ErrorKind::Decode))?;
-                        Ok(Value::Text(s.to_owned()))
-                    }
-                };
-            }
-            if col.is_enum() || !col.is_binary_charset() {
+            if col.is_enum() || col.is_set() || !col.is_binary_charset() {
                 let s = std::str::from_utf8(raw).map_err(|_| DbError::new(ErrorKind::Decode))?;
                 Ok(Value::Text(s.to_owned()))
             } else {
                 Ok(Value::Bytes(raw.to_vec()))
             }
         }
-        MYSQL_TYPE_SET
-        | MYSQL_TYPE_TIME
+        MYSQL_TYPE_TIME
         | MYSQL_TYPE_JSON
         | MYSQL_TYPE_DECIMAL
         | MYSQL_TYPE_NEWDECIMAL
@@ -628,7 +601,7 @@ fn decode_text_extended(
     }
     let s = std::str::from_utf8(raw).map_err(|_| DbError::new(ErrorKind::Decode))?;
     match column_type {
-        MYSQL_TYPE_SET | MYSQL_TYPE_TIME => Ok(Value::Text(s.to_owned())),
+        MYSQL_TYPE_TIME => Ok(Value::Text(s.to_owned())),
         MYSQL_TYPE_JSON => {
             if validate_json_str(s) {
                 Ok(Value::Json(s.to_owned()))
