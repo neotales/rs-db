@@ -328,16 +328,16 @@ impl MySqlPoolProvider {
     ) -> Result<Self, DbError> {
         let (wire_config, pool_config) = config.into_wire_and_pool_config()?;
         let pool = AsyncPool::new(MySqlManager { wire_config }, pool_config)?;
-        // Eagerly establish and verify one connection so bad credentials or TLS fail at connect().
-        let session = match MySqlSession::acquire(&pool, dialect).await {
-            Ok(session) => session,
+        // Eagerly establish one physical connection so bad credentials or TLS fail at connect().
+        let lease = match pool.acquire().await {
+            Ok(lease) => lease,
             Err(error) => {
                 pool.close();
                 let _ = pool.wait_for_cleanup().await;
                 return Err(error);
             }
         };
-        drop(session);
+        drop(lease);
         Ok(Self { pool, dialect })
     }
 

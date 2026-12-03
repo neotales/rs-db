@@ -399,7 +399,10 @@ impl Lease {
             if self.transaction != TransactionState::Autocommit
                 && !matches!(
                     cause.kind(),
-                    ErrorKind::Connection | ErrorKind::WriteOutcomeUnknown | ErrorKind::Timeout
+                    ErrorKind::Connection
+                        | ErrorKind::WriteOutcomeUnknown
+                        | ErrorKind::Timeout
+                        | ErrorKind::Overflow
                 )
             {
                 // Preflight was restored to its savepoint. A dispatched,

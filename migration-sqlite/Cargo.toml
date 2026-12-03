@@ -17,7 +17,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.0.0-alpha.0" }
-rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 tempfile = "3.24"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

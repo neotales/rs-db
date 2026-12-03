@@ -19,14 +19,14 @@ bundled = ["rusqlite/bundled"]
 
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0" }
-rusqlite = { version = "0.39", default-features = false, features = ["cache", "column_decltype", "hooks"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "column_decltype", "hooks"] }
 tokio = { version = "1.47", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 futures-util.workspace = true
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0", features = ["blocking", "macros"] }
 neotales-resilience.workspace = true
-rusqlite = { version = "0.39", default-features = false, features = ["cache", "column_decltype"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "column_decltype"] }
 tempfile.workspace = true
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "time"] }
 log = "0.4"

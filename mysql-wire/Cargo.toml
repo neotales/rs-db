@@ -13,6 +13,7 @@ readme = "README.md"
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0" }
 neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.0" }
 bytes.workspace = true
+getrandom.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "time"] }
 zeroize.workspace = true

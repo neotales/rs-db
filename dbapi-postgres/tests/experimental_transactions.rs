@@ -385,7 +385,7 @@ async fn transaction_row_limit_failure_discards_and_cannot_commit() {
         .await
         .unwrap_err()
         .kind(),
-        ErrorKind::WriteOutcomeUnknown
+        ErrorKind::Overflow
     );
     assert_eq!(tx.commit().await.unwrap_err().kind(), ErrorKind::Connection);
     capacity(&pool).await;

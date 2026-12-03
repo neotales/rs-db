@@ -41,6 +41,7 @@ pub(crate) const MYSQL_TYPE_STRING: u8 = 0xFE;
 pub(crate) const MYSQL_TYPE_GEOMETRY: u8 = 0xFF;
 
 pub(crate) const FLAG_UNSIGNED: u16 = 0x0020;
+pub(crate) const FLAG_BINARY: u16 = 0x0080;
 pub(crate) const FLAG_ENUM: u16 = 0x0100;
 pub(crate) const FLAG_SET: u16 = 0x0800;
 pub(crate) const CHARSET_BINARY: u16 = 63;
@@ -106,7 +107,7 @@ impl ColumnDef {
     }
 
     pub(crate) const fn is_binary_charset(&self) -> bool {
-        self.charset == CHARSET_BINARY
+        self.charset == CHARSET_BINARY || (self.flags & FLAG_BINARY) != 0
     }
 
     pub(crate) fn null_db_type(&self, policy: DecodePolicy) -> Result<DbType, DbError> {

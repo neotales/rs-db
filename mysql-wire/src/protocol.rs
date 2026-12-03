@@ -18,7 +18,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::auth_response_for_plugin,
+    auth::{auth_response_for_plugin, encrypt_caching_sha2_rsa},
     codec::{
         ColumnDef, DecodePolicy, build_query_packet, build_stmt_close_packet,
         build_stmt_execute_packet, decode_binary_row, decode_text_row,
@@ -343,10 +343,13 @@ impl WireConn {
 
         write_packet(&mut stream, &resp, &mut seq).await?;
 
+        let allow_plaintext_rsa = matches!(config.tls, TlsMode::PlaintextLoopbackOnly);
         let status = Self::complete_auth(
             &mut stream,
             &mut seq,
             config.password.as_deref().map(String::as_str),
+            &handshake.seed,
+            allow_plaintext_rsa,
             deprecate_eof,
         )
         .await?;
@@ -364,8 +367,11 @@ impl WireConn {
         stream: &mut WireStream,
         seq: &mut u8,
         password: Option<&str>,
+        initial_seed: &[u8],
+        allow_plaintext_rsa: bool,
         _deprecate_eof: bool,
     ) -> Result<u16, DbError> {
+        let mut current_seed = Zeroizing::new(initial_seed.to_vec());
         loop {
             let pkt = read_packet(stream, seq).await?;
             match pkt.first() {
@@ -384,6 +390,7 @@ impl WireConn {
                     let mut cur = Cursor::new(&pkt[1..]);
                     let plugin = cur.read_nul_string()?;
                     let seed = cur.as_slice().strip_suffix(&[0]).unwrap_or(cur.as_slice());
+                    *current_seed = seed.to_vec();
                     let auth = auth_response_for_plugin(&plugin, password, seed, stream.is_tls())?;
                     write_packet(stream, &auth, seq).await?;
                 }
@@ -394,14 +401,34 @@ impl WireConn {
                             // caching_sha2_password fast auth succeeded; server sends OK packet next.
                         }
                         Some(0x04) => {
-                            if !stream.is_tls() {
+                            if stream.is_tls() {
+                                let pw = password.unwrap_or("");
+                                let mut clear = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+                                clear.extend_from_slice(pw.as_bytes());
+                                clear.push(0);
+                                write_packet(stream, &clear, seq).await?;
+                            } else if allow_plaintext_rsa {
+                                // Request server's RSA public key for caching_sha2_password over
+                                // loopback plaintext (`RequestPublicKey = 0x02`); never send cleartext.
+                                write_packet(stream, &[0x02], seq).await?;
+                                let pk_pkt = read_packet(stream, seq).await?;
+                                match pk_pkt.first() {
+                                    Some(&0x01) => {
+                                        let cipher = Zeroizing::new(encrypt_caching_sha2_rsa(
+                                            &pk_pkt[1..],
+                                            password.unwrap_or(""),
+                                            &current_seed,
+                                        )?);
+                                        write_packet(stream, &cipher, seq).await?;
+                                    }
+                                    Some(&0xFF) => {
+                                        return Err(parse_err_packet(&pk_pkt)?.into_db_error());
+                                    }
+                                    _ => return Err(DbError::new(ErrorKind::Unsupported)),
+                                }
+                            } else {
                                 return Err(DbError::new(ErrorKind::Unsupported));
                             }
-                            let pw = password.unwrap_or("");
-                            let mut clear = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
-                            clear.extend_from_slice(pw.as_bytes());
-                            clear.push(0);
-                            write_packet(stream, &clear, seq).await?;
                         }
                         _ => return Err(DbError::new(ErrorKind::Connection)),
                     }
@@ -1127,6 +1154,47 @@ mod tests {
             .unwrap();
             let _ = read_packet(&mut sock, &mut seq).await.unwrap();
             write_packet(&mut sock, &[0x01, 0x04], &mut seq)
+                .await
+                .unwrap();
+        });
+
+        let cfg = WireConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "app".into(),
+            password: Some(Zeroizing::new("secret".into())),
+            database: "appdb".into(),
+            tls: TlsMode::Plaintext,
+            connect_timeout: Duration::from_secs(2),
+            decode_policy: DecodePolicy::StrictDbapi,
+        };
+        let err = WireConn::connect(&cfg).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn caching_sha2_full_auth_requests_rsa_key_on_loopback_and_fails_closed_on_bad_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seed = *b"01234567890123456789";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seq = 0u8;
+            write_packet(
+                &mut sock,
+                &build_handshake_v10("caching_sha2_password", &seed),
+                &mut seq,
+            )
+            .await
+            .unwrap();
+            let _ = read_packet(&mut sock, &mut seq).await.unwrap();
+            write_packet(&mut sock, &[0x01, 0x04], &mut seq)
+                .await
+                .unwrap();
+            let req = read_packet(&mut sock, &mut seq).await.unwrap();
+            assert_eq!(req, vec![0x02]);
+            write_packet(&mut sock, b"\x01not-a-pem", &mut seq)
                 .await
                 .unwrap();
         });

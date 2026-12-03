@@ -599,7 +599,7 @@ fn worker_body(
     // Keep the slot occupied for as long as this thread can touch the connection.
     let _permit = permit;
 
-    let connection = match open_connection(&config) {
+    let mut connection = match open_connection(&config) {
         Ok(connection) => connection,
         Err(error) => {
             let _ = open.send(Err(error));
@@ -607,7 +607,7 @@ fn worker_body(
         }
     };
     let interrupt = connection.get_interrupt_handle();
-    let cancelled = match install_cancellation_latch(&connection) {
+    let cancelled = match install_cancellation_latch(&mut connection) {
         Ok(cancelled) => cancelled,
         Err(error) => {
             let _ = open.send(Err(error));
@@ -708,7 +708,7 @@ fn execute_command(
     }
 }
 
-fn install_cancellation_latch(connection: &Connection) -> Result<Arc<AtomicBool>, DbError> {
+fn install_cancellation_latch(connection: &mut Connection) -> Result<Arc<AtomicBool>, DbError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancellation = Arc::clone(&cancelled);
     // sqlite3_interrupt is edge-triggered: SQLite ignores it when no statement is running,
@@ -908,17 +908,14 @@ fn run_fetch(
         .prepare_cached(sql)
         .map_err(|error| map_write_error(&error))?;
     bind_parameters(&mut statement, parameters)?;
-    let borrowed_columns = statement.columns();
-    let column_name_bytes = borrowed_columns
-        .iter()
-        .try_fold(0usize, |total, column| {
-            total.checked_add(column.name().len())
-        })
-        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
-    let columns: Vec<(String, DbType)> = borrowed_columns
-        .into_iter()
+    let columns: Vec<(String, DbType)> = statement
+        .columns()
         .map(|column| (column.name().to_owned(), null_type(column.decl_type())))
         .collect();
+    let column_name_bytes = columns
+        .iter()
+        .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
+        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
 
     let mut rows = statement.raw_query();
     let mut result = Vec::new();
@@ -1220,7 +1217,6 @@ mod tests {
             .expect("query");
         let columns: Vec<(String, DbType)> = statement
             .columns()
-            .into_iter()
             .map(|column| (column.name().to_owned(), DbType::Bytes))
             .collect();
         let mut rows = statement.raw_query();

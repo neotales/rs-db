@@ -1182,7 +1182,7 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
     let original = "SELECT /* ? @P99 /* nested */ */ CAST(text AS NVARCHAR(MAX)) AS sql_text FROM sys.dm_exec_requests CROSS APPLY sys.dm_exec_sql_text(sql_handle) WHERE session_id = @@SPID AND 1 = @P1 AND 1 = @P1";
     let rows = fetch(session.as_mut(), original, &[i64_parameter(1)]).await;
     let observed = rows[0].get::<String>("sql_text").unwrap();
-    assert_eq!(observed.strip_prefix("(@P1 bigint )"), Some(original));
+    assert_eq!(observed.strip_prefix("(@P1 bigint)"), Some(original));
     for bad in [
         "SELECT @P2",
         "SELECT @P1, @P3",
