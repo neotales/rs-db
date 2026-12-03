@@ -307,7 +307,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "futures-core",
  "neotales-resilience",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-d1"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "futures-core",
  "neotales-dbapi",
