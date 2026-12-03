@@ -55,6 +55,19 @@ mod transaction;
 mod typed;
 pub use transaction::Transaction;
 
+/// Result-decoding policy for PostgreSQL column OIDs without a dedicated `dbapi` wire mapping.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DecodePolicy {
+    /// Reject columns whose PostgreSQL type is not natively supported with
+    /// [`neotales_dbapi::ErrorKind::WrongType`].
+    #[default]
+    Strict,
+    /// Request UTF-8 wire text format (`0`) for unsupported PostgreSQL column types (e.g. custom
+    /// OIDs, network/geometric types, composites, ranges, or arrays) and decode non-null values as
+    /// `Value::Text`.
+    TextFallback,
+}
+
 #[derive(Clone)]
 enum Transport {
     /// Only for a disposable local server; never selected implicitly.
@@ -196,6 +209,7 @@ struct Shared {
     transport: Transport,
     profile: Profile,
     idle_ttl: Option<Duration>,
+    decode_policy: DecodePolicy,
 }
 
 #[derive(Clone)]
@@ -257,6 +271,24 @@ impl Pool {
             .expect("unshared new pool")
             .idle_ttl = Some(ttl);
         self
+    }
+
+    /// Configures the [`DecodePolicy`] for this pool before any acquisitions occur.
+    ///
+    /// # Panics
+    /// Panics if called after the pool handle has been cloned/shared.
+    #[must_use]
+    pub fn with_decode_policy(mut self, policy: DecodePolicy) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("unshared new pool")
+            .decode_policy = policy;
+        self
+    }
+
+    /// Returns the pool's configured [`DecodePolicy`].
+    #[must_use]
+    pub fn decode_policy(&self) -> DecodePolicy {
+        self.0.decode_policy
     }
 
     /// Creates a lazy pool using required, hostname-verified TLS, regardless of
@@ -348,6 +380,7 @@ impl Pool {
             transport,
             profile,
             idle_ttl: None,
+            decode_policy: DecodePolicy::Strict,
         })))
     }
 
@@ -570,6 +603,12 @@ impl Row {
 }
 
 impl Lease {
+    /// Returns the [`DecodePolicy`] inherited from the owning pool.
+    #[must_use]
+    pub fn decode_policy(&self) -> DecodePolicy {
+        self.pool.decode_policy()
+    }
+
     pub(crate) fn reusable(&self) -> bool {
         !self.poisoned
             && !self.in_flight

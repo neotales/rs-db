@@ -13,7 +13,7 @@ use super::render::BuiltQuery;
 
 const MAX_IDENT_BYTES: usize = 128;
 
-const fn is_valid_ident_bytes(bytes: &[u8]) -> bool {
+pub(crate) const fn is_valid_ident_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_IDENT_BYTES {
         return false;
     }
@@ -1354,18 +1354,40 @@ impl fmt::Debug for Expr {
     }
 }
 
-impl Drop for Expr {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        self.drain_children(&mut stack);
-        while let Some(mut node) = stack.pop() {
-            node.drain_children(&mut stack);
+fn drain_ast(mut exprs: Vec<Expr>, mut selects: Vec<Select>) {
+    while !exprs.is_empty() || !selects.is_empty() {
+        while let Some(mut node) = exprs.pop() {
+            node.drain_children(&mut exprs, &mut selects);
+        }
+        while let Some(mut select) = selects.pop() {
+            select.drain_children(&mut exprs, &mut selects);
         }
     }
 }
 
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            Self::Column(_)
+                | Self::Param(_)
+                | Self::Null
+                | Self::Excluded(_)
+                | Self::Wildcard
+                | Self::Raw { .. }
+                | Self::Invalid(_)
+        ) {
+            return;
+        }
+        let mut exprs = Vec::new();
+        let mut selects = Vec::new();
+        self.drain_children(&mut exprs, &mut selects);
+        drain_ast(exprs, selects);
+    }
+}
+
 impl Expr {
-    fn drain_children(&mut self, stack: &mut Vec<Self>) {
+    fn drain_children(&mut self, exprs: &mut Vec<Self>, selects: &mut Vec<Select>) {
         match self {
             Self::Column(_)
             | Self::Param(_)
@@ -1375,50 +1397,50 @@ impl Expr {
             | Self::Raw { .. }
             | Self::Invalid(_) => {}
             Self::Binary { left, right, .. } => {
-                stack.push(std::mem::replace(left.as_mut(), Self::Null));
-                stack.push(std::mem::replace(right.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(left.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(right.as_mut(), Self::Null));
             }
-            Self::And(items) | Self::Or(items) => stack.append(items),
+            Self::And(items) | Self::Or(items) => exprs.append(items),
             Self::Unary { expr, .. } => {
-                stack.push(std::mem::replace(expr.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(expr.as_mut(), Self::Null));
             }
             Self::InList { expr, list, .. } => {
-                stack.push(std::mem::replace(expr.as_mut(), Self::Null));
-                stack.append(list);
+                exprs.push(std::mem::replace(expr.as_mut(), Self::Null));
+                exprs.append(list);
             }
             Self::Between {
                 expr, low, high, ..
             } => {
-                stack.push(std::mem::replace(expr.as_mut(), Self::Null));
-                stack.push(std::mem::replace(low.as_mut(), Self::Null));
-                stack.push(std::mem::replace(high.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(expr.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(low.as_mut(), Self::Null));
+                exprs.push(std::mem::replace(high.as_mut(), Self::Null));
             }
-            Self::Func { args, .. } => stack.append(args),
+            Self::Func { args, .. } => exprs.append(args),
             Self::Case {
                 when_then,
                 else_expr,
             } => {
                 for (cond, then) in std::mem::take(when_then) {
-                    stack.push(cond);
-                    stack.push(then);
+                    exprs.push(cond);
+                    exprs.push(then);
                 }
                 if let Some(mut el) = else_expr.take() {
-                    stack.push(std::mem::replace(el.as_mut(), Self::Null));
+                    exprs.push(std::mem::replace(el.as_mut(), Self::Null));
                 }
             }
             Self::Subquery(select) | Self::Exists(select) => {
-                std::mem::take(select.as_mut()).drain_exprs(stack);
+                selects.push(std::mem::take(select.as_mut()));
             }
             Self::InSubquery { expr, select, .. } => {
-                stack.push(std::mem::replace(expr.as_mut(), Self::Null));
-                std::mem::take(select.as_mut()).drain_exprs(stack);
+                exprs.push(std::mem::replace(expr.as_mut(), Self::Null));
+                selects.push(std::mem::take(select.as_mut()));
             }
             Self::ByDialect { default, overrides } => {
                 if let Some(mut d) = default.take() {
-                    stack.push(std::mem::replace(d.as_mut(), Self::Null));
+                    exprs.push(std::mem::replace(d.as_mut(), Self::Null));
                 }
                 for (_, expr) in std::mem::take(overrides) {
-                    stack.push(expr);
+                    exprs.push(expr);
                 }
             }
         }
@@ -2056,33 +2078,53 @@ macro_rules! impl_where_shortcuts {
     };
 }
 
+impl Drop for Select {
+    fn drop(&mut self) {
+        if self.ctes.is_empty()
+            && self.items.is_empty()
+            && self.joins.is_empty()
+            && self.where_expr.is_none()
+            && self.group_by.is_empty()
+            && self.having.is_none()
+            && self.order_by.is_empty()
+            && self.set_ops.is_empty()
+        {
+            return;
+        }
+        let mut exprs = Vec::new();
+        let mut selects = Vec::new();
+        self.drain_children(&mut exprs, &mut selects);
+        drain_ast(exprs, selects);
+    }
+}
+
 impl Select {
-    fn drain_exprs(mut self, stack: &mut Vec<Expr>) {
+    fn drain_children(&mut self, exprs: &mut Vec<Expr>, selects: &mut Vec<Self>) {
         for cte in std::mem::take(&mut self.ctes) {
-            cte.query.drain_exprs(stack);
+            selects.push(*cte.query);
         }
         for item in std::mem::take(&mut self.items) {
             if let SelectItem::Expr { expr, .. } = item {
-                stack.push(expr);
+                exprs.push(expr);
             }
         }
         for join in std::mem::take(&mut self.joins) {
             if let Some(on) = join.on {
-                stack.push(on);
+                exprs.push(on);
             }
         }
         if let Some(w) = self.where_expr.take() {
-            stack.push(w);
+            exprs.push(w);
         }
-        stack.append(&mut self.group_by);
+        exprs.append(&mut self.group_by);
         if let Some(h) = self.having.take() {
-            stack.push(h);
+            exprs.push(h);
         }
         for ord in std::mem::take(&mut self.order_by) {
-            stack.push(ord.expr);
+            exprs.push(ord.expr);
         }
         for (_, sub) in std::mem::take(&mut self.set_ops) {
-            sub.drain_exprs(stack);
+            selects.push(sub);
         }
     }
 
@@ -2268,8 +2310,12 @@ impl Select {
     /// Adds a `WHERE` predicate (conjoining multiple calls with flat `AND`).
     #[must_use]
     pub fn where_expr(mut self, predicate: impl IntoExpr) -> Self {
+        if !self.overrides.is_empty() {
+            self.record_error(DbError::new(ErrorKind::InvalidArgument));
+            return self;
+        }
         let predicate = predicate.into_expr();
-        self.where_expr = Some(match self.where_expr {
+        self.where_expr = Some(match self.where_expr.take() {
             Some(existing) => existing.and(predicate),
             None => predicate,
         });
@@ -2316,7 +2362,7 @@ impl Select {
     #[must_use]
     pub fn having(mut self, predicate: impl IntoExpr) -> Self {
         let predicate = predicate.into_expr();
-        self.having = Some(match self.having {
+        self.having = Some(match self.having.take() {
             Some(existing) => existing.and(predicate),
             None => predicate,
         });
@@ -2415,14 +2461,14 @@ impl Select {
     #[must_use]
     pub fn override_with(mut self, built: BuiltQuery) -> Self {
         let dialect = built.dialect();
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
     /// Registers a full statement override for a specific dialect.
     #[must_use]
     pub fn override_dialect(mut self, dialect: Dialect, built: BuiltQuery) -> Self {
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
@@ -2660,14 +2706,30 @@ impl Insert {
             self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
             return self;
         }
-        let mut entries = row.entries;
         let mut aligned = Vec::with_capacity(self.columns.len());
-        for col in &self.columns {
-            if let Some(pos) = entries.iter().position(|(name, _)| name == col) {
-                aligned.push(entries.swap_remove(pos).1);
-            } else {
+        if self.columns.len() > 8 {
+            let mut map: std::collections::HashMap<Ident, Expr> = row.entries.into_iter().collect();
+            if map.len() != self.columns.len() {
                 self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
                 return self;
+            }
+            for col in &self.columns {
+                if let Some(val) = map.remove(col) {
+                    aligned.push(val);
+                } else {
+                    self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
+                    return self;
+                }
+            }
+        } else {
+            let mut entries = row.entries;
+            for col in &self.columns {
+                if let Some(pos) = entries.iter().position(|(name, _)| name == col) {
+                    aligned.push(entries.swap_remove(pos).1);
+                } else {
+                    self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
+                    return self;
+                }
             }
         }
         self.rows.push(aligned);
@@ -2693,10 +2755,20 @@ impl Insert {
         I: IntoIterator<Item = C>,
         C: IntoIdent,
     {
+        if !self.columns.is_empty() || !self.rows.is_empty() {
+            self.record_error(DbError::new(ErrorKind::InvalidArgument));
+            return self;
+        }
         let mut parsed = Vec::new();
         for c in columns {
             match c.into_ident() {
-                Ok(id) => parsed.push(id),
+                Ok(id) => {
+                    if parsed.contains(&id) {
+                        self.record_error(DbError::new(ErrorKind::InvalidArgument));
+                        return self;
+                    }
+                    parsed.push(id);
+                }
                 Err(err) => self.record_error(err),
             }
         }
@@ -2912,14 +2984,14 @@ impl Insert {
     #[must_use]
     pub fn override_with(mut self, built: BuiltQuery) -> Self {
         let dialect = built.dialect();
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
     /// Registers a full statement override for a specific dialect.
     #[must_use]
     pub fn override_dialect(mut self, dialect: Dialect, built: BuiltQuery) -> Self {
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
@@ -2986,7 +3058,13 @@ impl Update {
     #[must_use]
     pub fn set(mut self, column: impl IntoIdent, expr: impl IntoExpr) -> Self {
         match column.into_ident() {
-            Ok(id) => self.assignments.push((id, expr.into_expr())),
+            Ok(id) => {
+                if self.assignments.iter().any(|(existing, _)| existing == &id) {
+                    self.record_error(DbError::new(ErrorKind::InvalidArgument));
+                } else {
+                    self.assignments.push((id, expr.into_expr()));
+                }
+            }
             Err(err) => self.record_error(err),
         }
         self
@@ -3034,8 +3112,12 @@ impl Update {
     /// Adds a `WHERE` predicate (conjoined with flat `AND`).
     #[must_use]
     pub fn where_expr(mut self, predicate: impl IntoExpr) -> Self {
+        if !self.overrides.is_empty() {
+            self.record_error(DbError::new(ErrorKind::InvalidArgument));
+            return self;
+        }
         let predicate = predicate.into_expr();
-        self.where_expr = Some(match self.where_expr {
+        self.where_expr = Some(match self.where_expr.take() {
             Some(existing) => existing.and(predicate),
             None => predicate,
         });
@@ -3091,14 +3173,14 @@ impl Update {
     #[must_use]
     pub fn override_with(mut self, built: BuiltQuery) -> Self {
         let dialect = built.dialect();
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
     /// Registers a full statement override for a specific dialect.
     #[must_use]
     pub fn override_dialect(mut self, dialect: Dialect, built: BuiltQuery) -> Self {
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
@@ -3161,8 +3243,12 @@ impl Delete {
     /// Adds a `WHERE` predicate (conjoined with flat `AND`).
     #[must_use]
     pub fn where_expr(mut self, predicate: impl IntoExpr) -> Self {
+        if !self.overrides.is_empty() {
+            self.record_error(DbError::new(ErrorKind::InvalidArgument));
+            return self;
+        }
         let predicate = predicate.into_expr();
-        self.where_expr = Some(match self.where_expr {
+        self.where_expr = Some(match self.where_expr.take() {
             Some(existing) => existing.and(predicate),
             None => predicate,
         });
@@ -3218,14 +3304,14 @@ impl Delete {
     #[must_use]
     pub fn override_with(mut self, built: BuiltQuery) -> Self {
         let dialect = built.dialect();
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
     /// Registers a full statement override for a specific dialect.
     #[must_use]
     pub fn override_dialect(mut self, dialect: Dialect, built: BuiltQuery) -> Self {
-        set_override(&mut self.overrides, dialect, built);
+        set_override(&mut self.overrides, dialect, built, &mut self.error);
         self
     }
 
@@ -3241,7 +3327,18 @@ impl Delete {
     }
 }
 
-fn set_override(overrides: &mut Vec<(Dialect, BuiltQuery)>, dialect: Dialect, built: BuiltQuery) {
+fn set_override(
+    overrides: &mut Vec<(Dialect, BuiltQuery)>,
+    dialect: Dialect,
+    built: BuiltQuery,
+    error: &mut Option<DbError>,
+) {
+    if built.dialect() != dialect {
+        if error.is_none() {
+            *error = Some(DbError::new(ErrorKind::InvalidArgument));
+        }
+        return;
+    }
     if let Some((_, existing)) = overrides.iter_mut().find(|(d, _)| *d == dialect) {
         *existing = built;
     } else {

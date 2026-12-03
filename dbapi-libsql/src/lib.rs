@@ -447,20 +447,41 @@ impl LibsqlSession {
             .await
             .map_err(map_write_error)?;
         let mut collector = BoundedRowCollector::new(limit);
+        let mut shared_names: Option<Arc<[Arc<str>]>> = None;
         loop {
             let Some(row) = rows.next().await.map_err(map_write_error)? else {
                 break;
             };
-            let mut cells = Vec::with_capacity(usize::try_from(row.column_count()).unwrap_or(0));
+            let col_count = usize::try_from(row.column_count())
+                .map_err(|_| DbError::new(ErrorKind::Overflow))?;
+            if col_count > limit.max_columns() {
+                return Err(DbError::new(ErrorKind::Overflow));
+            }
+            let names = if let Some(cached) = &shared_names
+                && cached.len() == col_count
+                && (0..row.column_count()).all(|index| {
+                    cached
+                        .get(usize::try_from(index).unwrap_or(usize::MAX))
+                        .is_some_and(|name| {
+                            name.as_ref() == row.column_name(index).unwrap_or_default()
+                        })
+                }) {
+                Arc::clone(cached)
+            } else {
+                let built: Arc<[Arc<str>]> = (0..row.column_count())
+                    .map(|index| Arc::<str>::from(row.column_name(index).unwrap_or_default()))
+                    .collect();
+                shared_names = Some(Arc::clone(&built));
+                built
+            };
+            let mut values = Vec::with_capacity(col_count);
             for index in 0..row.column_count() {
-                let name = row.column_name(index).unwrap_or_default().to_owned();
-                let value = decode(
+                values.push(decode(
                     row.get_value(index)
                         .map_err(|_| DbError::new(ErrorKind::Decode))?,
-                )?;
-                cells.push((name, value));
+                )?);
             }
-            collector.push_row(Row::new(cells)?)?;
+            collector.push_row(Row::from_shared(names, values)?)?;
         }
         Ok(collector.into_rows())
     }

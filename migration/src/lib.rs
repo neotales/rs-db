@@ -359,6 +359,7 @@ pub enum Dialect {
     PostgreSql,
     Sqlite,
     MySql,
+    Mssql,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Identifier(String);
@@ -452,6 +453,12 @@ pub fn bind_identifiers(
                 i += 1;
                 continue;
             }
+            if dialect == Dialect::Mssql && b[i] == b'[' {
+                state = 7;
+                out.push('[');
+                i += 1;
+                continue;
+            }
             if dialect == Dialect::PostgreSql && b[i] == b'$' {
                 // A dollar in an unquoted PostgreSQL identifier is not a string
                 // delimiter. Refuse ambiguous adjacency rather than guessing.
@@ -495,7 +502,8 @@ pub fn bind_identifiers(
                 let id = bindings.get(key).ok_or(Error::InvalidTemplate)?;
                 let quoted = match dialect {
                     Dialect::MySql => format!("`{}`", id.0),
-                    _ => format!("\"{}\"", id.0),
+                    Dialect::Mssql => format!("[{}]", id.0),
+                    Dialect::PostgreSql | Dialect::Sqlite => format!("\"{}\"", id.0),
                 };
                 out.push_str(&quoted);
                 used.insert(key.to_owned());
@@ -514,7 +522,7 @@ pub fn bind_identifiers(
             }
         } else if state == 2 {
             if b[i..].starts_with(b"/*") {
-                if dialect != Dialect::PostgreSql {
+                if !matches!(dialect, Dialect::PostgreSql | Dialect::Mssql) {
                     return Err(Error::InvalidTemplate);
                 }
                 block += 1;
@@ -547,6 +555,18 @@ pub fn bind_identifiers(
                 if i + 1 < b.len() && b[i + 1] == delim {
                     out.push(char::from(delim));
                     out.push(char::from(delim));
+                    i += 2;
+                    continue;
+                }
+                state = 0;
+            }
+        } else if state == 7 {
+            if b[i..].starts_with(b"{{") {
+                return Err(Error::InvalidTemplate);
+            }
+            if b[i] == b']' {
+                if i + 1 < b.len() && b[i + 1] == b']' {
+                    out.push_str("]]");
                     i += 2;
                     continue;
                 }
@@ -807,6 +827,33 @@ mod tests {
         );
         assert!(bind_identifiers("SELECT 1 -- comment\r\n{{t}}", &b, Dialect::Sqlite).is_ok());
         assert!(bind_identifiers("SELECT 1 -- comment\r{{t}}", &b, Dialect::PostgreSql).is_ok());
+        assert!(bind_identifiers("SELECT 1 -- comment\r{{t}}", &b, Dialect::Mssql).is_ok());
+    }
+    #[test]
+    fn mssql_quoting_brackets_and_nested_comments() {
+        let b = BTreeMap::from([("t".into(), Identifier::new("users").unwrap())]);
+        let (rendered, _) = bind_identifiers(
+            "/* outer /* nested */ */ CREATE TABLE [dbo].[tbl?no] ([col]]x] INT); SELECT * FROM {{t}}",
+            &b,
+            Dialect::Mssql,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "/* outer /* nested */ */ CREATE TABLE [dbo].[tbl?no] ([col]]x] INT); SELECT * FROM [users]"
+        );
+        for bad in [
+            "CREATE TABLE [{{t}}] (id INT)",
+            "SELECT [dbo].[{{t}}?no] FROM t",
+            "SELECT [a]]{{t}}] FROM t",
+            "SELECT [unclosed FROM {{t}}",
+        ] {
+            assert_eq!(
+                bind_identifiers(bad, &b, Dialect::Mssql),
+                Err(Error::InvalidTemplate),
+                "{bad}"
+            );
+        }
     }
     #[test]
     fn regression_cleared_barrier() {

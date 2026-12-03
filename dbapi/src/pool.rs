@@ -242,24 +242,10 @@ impl<M: ConnectionManager> Shared<M> {
             created_at,
             idle_since: Instant::now(),
         };
-        let expired = {
-            let mut state = crate::mutex_lock(&self.state);
-            if state.closed {
-                return;
-            }
-            let mut expired = Vec::new();
-            let mut idx = 0usize;
-            while idx < state.idle.len() {
-                if state.idle[idx].is_reusable(&self.config) {
-                    idx += 1;
-                } else {
-                    expired.push(state.idle.swap_remove(idx));
-                }
-            }
+        let mut state = crate::mutex_lock(&self.state);
+        if !state.closed {
             state.idle.push(entry);
-            expired
-        };
-        drop(expired);
+        }
     }
 
     fn spawn_reset(&self, mut entry: PooledEntry<M::Conn>, shared: Arc<Self>) {

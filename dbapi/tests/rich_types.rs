@@ -175,3 +175,14 @@ fn serde_json_feature_round_trips() {
     assert_eq!(p.db_type(), DbType::Json);
     assert_eq!(serde_json::Value::from_value(p.value()).unwrap(), val);
 }
+
+#[test]
+fn rich_wrappers_reject_invalid_wire_values() {
+    use neotales_dbapi::{DbDate, DbDecimal, DbJson, DbTimestamp, DbTimestampTz, FromValue, Value};
+
+    assert!(DbDate::from_value(&Value::Date(i32::MAX)).is_err());
+    assert!(DbTimestamp::from_value(&Value::Timestamp(i64::MAX)).is_err());
+    assert!(DbTimestampTz::from_value(&Value::TimestampTz(i64::MIN)).is_err());
+    assert!(DbDecimal::from_value(&Value::Decimal("not-a-decimal".to_owned())).is_err());
+    assert!(DbJson::from_value(&Value::Json("{bad".to_owned())).is_err());
+}

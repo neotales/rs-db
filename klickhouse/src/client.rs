@@ -2840,7 +2840,7 @@ impl Drop for InsertGuard {
 }
 
 /// Options set for a Clickhouse connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     pub username: String,
     pub password: String,
@@ -2850,6 +2850,26 @@ pub struct ClientOptions {
     /// OpenTelemetry trace context can be set via `opentelemetry_traceparent`
     /// and `opentelemetry_tracestate` keys.
     pub settings: IndexMap<String, String>,
+}
+
+impl std::fmt::Debug for ClientOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientOptions")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("default_database", &self.default_database)
+            .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("settings_len", &self.settings.len())
+            .finish()
+    }
+}
+
+impl Drop for ClientOptions {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
 }
 
 impl Default for ClientOptions {

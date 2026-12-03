@@ -20,6 +20,8 @@ use zeroize::Zeroizing;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default TCP/TLS connection establishment deadline.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum concurrent sessions permitted per pool provider.
+const DEFAULT_MAX_CONNECTIONS: u32 = 16;
 /// Largest CA bundle accepted from disk.
 const MAX_CA_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -46,6 +48,7 @@ pub struct ClickHouseConfig {
     ca_file: Option<PathBuf>,
     server_name: Option<String>,
     plaintext: bool,
+    max_connections: u32,
     request_timeout: Duration,
     connect_timeout: Duration,
 }
@@ -74,6 +77,7 @@ impl ClickHouseConfig {
             ca_file: None,
             server_name: None,
             plaintext: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
@@ -143,6 +147,13 @@ impl ClickHouseConfig {
         self
     }
 
+    /// Sets the maximum number of concurrent sessions permitted by the provider. The default is 16.
+    #[must_use]
+    pub fn max_connections(mut self, count: u32) -> Self {
+        self.max_connections = count;
+        self
+    }
+
     pub(crate) fn configured_host(&self) -> &str {
         &self.host
     }
@@ -179,6 +190,10 @@ impl ClickHouseConfig {
         self.connect_timeout
     }
 
+    pub(crate) const fn configured_max_connections(&self) -> u32 {
+        self.max_connections
+    }
+
     pub(crate) fn defaults(&self) -> PoolDefaults {
         PoolDefaults {
             timeout: Some(self.request_timeout),
@@ -200,6 +215,7 @@ impl ClickHouseConfig {
                 .password
                 .as_ref()
                 .is_some_and(|value| value.as_bytes().contains(&0))
+            || self.max_connections == 0
             || self.request_timeout.as_millis() == 0
             || self.connect_timeout.as_millis() == 0
         {
@@ -313,6 +329,7 @@ impl fmt::Debug for ClickHouseConfig {
                 &self.server_name.as_ref().map(|_| "[redacted]"),
             )
             .field("plaintext", &self.plaintext)
+            .field("max_connections", &self.max_connections)
             .field("request_timeout", &self.request_timeout)
             .field("connect_timeout", &self.connect_timeout)
             .finish_non_exhaustive()

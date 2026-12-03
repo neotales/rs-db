@@ -12,13 +12,16 @@ use neotales_dbapi::{
 };
 use std::{
     fmt::{self, Write as _},
-    path::PathBuf,
+    io::Read as _,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+
+const MAX_CA_FILE_BYTES: u64 = 4 * 1024 * 1024;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Query, QueryItem};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -105,14 +108,26 @@ pub enum MssqlTls {
     /// Require encryption and verify the server certificate chain and host name against `WebPKI`
     /// roots.
     VerifyIdentity,
-    /// Require encryption and pin the server certificate / CA bundle by DER/PEM file path.
+    /// Require encryption and pin the server certificate or trust CA bundle by DER/PEM file path.
     ///
-    /// Suitable for a private server with a self-signed certificate.
+    /// Note: passes the file to Tiberius as a CA certificate trust bundle (`trust_cert_ca_bundle`)
+    /// rather than raw SPKI leaf pinning; hostname/SAN verification still applies against that
+    /// trust root. Suitable for private servers or custom internal CAs.
     PinnedCertificate(PathBuf),
     /// Require encryption but do not verify the server certificate or host name.
     ///
     /// This accepts an attacker who can intercept the connection and is an explicit downgrade.
     Insecure,
+    /// Connect without TLS transport encryption only when the configured host is loopback
+    /// (`localhost`, `127.0.0.0/8`, or `::1`).
+    ///
+    /// Sets `EncryptionLevel::NotSupported` in Tiberius. Validation rejects non-loopback hosts.
+    PlaintextLoopbackOnly,
+    /// Connect without TLS transport encryption for any host.
+    ///
+    /// Sets `EncryptionLevel::NotSupported` in Tiberius. Intended only for controlled local or
+    /// private environments.
+    Plaintext,
 }
 
 /// Validated SQL Server pool configuration.
@@ -133,8 +148,8 @@ pub struct MssqlConfig {
 impl MssqlConfig {
     /// Creates a configuration that requires verified TLS.
     ///
-    /// The host, user, password, and database must be non-empty UTF-8 without NUL bytes; the port
-    /// must be nonzero.
+    /// The host, user, and database must be non-empty UTF-8 without NUL bytes; password must not
+    /// contain NUL bytes; the port must be nonzero.
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -192,7 +207,6 @@ impl MssqlConfig {
         if !valid_text(&self.host, 255)
             || self.port == 0
             || !valid_text(&self.user, 255)
-            || self.password.is_empty()
             || self.password.as_bytes().contains(&0)
             || !valid_text(&self.database, 128)
             || self.max_connections == 0
@@ -200,7 +214,8 @@ impl MssqlConfig {
             || millis > i32::MAX as u128
             || match &self.tls {
                 MssqlTls::PinnedCertificate(path) => path.as_os_str().is_empty(),
-                MssqlTls::VerifyIdentity | MssqlTls::Insecure => false,
+                MssqlTls::PlaintextLoopbackOnly => !is_loopback_host(&self.host),
+                MssqlTls::VerifyIdentity | MssqlTls::Insecure | MssqlTls::Plaintext => false,
             }
         {
             return Err(invalid());
@@ -208,7 +223,7 @@ impl MssqlConfig {
         Ok(())
     }
 
-    fn tiberius_config(&self) -> Result<Config, DbError> {
+    async fn tiberius_config(&self) -> Result<Config, DbError> {
         let mut cfg = Config::new();
         let host = self
             .host
@@ -219,23 +234,42 @@ impl MssqlConfig {
         cfg.port(self.port);
         cfg.database(&self.database);
         cfg.authentication(AuthMethod::sql_server(&self.user, self.password.as_str()));
-        cfg.encryption(EncryptionLevel::Required);
         cfg.application_name("neotales-dbapi-mssql");
         cfg.handshake_timeout(Some(self.acquire_timeout));
         match &self.tls {
             MssqlTls::VerifyIdentity => {
+                cfg.encryption(EncryptionLevel::Required);
                 cfg.trust_webpki_roots();
             }
             MssqlTls::PinnedCertificate(path) => {
-                let bytes = std::fs::read(path).map_err(|_| invalid())?;
+                cfg.encryption(EncryptionLevel::Required);
+                let path = path.clone();
+                let bytes = tokio::task::spawn_blocking(move || read_ca_bundle_bounded(&path))
+                    .await
+                    .map_err(|_| invalid())??;
                 cfg.trust_cert_ca_bundle(bytes);
             }
             MssqlTls::Insecure => {
+                cfg.encryption(EncryptionLevel::Required);
                 cfg.trust_cert();
+            }
+            MssqlTls::PlaintextLoopbackOnly | MssqlTls::Plaintext => {
+                cfg.encryption(EncryptionLevel::NotSupported);
             }
         }
         Ok(cfg)
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.eq_ignore_ascii_case("localhost")
+        || stripped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
 }
 
 impl fmt::Debug for MssqlConfig {
@@ -257,6 +291,22 @@ impl fmt::Debug for MssqlConfig {
 
 fn valid_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.as_bytes().contains(&0)
+}
+
+fn read_ca_bundle_bounded(path: &Path) -> Result<Vec<u8>, DbError> {
+    let file = std::fs::File::open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() > MAX_CA_FILE_BYTES {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CA_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CA_FILE_BYTES {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 struct MssqlManagedConn {
@@ -435,7 +485,7 @@ impl MssqlPoolProvider {
     /// elapses, or a sanitized `Connection` error.
     pub async fn connect(config: MssqlConfig) -> Result<Self, DbError> {
         config.validate()?;
-        let tiberius_config = Arc::new(config.tiberius_config()?);
+        let tiberius_config = Arc::new(config.tiberius_config().await?);
         let max = usize::try_from(config.max_connections).map_err(|_| invalid())?;
         let pool_config = PoolConfig::new(max)
             .connect_timeout(config.acquire_timeout)
@@ -668,6 +718,7 @@ impl MssqlSession {
                 .map_err(map_write_error)?;
             let mut collector = BoundedRowCollector::new(limit);
             let mut current_result_idx: Option<usize> = None;
+            let mut shared_names: Option<Arc<[Arc<str>]>> = None;
             let mut deferred_error: Option<DbError> = None;
 
             while let Some(item) = stream.try_next().await.map_err(map_write_error)? {
@@ -678,7 +729,11 @@ impl MssqlSession {
                         }
                         if current_result_idx != Some(meta.result_index()) {
                             current_result_idx = Some(meta.result_index());
+                            shared_names = None;
                             if let Err(err) = collector.begin_set() {
+                                if err.kind() == ErrorKind::Overflow {
+                                    return Err(err);
+                                }
                                 deferred_error = Some(err);
                             }
                         }
@@ -687,14 +742,25 @@ impl MssqlSession {
                         if deferred_error.is_some() {
                             continue;
                         }
-                        let decoded = decode_tiberius_row(tds_row, extended);
+                        let decoded = decode_tiberius_row(
+                            tds_row,
+                            limit.max_columns(),
+                            &mut shared_names,
+                            extended,
+                        );
                         match decoded {
                             Ok(row) => {
                                 if let Err(err) = collector.push_row(row) {
+                                    if err.kind() == ErrorKind::Overflow {
+                                        return Err(err);
+                                    }
                                     deferred_error = Some(err);
                                 }
                             }
                             Err(err) => {
+                                if err.kind() == ErrorKind::Overflow {
+                                    return Err(err);
+                                }
                                 deferred_error = Some(err);
                             }
                         }
@@ -1587,119 +1653,41 @@ fn check_statement_start(sql: &str, start: usize) -> Result<(), DbError> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn check_single_insert(sql: &str) -> Result<(), DbError> {
-    let mut tokens = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@') {
-            let start = i;
-            while bytes
-                .get(i)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@'))
-            {
-                i += 1;
-            }
-            tokens.push(&sql[start..i]);
-        } else if matches!(bytes[i], b'.' | b'(' | b')' | b',' | b';') {
-            tokens.push(&sql[i..=i]);
-            i += 1;
-        } else {
-            return Err(unsupported());
-        }
-    }
-    let mut p = 0usize;
-    {
-        let mut take = |expected: &str| {
-            if tokens
-                .get(p)
-                .is_some_and(|token| token.eq_ignore_ascii_case(expected))
-            {
-                p += 1;
-                true
-            } else {
-                false
-            }
-        };
-        if !take("INSERT") || !take("INTO") {
-            return Err(unsupported());
-        }
-    }
-    let is_ident = |s: &str| {
-        s.as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-    if !tokens.get(p).is_some_and(|s| is_ident(s)) {
+    let tokens = restricted_tokens(sql)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if !parser.take_word("insert") || !parser.take_word("into") {
         return Err(unsupported());
     }
-    p += 1;
-    if tokens.get(p) == Some(&".") {
-        p += 1;
-        if !tokens.get(p).is_some_and(|s| is_ident(s)) {
+    parser.object()?;
+    if parser.take(RestrictedToken::Open) {
+        parser.identifier()?;
+        while parser.take(RestrictedToken::Comma) {
+            parser.identifier()?;
+        }
+        parser.expect(RestrictedToken::Close)?;
+    }
+    if parser.take_word("default") {
+        if !parser.take_word("values") {
             return Err(unsupported());
         }
-        p += 1;
-    }
-    if tokens.get(p) == Some(&"(") {
-        p += 1;
+    } else {
+        if !parser.take_word("values") {
+            return Err(unsupported());
+        }
         loop {
-            if !tokens.get(p).is_some_and(|s| is_ident(s)) {
-                return Err(unsupported());
+            parser.expect(RestrictedToken::Open)?;
+            parser.value()?;
+            while parser.take(RestrictedToken::Comma) {
+                parser.value()?;
             }
-            p += 1;
-            if tokens.get(p) != Some(&",") {
+            parser.expect(RestrictedToken::Close)?;
+            if !parser.take(RestrictedToken::Comma) {
                 break;
             }
-            p += 1;
         }
-        if tokens.get(p) != Some(&")") {
-            return Err(unsupported());
-        }
-        p += 1;
     }
-    if !tokens
-        .get(p)
-        .is_some_and(|t| t.eq_ignore_ascii_case("VALUES"))
-    {
-        return Err(unsupported());
-    }
-    p += 1;
-    if tokens.get(p) != Some(&"(") {
-        return Err(unsupported());
-    }
-    p += 1;
-    loop {
-        let value = tokens.get(p).ok_or_else(unsupported)?;
-        let is_integer = value.bytes().all(|b| b.is_ascii_digit());
-        let is_parameter = value.len() > 2
-            && value[..2].eq_ignore_ascii_case("@P")
-            && value[2..].bytes().all(|b| b.is_ascii_digit());
-        if !is_integer && !is_parameter {
-            return Err(unsupported());
-        }
-        p += 1;
-        if tokens.get(p) != Some(&",") {
-            break;
-        }
-        p += 1;
-    }
-    if tokens.get(p) != Some(&")") {
-        return Err(unsupported());
-    }
-    p += 1;
-    if tokens.get(p) == Some(&";") {
-        p += 1;
-    }
-    if p == tokens.len() {
-        Ok(())
-    } else {
-        Err(unsupported())
-    }
+    parser.finish_statement()
 }
 
 fn unsupported() -> DbError {
@@ -1727,6 +1715,12 @@ enum RestrictedToken<'a> {
     GreaterEqual,
     Plus,
     Minus,
+    Star,
+    Slash,
+    Percent,
+    Ampersand,
+    Pipe,
+    Caret,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1821,6 +1815,30 @@ fn restricted_tokens(sql: &str) -> Result<Vec<RestrictedToken<'_>>, DbError> {
                 tokens.push(RestrictedToken::Minus);
                 index += 1;
             }
+            b'*' => {
+                tokens.push(RestrictedToken::Star);
+                index += 1;
+            }
+            b'/' => {
+                tokens.push(RestrictedToken::Slash);
+                index += 1;
+            }
+            b'%' => {
+                tokens.push(RestrictedToken::Percent);
+                index += 1;
+            }
+            b'&' => {
+                tokens.push(RestrictedToken::Ampersand);
+                index += 1;
+            }
+            b'|' => {
+                tokens.push(RestrictedToken::Pipe);
+                index += 1;
+            }
+            b'^' => {
+                tokens.push(RestrictedToken::Caret);
+                index += 1;
+            }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let start = index;
                 while bytes
@@ -1897,13 +1915,13 @@ fn is_identifier_word(word: &str) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
 }
 
-struct RestrictedUpdate<'a> {
+struct RestrictedParser<'a> {
     tokens: &'a [RestrictedToken<'a>],
     position: usize,
     depth: usize,
 }
 
-impl<'a> RestrictedUpdate<'a> {
+impl<'a> RestrictedParser<'a> {
     fn new(tokens: &'a [RestrictedToken<'a>]) -> Self {
         Self {
             tokens,
@@ -1996,7 +2014,11 @@ impl<'a> RestrictedUpdate<'a> {
                 Ok(())
             }
             Some(RestrictedToken::Word(word)) => {
-                if word.eq_ignore_ascii_case("null") {
+                if word.eq_ignore_ascii_case("null")
+                    || word.eq_ignore_ascii_case("true")
+                    || word.eq_ignore_ascii_case("false")
+                    || word.eq_ignore_ascii_case("default")
+                {
                     self.advance();
                     Ok(())
                 } else if word.eq_ignore_ascii_case("n")
@@ -2012,6 +2034,37 @@ impl<'a> RestrictedUpdate<'a> {
                 }
             }
             _ => Err(unsupported()),
+        }
+    }
+
+    fn operand(&mut self) -> Result<(), DbError> {
+        if let Some(RestrictedToken::Word(word)) = self.peek()
+            && word.eq_ignore_ascii_case("lower")
+            && self.tokens.get(self.position + 1) == Some(&RestrictedToken::Open)
+        {
+            self.position += 2;
+            self.value()?;
+            self.expect(RestrictedToken::Close)?;
+            return Ok(());
+        }
+        match self.peek() {
+            Some(
+                RestrictedToken::Plus
+                | RestrictedToken::Minus
+                | RestrictedToken::Integer
+                | RestrictedToken::Text,
+            ) => self.value(),
+            Some(RestrictedToken::Word(word))
+                if word.eq_ignore_ascii_case("null")
+                    || word.eq_ignore_ascii_case("true")
+                    || word.eq_ignore_ascii_case("false")
+                    || (word.eq_ignore_ascii_case("n")
+                        && self.tokens.get(self.position + 1) == Some(&RestrictedToken::Text))
+                    || is_parameter(word) =>
+            {
+                self.value()
+            }
+            _ => self.column(),
         }
     }
 
@@ -2036,6 +2089,15 @@ impl<'a> RestrictedUpdate<'a> {
     }
 
     fn primary(&mut self) -> Result<(), DbError> {
+        if self.take_word("not") {
+            self.depth += 1;
+            if self.depth > MAX_PREDICATE_DEPTH {
+                return Err(unsupported());
+            }
+            self.primary()?;
+            self.depth -= 1;
+            return Ok(());
+        }
         if self.take(RestrictedToken::Open) {
             self.depth += 1;
             if self.depth > MAX_PREDICATE_DEPTH {
@@ -2051,36 +2113,70 @@ impl<'a> RestrictedUpdate<'a> {
     }
 
     fn condition(&mut self) -> Result<(), DbError> {
-        self.column()?;
+        self.operand()?;
         if self.take_word("is") {
             let _ = self.take_word("not");
-            if self.take_word("null") {
+            return if self.take_word("null") {
                 Ok(())
             } else {
                 Err(unsupported())
+            };
+        }
+        let negated = self.take_word("not");
+        if self.take_word("in") {
+            self.expect(RestrictedToken::Open)?;
+            self.value()?;
+            while self.take(RestrictedToken::Comma) {
+                self.value()?;
             }
+            return self.expect(RestrictedToken::Close);
+        }
+        if self.take_word("between") {
+            self.value()?;
+            if !self.take_word("and") {
+                return Err(unsupported());
+            }
+            return self.value();
+        }
+        if self.take_word("like") {
+            self.operand()?;
+            if self.take_word("escape") {
+                self.value()?;
+            }
+            return Ok(());
+        }
+        if negated {
+            return Err(unsupported());
+        }
+        match self.peek() {
+            Some(
+                RestrictedToken::Equal
+                | RestrictedToken::NotEqual
+                | RestrictedToken::Less
+                | RestrictedToken::LessEqual
+                | RestrictedToken::Greater
+                | RestrictedToken::GreaterEqual,
+            ) => {
+                self.advance();
+                self.value()
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn finish_statement(&mut self) -> Result<(), DbError> {
+        let _ = self.take(RestrictedToken::Semicolon);
+        if self.position == self.tokens.len() {
+            Ok(())
         } else {
-            match self.peek() {
-                Some(
-                    RestrictedToken::Equal
-                    | RestrictedToken::NotEqual
-                    | RestrictedToken::Less
-                    | RestrictedToken::LessEqual
-                    | RestrictedToken::Greater
-                    | RestrictedToken::GreaterEqual,
-                ) => {
-                    self.advance();
-                    self.value()
-                }
-                _ => Err(unsupported()),
-            }
+            Err(unsupported())
         }
     }
 }
 
 fn check_single_update(sql: &str) -> Result<(), DbError> {
     let tokens = restricted_tokens(sql)?;
-    let mut parser = RestrictedUpdate::new(&tokens);
+    let mut parser = RestrictedParser::new(&tokens);
     if !parser.take_word("update") {
         return Err(unsupported());
     }
@@ -2099,16 +2195,240 @@ fn check_single_update(sql: &str) -> Result<(), DbError> {
     if parser.take_word("where") {
         parser.predicate()?;
     }
-    let _ = parser.take(RestrictedToken::Semicolon);
-    if parser.position == tokens.len() {
+    parser.finish_statement()
+}
+
+fn check_single_delete(sql: &str) -> Result<(), DbError> {
+    let tokens = restricted_tokens(sql)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if !parser.take_word("delete") {
+        return Err(unsupported());
+    }
+    let _ = parser.take_word("from");
+    parser.object()?;
+    if parser.take_word("where") {
+        parser.predicate()?;
+    }
+    parser.finish_statement()
+}
+
+fn is_forbidden_ddl_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "exec"
+            | "execute"
+            | "waitfor"
+            | "openrowset"
+            | "opendatasource"
+            | "shutdown"
+            | "reconfigure"
+            | "go"
+            | "select"
+            | "insert"
+            | "into"
+            | "merge"
+            | "declare"
+            | "begin"
+            | "commit"
+            | "rollback"
+    ) || lower.starts_with("xp_")
+        || lower.starts_with("sp_")
+}
+
+fn check_ddl_tokens_safe(tokens: &[RestrictedToken<'_>]) -> Result<(), DbError> {
+    let mut depth = 0usize;
+    for (idx, token) in tokens.iter().enumerate() {
+        match token {
+            RestrictedToken::Semicolon => {
+                if idx + 1 != tokens.len() {
+                    return Err(unsupported());
+                }
+            }
+            RestrictedToken::Open => {
+                depth += 1;
+                if depth > MAX_PREDICATE_DEPTH {
+                    return Err(unsupported());
+                }
+            }
+            RestrictedToken::Close => {
+                depth = depth.checked_sub(1).ok_or_else(unsupported)?;
+            }
+            RestrictedToken::Word(w) if is_forbidden_ddl_word(w) => {
+                return Err(unsupported());
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
         Ok(())
     } else {
         Err(unsupported())
     }
 }
 
+fn scan_ddl_balanced_body(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    parser.expect(RestrictedToken::Open)?;
+    let mut depth = 1usize;
+    while depth > 0 {
+        match parser.peek() {
+            Some(RestrictedToken::Open) => {
+                depth += 1;
+                parser.advance();
+            }
+            Some(RestrictedToken::Close) => {
+                depth -= 1;
+                parser.advance();
+            }
+            Some(RestrictedToken::Word(w))
+                if w.eq_ignore_ascii_case("create")
+                    || w.eq_ignore_ascii_case("drop")
+                    || w.eq_ignore_ascii_case("truncate")
+                    || w.eq_ignore_ascii_case("alter") =>
+            {
+                return Err(unsupported());
+            }
+            Some(_) => parser.advance(),
+            None => return Err(unsupported()),
+        }
+    }
+    Ok(())
+}
+
+fn check_create_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    if parser.take_word("schema") {
+        parser.identifier()?;
+        if parser.take_word("authorization") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    if parser.take_word("table") {
+        parser.object()?;
+        scan_ddl_balanced_body(parser)?;
+        if parser.take_word("on") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    let _ = parser.take_word("unique");
+    if parser.take_word("index") {
+        parser.identifier()?;
+        if !parser.take_word("on") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+        parser.expect(RestrictedToken::Open)?;
+        loop {
+            parser.identifier()?;
+            let _ = parser.take_word("asc") || parser.take_word("desc");
+            if !parser.take(RestrictedToken::Comma) {
+                break;
+            }
+        }
+        parser.expect(RestrictedToken::Close)?;
+        if parser.take_word("where") {
+            parser.predicate()?;
+        }
+        if parser.take_word("on") {
+            parser.identifier()?;
+        }
+        return parser.finish_statement();
+    }
+    Err(unsupported())
+}
+
+fn check_drop_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    let is_index = parser.take_word("index");
+    if !is_index
+        && !parser.take_word("table")
+        && !parser.take_word("schema")
+        && !parser.take_word("view")
+    {
+        return Err(unsupported());
+    }
+    if parser.take_word("if") && !parser.take_word("exists") {
+        return Err(unsupported());
+    }
+    if is_index {
+        parser.identifier()?;
+        if !parser.take_word("on") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+    } else {
+        parser.object()?;
+    }
+    parser.finish_statement()
+}
+
+fn check_alter_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+    if !parser.take_word("table") {
+        return Err(unsupported());
+    }
+    parser.object()?;
+    let valid_action = parser.take_word("add")
+        || parser.take_word("alter")
+        || parser.take_word("drop")
+        || parser.take_word("check")
+        || parser.take_word("nocheck")
+        || parser.take_word("enable")
+        || parser.take_word("disable");
+    if !valid_action {
+        return Err(unsupported());
+    }
+    while let Some(tok) = parser.peek() {
+        if tok == RestrictedToken::Semicolon {
+            break;
+        }
+        if let RestrictedToken::Word(w) = tok {
+            if w.eq_ignore_ascii_case("create")
+                || w.eq_ignore_ascii_case("truncate")
+                || w.eq_ignore_ascii_case("alter")
+            {
+                return Err(unsupported());
+            }
+            if w.eq_ignore_ascii_case("drop") {
+                parser.advance();
+                if !(parser.take_word("column") || parser.take_word("constraint")) {
+                    return Err(unsupported());
+                }
+                continue;
+            }
+        }
+        parser.advance();
+    }
+    parser.finish_statement()
+}
+
+fn check_single_ddl(sql: &str) -> Result<(), DbError> {
+    let tokens = restricted_tokens(sql)?;
+    check_ddl_tokens_safe(&tokens)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    if parser.take_word("truncate") {
+        if !parser.take_word("table") {
+            return Err(unsupported());
+        }
+        parser.object()?;
+        return parser.finish_statement();
+    }
+    if parser.take_word("drop") {
+        return check_drop_ddl(&mut parser);
+    }
+    if parser.take_word("create") {
+        return check_create_ddl(&mut parser);
+    }
+    if parser.take_word("alter") {
+        return check_alter_ddl(&mut parser);
+    }
+    Err(unsupported())
+}
+
 fn check_single_write(sql: &str) -> Result<(), DbError> {
-    check_single_insert(sql).or_else(|_| check_single_update(sql))
+    check_single_insert(sql)
+        .or_else(|_| check_single_update(sql))
+        .or_else(|_| check_single_delete(sql))
+        .or_else(|_| check_single_ddl(sql))
 }
 
 /// Statically validates one trusted script batch without executing it.
@@ -2347,18 +2667,36 @@ fn decode_scalar_i64(data: &ColumnData<'_>) -> Result<i64, DbError> {
     }
 }
 
-fn decode_tiberius_row(tds_row: tiberius::Row, extended_types: bool) -> Result<Row, DbError> {
-    let names: Vec<String> = tds_row
-        .columns()
-        .iter()
-        .map(|col| col.name().to_owned())
-        .collect();
-    let mut cells = Vec::with_capacity(names.len());
-    for (name, data) in names.into_iter().zip(tds_row) {
-        let value = decode_column_data(data, extended_types)?;
-        cells.push((name, value));
+fn decode_tiberius_row(
+    tds_row: tiberius::Row,
+    max_columns: usize,
+    shared_names: &mut Option<Arc<[Arc<str>]>>,
+    extended_types: bool,
+) -> Result<Row, DbError> {
+    let cols = tds_row.columns();
+    if cols.len() > max_columns {
+        return Err(DbError::new(ErrorKind::Overflow));
     }
-    Row::new(cells)
+    let needs_refresh = shared_names.as_ref().is_none_or(|names| {
+        names.len() != cols.len()
+            || !names
+                .iter()
+                .zip(cols)
+                .all(|(cached, col)| cached.as_ref() == col.name())
+    });
+    if needs_refresh {
+        *shared_names = Some(
+            cols.iter()
+                .map(|col| Arc::<str>::from(col.name()))
+                .collect(),
+        );
+    }
+    let names = Arc::clone(shared_names.as_ref().expect("shared_names initialized"));
+    let mut values = Vec::with_capacity(cols.len());
+    for data in tds_row {
+        values.push(decode_column_data(data, extended_types)?);
+    }
+    Row::from_shared(names, values)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2739,12 +3077,19 @@ mod tests {
     #[test]
     fn execute_accepts_only_restricted_single_insert() {
         assert!(super::check_single_insert("INSERT INTO dbo.t (a,b) VALUES (@P1, 2);").is_ok());
+        assert!(
+            super::check_single_insert(
+                "INSERT INTO [dbo].[t] ([a], [b], [c]) VALUES (@P1, NULL, 'hi'), (@P2, NULL, 'yo')"
+            )
+            .is_ok()
+        );
+        assert!(super::check_single_insert("INSERT INTO [t] DEFAULT VALUES").is_ok());
         for sql in [
             "SELECT 1\nSELECT 2",
             "INSERT INTO dbo.t VALUES (1) INSERT INTO dbo.t VALUES (2)",
             "INSERT INTO dbo.t VALUES (1); SELECT 2",
             "INSERT INTO dbo.t VALUES ((1))",
-            "INSERT INTO dbo.t VALUES (1) -- comment",
+            "INSERT INTO dbo.t VALUES (1) -- comment\rDROP TABLE dbo.t",
         ] {
             assert_eq!(
                 super::check_single_insert(sql).unwrap_err().kind(),
@@ -2946,7 +3291,101 @@ mod tests {
         assert!(
             MssqlConfig::new("db.example", 1433, "sa", "", "app")
                 .validate()
+                .is_ok()
+        );
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "bad\0pw", "app")
+                .validate()
                 .is_err()
         );
+        for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+            assert!(
+                MssqlConfig::new(host, 1433, "sa", "", "app")
+                    .tls(MssqlTls::PlaintextLoopbackOnly)
+                    .validate()
+                    .is_ok(),
+                "{host} must be allowed for PlaintextLoopbackOnly"
+            );
+        }
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "", "app")
+                .tls(MssqlTls::PlaintextLoopbackOnly)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            MssqlConfig::new("db.example", 1433, "sa", "", "app")
+                .tls(MssqlTls::Plaintext)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn write_gate_accepts_query_builder_and_single_ddl_and_rejects_multistatement() {
+        use neotales_dbapi::query::{Delete, Insert, Query, Update};
+        use neotales_dbapi::{Dialect, col, row};
+
+        let ins = Insert::into("users")
+            .rows([
+                row! { name: "Ada", bio: null },
+                row! { name: "Grace", bio: "mathematician" },
+            ])
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(ins.sql()).is_ok(),
+            "{}",
+            ins.sql()
+        );
+
+        let upd = Update::table("users")
+            .set_null("bio")
+            .where_expr(col!("id").in_list([1_i64, 2_i64]))
+            .where_expr(col!("age").between(18_i64, 65_i64))
+            .where_expr(col!("name").ilike("%ada%"))
+            .where_expr(!col!("flags").in_list(Vec::<i64>::new()))
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(upd.sql()).is_ok(),
+            "{}",
+            upd.sql()
+        );
+
+        let del = Delete::from("users")
+            .where_expr(col!("id").eq(5_i64).and(col!("active").ne(false)))
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(
+            super::check_single_write(del.sql()).is_ok(),
+            "{}",
+            del.sql()
+        );
+
+        for ddl in [
+            "CREATE TABLE [dbo].[users] ([id] BIGINT PRIMARY KEY, [name] NVARCHAR(255) NOT NULL)",
+            "CREATE UNIQUE INDEX [idx_users_email] ON [dbo].[users] ([email])",
+            "CREATE SCHEMA [app]",
+            "ALTER TABLE [dbo].[users] ADD [bio] NVARCHAR(MAX) NULL",
+            "ALTER TABLE [dbo].[users] DROP COLUMN [bio]",
+            "DROP INDEX IF EXISTS [idx_users_email] ON [dbo].[users]",
+            "DROP TABLE IF EXISTS [dbo].[users];",
+            "TRUNCATE TABLE [dbo].[users]",
+        ] {
+            assert!(super::check_single_write(ddl).is_ok(), "{ddl}");
+        }
+
+        for rejected in [
+            "CREATE TABLE [a] ([id] INT); DROP TABLE [b]",
+            "CREATE TABLE [a] ([id] INT) DROP TABLE [b]",
+            "ALTER TABLE [a] ADD [x] INT DROP TABLE [b]",
+            "DELETE FROM [users]; DROP TABLE [users]",
+            "DELETE FROM [users] WHERE id = 1 EXEC xp_cmdshell 'dir'",
+            "DROP TABLE [users]; SELECT 1",
+            "EXEC sp_executesql N'SELECT 1'",
+        ] {
+            assert!(super::check_single_write(rejected).is_err(), "{rejected}");
+        }
     }
 }

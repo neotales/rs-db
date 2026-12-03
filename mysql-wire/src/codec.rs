@@ -1,5 +1,7 @@
 //! Column metadata, parameter encoding, and text/binary row decoding for MySQL v10.
 
+use std::sync::Arc;
+
 use bytes::{BufMut, BytesMut};
 use neotales_dbapi::{
     DbError, DbType, ErrorKind, Parameter, Row, Value,
@@ -341,10 +343,11 @@ pub(crate) fn build_query_packet(sql: &str) -> Vec<u8> {
     buf
 }
 
-/// Decodes a MySQL binary protocol result row (`0x00` packet header).
+/// Decodes a MySQL binary protocol result row (`0x00` packet header) sharing `names`.
 pub(crate) fn decode_binary_row(
     payload: &[u8],
     columns: &[ColumnDef],
+    names: &Arc<[Arc<str>]>,
     policy: DecodePolicy,
 ) -> Result<Row, DbError> {
     let mut cur = Cursor::new(payload);
@@ -355,7 +358,7 @@ pub(crate) fn decode_binary_row(
     // Binary row NULL bitmap is offset by 2 bits.
     let bitmap_len = (columns.len() + 9) / 8;
     let bitmap = cur.read_bytes(bitmap_len)?;
-    let mut cells = Vec::with_capacity(columns.len());
+    let mut values = Vec::with_capacity(columns.len());
     for (idx, col) in columns.iter().enumerate() {
         let bit_pos = idx + 2;
         let is_null = (bitmap[bit_pos / 8] & (1u8 << (bit_pos % 8))) != 0;
@@ -364,9 +367,9 @@ pub(crate) fn decode_binary_row(
         } else {
             decode_binary_cell(&mut cur, col, policy)?
         };
-        cells.push((col.name.clone(), value));
+        values.push(value);
     }
-    Row::new(cells)
+    Row::from_shared(Arc::clone(names), values)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -508,23 +511,24 @@ fn decode_binary_cell(
     }
 }
 
-/// Decodes a MySQL text protocol result row (`COM_QUERY`).
+/// Decodes a MySQL text protocol result row (`COM_QUERY`) sharing `names`.
 pub(crate) fn decode_text_row(
     payload: &[u8],
     columns: &[ColumnDef],
+    names: &Arc<[Arc<str>]>,
     policy: DecodePolicy,
 ) -> Result<Row, DbError> {
     let mut cur = Cursor::new(payload);
-    let mut cells = Vec::with_capacity(columns.len());
+    let mut values = Vec::with_capacity(columns.len());
     for col in columns {
         let Some(raw) = cur.read_lenenc_bytes()? else {
-            cells.push((col.name.clone(), Value::Null(col.null_db_type(policy)?)));
+            values.push(Value::Null(col.null_db_type(policy)?));
             continue;
         };
         let value = decode_text_cell(raw, col, policy)?;
-        cells.push((col.name.clone(), value));
+        values.push(value);
     }
-    Row::new(cells)
+    Row::from_shared(Arc::clone(names), values)
 }
 
 fn decode_text_cell(raw: &[u8], col: &ColumnDef, policy: DecodePolicy) -> Result<Value, DbError> {
@@ -769,7 +773,11 @@ mod tests {
         write_lenenc_bytes(&mut text_pkt, &[0x0A]);
         text_pkt.put_u8(0xFB); // NULL
 
-        let row = decode_text_row(&text_pkt, &cols, DecodePolicy::StrictDbapi).unwrap();
+        let names: Arc<[Arc<str>]> = cols
+            .iter()
+            .map(|c| Arc::<str>::from(c.name.as_str()))
+            .collect();
+        let row = decode_text_row(&text_pkt, &cols, &names, DecodePolicy::StrictDbapi).unwrap();
         assert_eq!(row.get::<i64>("i8").unwrap(), -5);
         assert_eq!(row.get::<i64>("u64_ok").unwrap(), 42);
         assert!((row.get::<f64>("flt").unwrap() - 1.5).abs() < f64::EPSILON);
@@ -790,7 +798,7 @@ mod tests {
         write_lenenc_bytes(&mut bin_pkt, &[1, 2, 3]);
         write_lenenc_bytes(&mut bin_pkt, &[0x0A]);
 
-        let brow = decode_binary_row(&bin_pkt, &cols, DecodePolicy::StrictDbapi).unwrap();
+        let brow = decode_binary_row(&bin_pkt, &cols, &names, DecodePolicy::StrictDbapi).unwrap();
         assert_eq!(brow.get::<i64>("i8").unwrap(), -5);
         assert_eq!(brow.get::<i64>("u64_ok").unwrap(), 42);
         assert!((brow.get::<f64>("flt").unwrap() - 1.5).abs() < f64::EPSILON);
@@ -807,25 +815,27 @@ mod tests {
         pkt.put_u8(0x00);
         pkt.put_u8(0x00);
         pkt.put_u64_le(u64::MAX);
+        let unames: Arc<[Arc<str>]> = [Arc::from("u")].into();
         assert_eq!(
-            decode_binary_row(&pkt, &ucol, DecodePolicy::StrictDbapi)
+            decode_binary_row(&pkt, &ucol, &unames, DecodePolicy::StrictDbapi)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Overflow
         );
 
         let dcol = [col("d", MYSQL_TYPE_NEWDECIMAL, 0, 45)];
+        let dnames: Arc<[Arc<str>]> = [Arc::from("d")].into();
         let mut dpkt = BytesMut::new();
         dpkt.put_u8(0x00);
         dpkt.put_u8(0x00);
         write_lenenc_bytes(&mut dpkt, b"1.25");
         assert_eq!(
-            decode_binary_row(&dpkt, &dcol, DecodePolicy::StrictDbapi)
+            decode_binary_row(&dpkt, &dcol, &dnames, DecodePolicy::StrictDbapi)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Decode
         );
-        let ext = decode_binary_row(&dpkt, &dcol, DecodePolicy::Extended).unwrap();
+        let ext = decode_binary_row(&dpkt, &dcol, &dnames, DecodePolicy::Extended).unwrap();
         assert_eq!(
             ext.get::<neotales_dbapi::DbDecimal>("d").unwrap().as_str(),
             "1.25"
@@ -840,7 +850,8 @@ mod tests {
         pkt.put_u8(0x00);
         let year = 2026u16.to_le_bytes();
         write_lenenc_bytes(&mut pkt, &[year[0], year[1], 11, 29, 14, 5, 9]);
-        let row = decode_binary_row(&pkt, &dt_col, DecodePolicy::Extended).unwrap();
+        let dt_names: Arc<[Arc<str>]> = [Arc::from("dt")].into();
+        let row = decode_binary_row(&pkt, &dt_col, &dt_names, DecodePolicy::Extended).unwrap();
         assert_eq!(
             row.get::<neotales_dbapi::DbTimestamp>("dt")
                 .unwrap()

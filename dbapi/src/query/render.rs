@@ -141,6 +141,69 @@ pub trait Query: Send + Sync {
     /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] on validation or
     /// capability failure.
     fn render_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError>;
+
+    /// Renders an existence probe for this query (defaulting to [`Self::render_with`]).
+    ///
+    /// [`Select`] clamps `LIMIT 1` (preserving explicit `LIMIT 0` and compound/ordering semantics)
+    /// and replaces simple projections with `1`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] on validation or
+    /// capability failure.
+    fn render_exists_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
+        self.render_with(dialect)
+    }
+}
+
+fn is_simple_projection_item(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    let mut steps = 0usize;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > 64 {
+            return false;
+        }
+        match node {
+            Expr::Column(_) | Expr::Wildcard | Expr::Param(_) | Expr::Null | Expr::Excluded(_) => {}
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::And(items) | Expr::Or(items) => stack.extend(items),
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                for (w, t) in when_then {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+            Expr::Func { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery { .. }
+            | Expr::Raw { .. }
+            | Expr::ByDialect { .. }
+            | Expr::Invalid(_) => return false,
+        }
+    }
+    true
 }
 
 impl Query for Select {
@@ -153,6 +216,42 @@ impl Query for Select {
         }
         let mut ctx = RenderCtx::new(dialect);
         ctx.render_select(self, false)?;
+        Ok(ctx.finish())
+    }
+
+    fn render_exists_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        if !self.overrides.is_empty() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        let can_replace_projection = !self.distinct
+            && self.group_by.is_empty()
+            && self.having.is_none()
+            && self.set_ops.is_empty()
+            && self.items.iter().all(|item| match item {
+                super::ast::SelectItem::Star | super::ast::SelectItem::TableStar(_) => true,
+                super::ast::SelectItem::Expr { expr, alias } => {
+                    is_simple_projection_item(expr) && (self.order_by.is_empty() || alias.is_none())
+                }
+                super::ast::SelectItem::Invalid(_) => false,
+            });
+        if can_replace_projection && !self.items.is_empty() {
+            let mut probe = RenderCtx::new(dialect);
+            probe.render_select_items(&self.items)?;
+        }
+        let mssql_compound_unordered = !self.set_ops.is_empty()
+            && dialect.uses_select_top()
+            && self.order_by.is_empty()
+            && self.offset.is_none();
+        let effective_limit = if mssql_compound_unordered {
+            self.limit
+        } else {
+            Some(self.limit.map_or(1, |n| n.min(1)))
+        };
+        let mut ctx = RenderCtx::new(dialect);
+        ctx.render_select_with_options(self, false, can_replace_projection, effective_limit)?;
         Ok(ctx.finish())
     }
 }
@@ -312,14 +411,30 @@ impl<'d> RenderCtx<'d> {
     }
 
     fn render_select(&mut self, select: &Select, is_subquery: bool) -> Result<(), DbError> {
+        self.render_select_with_options(select, is_subquery, false, select.limit)
+    }
+
+    fn render_select_with_options(
+        &mut self,
+        select: &Select,
+        is_subquery: bool,
+        project_one: bool,
+        effective_limit: Option<u64>,
+    ) -> Result<(), DbError> {
         self.enter_depth()?;
-        let result = self.render_select_inner(select, is_subquery);
+        let result = self.render_select_inner(select, is_subquery, project_one, effective_limit);
         self.exit_depth();
         result
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_select_inner(&mut self, select: &Select, is_subquery: bool) -> Result<(), DbError> {
+    fn render_select_inner(
+        &mut self,
+        select: &Select,
+        is_subquery: bool,
+        project_one: bool,
+        effective_limit: Option<u64>,
+    ) -> Result<(), DbError> {
         if let Some(err) = select.error {
             return Err(err);
         }
@@ -349,13 +464,6 @@ impl<'d> RenderCtx<'d> {
         }
 
         let has_set_ops = !select.set_ops.is_empty();
-        if has_set_ops
-            && self.dialect.uses_select_top()
-            && select.offset.is_none()
-            && select.limit.is_some()
-        {
-            return Err(DbError::new(ErrorKind::Unsupported));
-        }
         let wrap_compound = has_set_ops && self.dialect.supports_compound_parens();
         if wrap_compound {
             self.sql.push('(');
@@ -365,13 +473,18 @@ impl<'d> RenderCtx<'d> {
         if select.distinct {
             self.sql.push_str("DISTINCT ");
         }
-        if self.dialect.uses_select_top()
+        if !has_set_ops
+            && self.dialect.uses_select_top()
             && select.offset.is_none()
-            && let Some(limit) = select.limit
+            && let Some(limit) = effective_limit
         {
             let _ = write!(self.sql, "TOP ({limit}) ");
         }
-        self.render_select_items(&select.items)?;
+        if project_one {
+            self.sql.push('1');
+        } else {
+            self.render_select_items(&select.items)?;
+        }
 
         if let Some(from) = &select.from {
             self.sql.push_str(" FROM ");
@@ -430,6 +543,15 @@ impl<'d> RenderCtx<'d> {
             self.sql.push(')');
         }
         for (op, rhs) in &select.set_ops {
+            if !rhs.ctes.is_empty()
+                || (!self.dialect.supports_compound_parens()
+                    && (!rhs.order_by.is_empty()
+                        || rhs.limit.is_some()
+                        || rhs.offset.is_some()
+                        || !rhs.set_ops.is_empty()))
+            {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
             let op_str = match op {
                 SetOp::Union => " UNION ",
                 SetOp::UnionAll => " UNION ALL ",
@@ -469,10 +591,19 @@ impl<'d> RenderCtx<'d> {
             }
         }
 
+        let trailing_offset = if has_set_ops
+            && self.dialect.uses_select_top()
+            && select.offset.is_none()
+            && effective_limit.is_some()
+        {
+            Some(0)
+        } else {
+            select.offset
+        };
         self.dialect.write_limit_offset(
             &mut self.sql,
-            select.limit,
-            select.offset,
+            effective_limit,
+            trailing_offset,
             !select.order_by.is_empty(),
         )?;
 
@@ -622,7 +753,11 @@ impl<'d> RenderCtx<'d> {
         if update.assignments.is_empty() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
-        if update.where_expr.is_none() && !update.allow_unfiltered {
+        let missing_or_tautology = update
+            .where_expr
+            .as_ref()
+            .is_none_or(is_trivially_true_where);
+        if missing_or_tautology && !update.allow_unfiltered {
             return Err(DbError::invalid(InvalidArgumentReason::MissingWhereClause));
         }
         if !update.returning.is_empty() && !self.dialect.supports_update_returning() {
@@ -657,7 +792,11 @@ impl<'d> RenderCtx<'d> {
         if delete.table.alias.is_some() && !self.dialect.supports_update_delete_alias() {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
-        if delete.where_expr.is_none() && !delete.allow_unfiltered {
+        let missing_or_tautology = delete
+            .where_expr
+            .as_ref()
+            .is_none_or(is_trivially_true_where);
+        if missing_or_tautology && !delete.allow_unfiltered {
             return Err(DbError::invalid(InvalidArgumentReason::MissingWhereClause));
         }
         if !delete.returning.is_empty() && !self.dialect.supports_returning() {
@@ -835,6 +974,9 @@ impl<'d> RenderCtx<'d> {
                 negated,
             } => {
                 if list.is_empty() {
+                    let mut probe = RenderCtx::new(self.dialect);
+                    probe.depth = self.depth;
+                    probe.render_expr(expr)?;
                     self.sql
                         .push_str(if *negated { "(1 = 1)" } else { "(1 = 0)" });
                     return Ok(());
@@ -994,5 +1136,31 @@ impl<'d> RenderCtx<'d> {
                 Ok(())
             }
         }
+    }
+}
+
+fn is_trivially_true_where(expr: &Expr) -> bool {
+    match expr {
+        Expr::Param(value) => matches!(value, Value::Bool(true)),
+        Expr::And(items) => items.is_empty() || items.iter().all(is_trivially_true_where),
+        Expr::Or(items) => items.iter().any(is_trivially_true_where),
+        Expr::Binary {
+            left,
+            op: BinOp::Eq | BinOp::Ge | BinOp::Le,
+            right,
+        } => matches!(
+            (left.as_ref(), right.as_ref()),
+            (Expr::Param(a), Expr::Param(b)) if !matches!(a, Value::Null(_)) && a == b
+        ),
+        Expr::Raw { sql, params } if params.is_empty() => {
+            let trimmed = sql.trim();
+            let compact: String = trimmed
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace() && *ch != '(' && *ch != ')')
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            matches!(compact.as_str(), "true" | "1=1" | "1")
+        }
+        _ => false,
     }
 }

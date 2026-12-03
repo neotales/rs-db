@@ -4,14 +4,14 @@ use neotales_dbapi::{
     ConstraintKind, DbError, DbType, ErrorKind, Parameter, Row, RowLimit, Value,
     collect::BoundedRowCollector,
     wire::{
-        PG_EPOCH_UNIX_DAYS, decode_pg_numeric_binary, format_unix_date, validate_decimal_str,
-        validate_json_str,
+        MAX_NUMERIC_CHARS, PG_EPOCH_UNIX_DAYS, decode_pg_numeric_binary_bounded, format_unix_date,
+        validate_decimal_str, validate_json_str,
     },
 };
 use pg::types::{Format, FromSql, IsNull, Type, to_sql_checked};
 
-use super::{Error, Lease, ToSql, TransactionState, operation_error, pg};
-use std::{future::Future, time::Duration};
+use super::{DecodePolicy, Error, Lease, ToSql, TransactionState, operation_error, pg};
+use std::{future::Future, sync::Arc, time::Duration};
 
 pub(super) fn error(kind: ErrorKind) -> DbError {
     DbError::new(kind)
@@ -541,27 +541,53 @@ impl Lease {
         budget: Option<Duration>,
     ) -> Result<Vec<Row>, DbError> {
         let transaction = self.transaction != TransactionState::Autocommit;
+        let policy = self.pool.0.decode_policy;
         let call = self.typed_call()?;
         let client = call.client();
         let mut dispatched = false;
         let operation = async {
             let statement = prepare(client, sql, parameters, transaction).await?;
-            if statement
-                .columns()
-                .iter()
-                .any(|column| !supported(column.type_()))
+            if policy == DecodePolicy::Strict
+                && statement
+                    .columns()
+                    .iter()
+                    .any(|column| !supported(column.type_()))
             {
                 return Err(error(ErrorKind::WrongType));
             }
+            if statement.columns().len() > limit.max_columns() {
+                return Err(error(ErrorKind::Overflow));
+            }
+            let shared_names: Arc<[Arc<str>]> = statement
+                .columns()
+                .iter()
+                .map(|column| Arc::<str>::from(column.name()))
+                .collect();
             let values = bind(parameters);
             let values = values
                 .iter()
                 .map(|value| value.as_ref() as &(dyn ToSql + Sync));
+            let all_binary = statement
+                .columns()
+                .iter()
+                .all(|column| supported(column.type_()));
             dispatched = true;
-            let stream = client
-                .query_raw(&statement, values)
-                .await
-                .map_err(|cause| driver_error(&cause, true))?;
+            let stream = if all_binary {
+                client
+                    .query_raw(&statement, values)
+                    .await
+                    .map_err(|cause| driver_error(&cause, true))?
+            } else {
+                let result_formats: Vec<i16> = statement
+                    .columns()
+                    .iter()
+                    .map(|column| i16::from(supported(column.type_())))
+                    .collect();
+                client
+                    .query_raw_with_formats(&statement, values, &result_formats)
+                    .await
+                    .map_err(|cause| driver_error(&cause, true))?
+            };
             tokio::pin!(stream);
             let mut collector = BoundedRowCollector::new(limit);
             while let Some(row) = stream
@@ -569,7 +595,7 @@ impl Lease {
                 .await
                 .map_err(|cause| driver_error(&cause, true))?
             {
-                let detached = detach(&row, &collector, limit.bytes())?;
+                let detached = detach(&row, &shared_names, &collector, limit.bytes(), policy)?;
                 collector.push_row(detached)?;
             }
             completed(
@@ -684,31 +710,44 @@ async fn within<T>(
         None => Some(operation.await),
     }
 }
+fn unwrap_domain(mut ty: &Type) -> &Type {
+    for _ in 0..16 {
+        if let pg::types::Kind::Domain(inner) = ty.kind() {
+            ty = inner;
+        } else {
+            break;
+        }
+    }
+    ty
+}
+
 fn supported(kind: &Type) -> bool {
-    matches!(
-        *kind,
-        Type::BOOL
-            | Type::INT2
-            | Type::INT4
-            | Type::INT8
-            | Type::OID
-            | Type::FLOAT4
-            | Type::FLOAT8
-            | Type::TEXT
-            | Type::VARCHAR
-            | Type::CHAR
-            | Type::BPCHAR
-            | Type::NAME
-            | Type::UNKNOWN
-            | Type::JSON
-            | Type::JSONB
-            | Type::UUID
-            | Type::NUMERIC
-            | Type::DATE
-            | Type::TIMESTAMP
-            | Type::TIMESTAMPTZ
-            | Type::BYTEA
-    )
+    let base = unwrap_domain(kind);
+    matches!(base.kind(), pg::types::Kind::Enum(_))
+        || matches!(
+            *base,
+            Type::BOOL
+                | Type::INT2
+                | Type::INT4
+                | Type::INT8
+                | Type::OID
+                | Type::FLOAT4
+                | Type::FLOAT8
+                | Type::TEXT
+                | Type::VARCHAR
+                | Type::CHAR
+                | Type::BPCHAR
+                | Type::NAME
+                | Type::UNKNOWN
+                | Type::JSON
+                | Type::JSONB
+                | Type::UUID
+                | Type::NUMERIC
+                | Type::DATE
+                | Type::TIMESTAMP
+                | Type::TIMESTAMPTZ
+                | Type::BYTEA
+        )
 }
 
 /// Borrow a cell's raw wire payload to check the budget before allocating.
@@ -724,13 +763,35 @@ impl<'a> FromSql<'a> for WireBytes<'a> {
     }
 }
 
-fn detach(row: &pg::Row, collector: &BoundedRowCollector, limit: usize) -> Result<Row, DbError> {
+fn detach(
+    row: &pg::Row,
+    shared_names: &Arc<[Arc<str>]>,
+    collector: &BoundedRowCollector,
+    limit: usize,
+    policy: DecodePolicy,
+) -> Result<Row, DbError> {
     let unknown = || error(ErrorKind::WriteOutcomeUnknown);
-    let mut cells = Vec::with_capacity(row.columns().len());
+    if row.columns().len() != shared_names.len() {
+        return Err(unknown());
+    }
+    let mut values = Vec::with_capacity(shared_names.len());
     let mut pending_bytes = 0usize;
     for (index, column) in row.columns().iter().enumerate() {
+        let col_type = column.type_();
+        let base_type = unwrap_domain(col_type);
         let raw: Option<WireBytes<'_>> = row.try_get(index).map_err(|_| unknown())?;
-        let cell_raw_len = raw.as_ref().map_or(0, |raw| raw.0.len());
+        let cell_raw_len = raw.as_ref().map_or(0, |raw| {
+            if *base_type == Type::JSONB {
+                raw.0.len().saturating_sub(1)
+            } else {
+                raw.0.len()
+            }
+        });
+        let used_before_payload = collector
+            .byte_count()
+            .saturating_add(pending_bytes)
+            .saturating_add(column.name().len());
+        let remaining_budget = limit.saturating_sub(used_before_payload);
         pending_bytes = pending_bytes
             .checked_add(column.name().len())
             .and_then(|total| total.checked_add(cell_raw_len))
@@ -738,31 +799,34 @@ fn detach(row: &pg::Row, collector: &BoundedRowCollector, limit: usize) -> Resul
         if collector.byte_count().saturating_add(pending_bytes) > limit && raw.is_some() {
             // Check raw payload upper bound only for variable-length payloads exceeding limit;
             // final exact encoded_bytes check happens in BoundedRowCollector::push_row.
-            if matches!(
-                *column.type_(),
-                Type::TEXT
-                    | Type::VARCHAR
-                    | Type::CHAR
-                    | Type::BPCHAR
-                    | Type::NAME
-                    | Type::UNKNOWN
-                    | Type::JSON
-                    | Type::JSONB
-                    | Type::BYTEA
-                    | Type::NUMERIC
-            ) {
+            if !supported(col_type)
+                || matches!(base_type.kind(), pg::types::Kind::Enum(_))
+                || matches!(
+                    *base_type,
+                    Type::TEXT
+                        | Type::VARCHAR
+                        | Type::CHAR
+                        | Type::BPCHAR
+                        | Type::NAME
+                        | Type::UNKNOWN
+                        | Type::JSON
+                        | Type::JSONB
+                        | Type::BYTEA
+                        | Type::NUMERIC
+                )
+            {
                 return Err(error(ErrorKind::Overflow));
             }
         }
-        let value = decode_pg_cell(column.type_(), raw.map(|w| w.0))?;
+        let value = decode_pg_cell(col_type, raw.map(|w| w.0), remaining_budget, policy)?;
         value.validate().map_err(|_| unknown())?;
-        cells.push((column.name().to_owned(), value));
+        values.push(value);
     }
-    Row::new(cells).map_err(|_| unknown())
+    Row::from_shared(Arc::clone(shared_names), values).map_err(|_| unknown())
 }
 
 fn null_db_type(kind: &Type) -> DbType {
-    match *kind {
+    match *unwrap_domain(kind) {
         Type::BOOL => DbType::Bool,
         Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => DbType::I64,
         Type::FLOAT4 | Type::FLOAT8 => DbType::F64,
@@ -777,12 +841,31 @@ fn null_db_type(kind: &Type) -> DbType {
     }
 }
 
-fn decode_pg_cell(kind: &Type, raw: Option<&[u8]>) -> Result<Value, DbError> {
+fn decode_pg_cell(
+    kind: &Type,
+    raw: Option<&[u8]>,
+    remaining_budget: usize,
+    policy: DecodePolicy,
+) -> Result<Value, DbError> {
     let Some(bytes) = raw else {
         return Ok(Value::Null(null_db_type(kind)));
     };
     let unknown = || error(ErrorKind::WriteOutcomeUnknown);
-    match *kind {
+    if !supported(kind) {
+        return match policy {
+            DecodePolicy::Strict => Err(unknown()),
+            DecodePolicy::TextFallback => {
+                let text = std::str::from_utf8(bytes).map_err(|_| unknown())?;
+                Ok(Value::Text(text.to_owned()))
+            }
+        };
+    }
+    let base = unwrap_domain(kind);
+    if matches!(base.kind(), pg::types::Kind::Enum(_)) {
+        let text = std::str::from_utf8(bytes).map_err(|_| unknown())?;
+        return Ok(Value::Text(text.to_owned()));
+    }
+    match *base {
         Type::BOOL => {
             if bytes.len() != 1 {
                 return Err(unknown());
@@ -846,13 +929,17 @@ fn decode_pg_cell(kind: &Type, raw: Option<&[u8]>) -> Result<Value, DbError> {
             }
         }
         Type::UUID | Type::NUMERIC | Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ => {
-            decode_pg_rich_cell(kind, bytes)
+            decode_pg_rich_cell(base, bytes, remaining_budget)
         }
         _ => Err(unknown()),
     }
 }
 
-fn decode_pg_rich_cell(kind: &Type, bytes: &[u8]) -> Result<Value, DbError> {
+fn decode_pg_rich_cell(
+    kind: &Type,
+    bytes: &[u8],
+    remaining_budget: usize,
+) -> Result<Value, DbError> {
     let unknown = || error(ErrorKind::WriteOutcomeUnknown);
     match *kind {
         Type::UUID => {
@@ -860,7 +947,15 @@ fn decode_pg_rich_cell(kind: &Type, bytes: &[u8]) -> Result<Value, DbError> {
             Ok(Value::Uuid(octets))
         }
         Type::NUMERIC => {
-            let text = decode_pg_numeric_binary(bytes).map_err(|_| unknown())?;
+            let text =
+                decode_pg_numeric_binary_bounded(bytes, remaining_budget.min(MAX_NUMERIC_CHARS))
+                    .map_err(|err| {
+                        if err.kind() == ErrorKind::Overflow {
+                            error(ErrorKind::Overflow)
+                        } else {
+                            unknown()
+                        }
+                    })?;
             if validate_decimal_str(&text) {
                 Ok(Value::Decimal(text))
             } else {
@@ -895,10 +990,14 @@ fn decode_pg_rich_cell(kind: &Type, bytes: &[u8]) -> Result<Value, DbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::pg::types::Type;
-    use super::{PG_EPOCH_UNIX_DAYS, bind, decode_pg_cell, parameter_type};
+    use super::pg::types::{Kind, Type};
+    use super::{
+        DecodePolicy, PG_EPOCH_UNIX_DAYS, bind, decode_pg_cell, parameter_type, supported,
+    };
+    use crate::{PoolOptions, Profile};
     use neotales_dbapi::wire::{format_unix_date, parse_iso_date};
-    use neotales_dbapi::{DbType, Parameter, Value};
+    use neotales_dbapi::{DbType, ErrorKind, Parameter, Value};
+    use std::time::Duration;
 
     #[test]
     fn rich_types_bind_and_decode_offline() {
@@ -931,31 +1030,157 @@ mod tests {
         assert_eq!(bound.len(), 7);
 
         assert_eq!(
-            decode_pg_cell(&Type::UUID, Some(&uuid_bytes)).unwrap(),
+            decode_pg_cell(
+                &Type::UUID,
+                Some(&uuid_bytes),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
             Value::Uuid(uuid_bytes)
         );
         let pg_days = i32::try_from(i64::from(date_days) - PG_EPOCH_UNIX_DAYS).unwrap();
         assert_eq!(
-            decode_pg_cell(&Type::DATE, Some(&pg_days.to_be_bytes())).unwrap(),
+            decode_pg_cell(
+                &Type::DATE,
+                Some(&pg_days.to_be_bytes()),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
             Value::Date(date_days)
         );
         assert_eq!(format_unix_date(date_days).as_deref(), Some("2024-02-29"));
         let pg_micros = ts_micros - PG_EPOCH_UNIX_DAYS * 86_400_000_000;
         assert_eq!(
-            decode_pg_cell(&Type::TIMESTAMP, Some(&pg_micros.to_be_bytes())).unwrap(),
+            decode_pg_cell(
+                &Type::TIMESTAMP,
+                Some(&pg_micros.to_be_bytes()),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
             Value::Timestamp(ts_micros)
         );
         assert_eq!(
-            decode_pg_cell(&Type::TIMESTAMPTZ, Some(&pg_micros.to_be_bytes())).unwrap(),
+            decode_pg_cell(
+                &Type::TIMESTAMPTZ,
+                Some(&pg_micros.to_be_bytes()),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
             Value::TimestampTz(ts_micros)
         );
         assert_eq!(
-            decode_pg_cell(&Type::JSONB, Some(b"\x01{\"a\":1}")).unwrap(),
+            decode_pg_cell(
+                &Type::JSONB,
+                Some(b"\x01{\"a\":1}"),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
             Value::Json(r#"{"a":1}"#.to_owned())
         );
         assert_eq!(
-            decode_pg_cell(&Type::UUID, None).unwrap(),
+            decode_pg_cell(&Type::UUID, None, usize::MAX, DecodePolicy::Strict).unwrap(),
             Value::Null(DbType::Uuid)
+        );
+    }
+
+    #[test]
+    fn enum_domain_and_text_fallback_decode_offline() {
+        assert_eq!(DecodePolicy::default(), DecodePolicy::Strict);
+        let profile = Profile::normal(Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        let default_opts = PoolOptions::new(2, profile, Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            default_opts.configured_decode_policy(),
+            DecodePolicy::Strict
+        );
+        let text_opts = default_opts.decode_policy(DecodePolicy::TextFallback);
+        assert_eq!(
+            text_opts.configured_decode_policy(),
+            DecodePolicy::TextFallback
+        );
+
+        let enum_ty = Type::new(
+            "mood".to_owned(),
+            90_001,
+            Kind::Enum(vec!["happy".to_owned(), "sad".to_owned()]),
+            "public".to_owned(),
+        );
+        assert!(supported(&enum_ty));
+        assert_eq!(
+            decode_pg_cell(&enum_ty, Some(b"happy"), usize::MAX, DecodePolicy::Strict).unwrap(),
+            Value::Text("happy".to_owned())
+        );
+        assert_eq!(
+            decode_pg_cell(&enum_ty, None, usize::MAX, DecodePolicy::Strict).unwrap(),
+            Value::Null(DbType::Text)
+        );
+
+        let domain_i4 = Type::new(
+            "pos_int".to_owned(),
+            90_002,
+            Kind::Domain(Type::INT4),
+            "public".to_owned(),
+        );
+        let nested_domain = Type::new(
+            "nested_pos_int".to_owned(),
+            90_003,
+            Kind::Domain(domain_i4),
+            "public".to_owned(),
+        );
+        assert!(supported(&nested_domain));
+        assert_eq!(
+            decode_pg_cell(
+                &nested_domain,
+                Some(&42_i32.to_be_bytes()),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap(),
+            Value::I64(42)
+        );
+        assert_eq!(
+            decode_pg_cell(&nested_domain, None, usize::MAX, DecodePolicy::Strict).unwrap(),
+            Value::Null(DbType::I64)
+        );
+
+        assert!(!supported(&Type::INET));
+        assert_eq!(
+            decode_pg_cell(
+                &Type::INET,
+                Some(b"127.0.0.1/32"),
+                usize::MAX,
+                DecodePolicy::Strict
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::WriteOutcomeUnknown
+        );
+        assert_eq!(
+            decode_pg_cell(
+                &Type::INET,
+                Some(b"127.0.0.1/32"),
+                usize::MAX,
+                DecodePolicy::TextFallback
+            )
+            .unwrap(),
+            Value::Text("127.0.0.1/32".to_owned())
+        );
+        assert_eq!(
+            decode_pg_cell(&Type::INET, None, usize::MAX, DecodePolicy::TextFallback).unwrap(),
+            Value::Null(DbType::Text)
+        );
+        assert!(
+            decode_pg_cell(
+                &Type::INET,
+                Some(&[0xff]),
+                usize::MAX,
+                DecodePolicy::TextFallback
+            )
+            .is_err()
         );
     }
 }

@@ -67,6 +67,8 @@ fn prepare_no_count(sql: &str, parameters: &[Parameter]) -> Result<Vec<(String, 
 pub struct ClickHousePoolProvider {
     config: ClickHouseConfig,
     telemetry: Option<Arc<ClickHouseTelemetry>>,
+    tls_config: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for ClickHousePoolProvider {
@@ -90,10 +92,24 @@ impl ClickHousePoolProvider {
     /// server that is not ClickHouse 24.8.
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, DbError> {
         config.validate()?;
-        drop(connect::connect(&config).await?);
+        let max_conns =
+            usize::try_from(config.configured_max_connections()).map_err(|_| invalid())?;
+        let tls_config = connect::build_tls_config(&config).await?;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns));
+        let permit = tokio::time::timeout(
+            config.configured_connect_timeout(),
+            Arc::clone(&semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+        .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        drop(connect::connect(&config, tls_config.as_ref()).await?);
+        drop(permit);
         Ok(Self {
             config,
             telemetry: None,
+            tls_config,
+            semaphore,
         })
     }
 
@@ -110,15 +126,24 @@ impl ClickHousePoolProvider {
     ///
     /// # Errors
     /// Returns `InvalidArgument` for invalid configuration or an unreadable root bundle,
+    /// `Timeout` if waiting for concurrency capacity or connection times out,
     /// `Connection` when the connection or version probe fails, and `Unsupported` for a server
     /// that is not ClickHouse 24.8.
     pub async fn acquire_clickhouse(&self) -> Result<ClickHouseSession, DbError> {
-        let client = connect::connect(&self.config).await?;
+        let permit = tokio::time::timeout(
+            self.config.configured_connect_timeout(),
+            Arc::clone(&self.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+        .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        let client = connect::connect(&self.config, self.tls_config.as_ref()).await?;
         Ok(ClickHouseSession {
             client,
             defaults: self.config.defaults(),
             poisoned: Arc::new(AtomicBool::new(false)),
             telemetry: self.telemetry.clone(),
+            _permit: permit,
         })
     }
 }
@@ -157,6 +182,7 @@ pub struct ClickHouseSession {
     defaults: PoolDefaults,
     poisoned: Arc<AtomicBool>,
     telemetry: Option<Arc<ClickHouseTelemetry>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl fmt::Debug for ClickHouseSession {
@@ -429,6 +455,8 @@ mod tests {
             )
             .unwrap(),
             telemetry: None,
+            tls_config: None,
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
         };
         let capabilities = provider.capabilities();
         assert!(!capabilities.transactions);

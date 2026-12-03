@@ -784,7 +784,13 @@ pub fn savepoint_statements(
     if !dialect.supports_savepoints() {
         return Err(DbError::new(ErrorKind::Unsupported));
     }
-    if !Ident::is_valid_name(name.as_str()) {
+    let max_len = match dialect {
+        Dialect::Postgres => 63,
+        Dialect::MySql | Dialect::MariaDb => 64,
+        Dialect::Mssql => 32,
+        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 | Dialect::ClickHouse => 128,
+    };
+    if !Ident::is_valid_name(name.as_str()) || name.as_str().len() > max_len {
         return Err(DbError::invalid(InvalidArgumentReason::InvalidIdentifier));
     }
     let quoted = dialect_for(dialect).quote_ident(name.as_str());

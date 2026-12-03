@@ -262,5 +262,86 @@ fn sql_macro_interpolates_scalars_lists_and_rejects_unsafe_inputs() {
         .expect("render pg via crate");
     assert_eq!(pg_crate.sql(), "SELECT id FROM users WHERE role = $1");
 
+    // Adjacent placeholders separated by `||` compile cleanly without `?||?` ambiguity.
+    let first = "a";
+    let second = "b";
+    let concat_q = sql!("SELECT {first}||{second}");
+    assert_eq!(
+        concat_q.render(Dialect::Postgres).expect("pg").sql(),
+        "SELECT $1||$2"
+    );
+    assert_eq!(
+        concat_q.render(Dialect::Sqlite).expect("sqlite").sql(),
+        "SELECT ?||?"
+    );
+    assert_eq!(
+        concat_q.render(Dialect::MySql).expect("mysql").sql(),
+        "SELECT ?||?"
+    );
+
+    // Interpolation inside an unclosed single-quoted literal cannot shift subsequent placeholders.
+    let quoted_trap = sql!("SELECT '{first}' WHERE id = {second}");
+    assert_eq!(
+        quoted_trap.render(Dialect::Postgres).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        quoted_trap.render(Dialect::Sqlite).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Huge list splats fail closed cleanly in `SqlSegment::from_list`.
+    let huge_list = SqlSegment::from_list(0_i64..66_000_i64);
+    let huge_q = SqlQuery::from_segments(vec![
+        SqlSegment::Text("SELECT id FROM users WHERE id IN ("),
+        huge_list,
+        SqlSegment::Text(")"),
+    ]);
+    let huge_err = huge_q.render(Dialect::Postgres).unwrap_err();
+    assert_eq!(huge_err.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(
+        huge_err.reason(),
+        Some(InvalidArgumentReason::TooManyParameters)
+    );
+
     let _: Result<_, DbError> = Ok::<_, DbError>(pg);
+}
+
+#[test]
+fn decode_all_uses_schema_cached_ordinals_and_handles_schema_switches() {
+    use std::sync::Arc;
+
+    let schema_a: Arc<[Arc<str>]> = Arc::from([Arc::from("retries"), Arc::from("created_by")]);
+    let r1 = Row::from_shared(
+        Arc::clone(&schema_a),
+        vec![Value::I64(2), Value::Text("alice".to_owned())],
+    )
+    .unwrap();
+    let r2 = Row::from_shared(
+        Arc::clone(&schema_a),
+        vec![Value::I64(5), Value::Text("bob".to_owned())],
+    )
+    .unwrap();
+    // Different schema allocation, different column order, and missing optional column.
+    let schema_b: Arc<[Arc<str>]> = Arc::from([Arc::from("created_by")]);
+    let r3 = Row::from_shared(schema_b, vec![Value::Text("carol".to_owned())]).unwrap();
+
+    let decoded = Row::decode_all::<AuditMeta>(&[r1, r2, r3]).unwrap();
+    assert_eq!(
+        decoded,
+        vec![
+            AuditMeta {
+                created_by: "alice".to_owned(),
+                retries: 2,
+            },
+            AuditMeta {
+                created_by: "bob".to_owned(),
+                retries: 5,
+            },
+            AuditMeta {
+                created_by: "carol".to_owned(),
+                retries: 0,
+            },
+        ]
+    );
 }

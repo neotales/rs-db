@@ -3,8 +3,8 @@
 use std::{fmt, sync::Arc};
 
 use neotales_dbapi::{
-    Capabilities, DbError, Dialect, ErrorKind, Parameter, PoolDefaults, QueryOptions, Row, Value,
-    local,
+    Capabilities, DbError, Dialect, ErrorKind, Parameter, PoolDefaults, QueryOptions, Row,
+    RowLimit, Value, local,
     paging::{PageSize, multi::PageBudget},
 };
 use worker::{D1Database, D1PreparedStatement, Env, js_sys::Uint8Array, wasm_bindgen::JsValue};
@@ -212,7 +212,14 @@ impl D1Pager {
         parameters: &'a [Parameter],
     ) -> local::DbFuture<'a, Vec<Row>> {
         Box::pin(async move {
-            let rows = fetch_rows(&self.database, &self.sql, parameters).await?;
+            let rows = fetch_rows(
+                &self.database,
+                &self.sql,
+                parameters,
+                self.page_size,
+                self.budget,
+            )
+            .await?;
             validate_single_page(&rows, self.page_size, self.budget)?;
             Ok(rows)
         })
@@ -231,6 +238,8 @@ impl D1Pager {
             Box::new(D1Materializer {
                 database: self.database,
                 sql: self.sql,
+                page_size: self.page_size,
+                budget: self.budget,
             }),
             continuation,
             self.page_size,
@@ -243,11 +252,22 @@ impl D1Pager {
 struct D1Materializer {
     database: Arc<D1Database>,
     sql: String,
+    page_size: PageSize,
+    budget: PageBudget,
 }
 
 impl Materialize for D1Materializer {
     fn materialize_async(&self, parameters: Vec<Parameter>) -> local::DbFuture<'_, Vec<Row>> {
-        Box::pin(async move { fetch_rows(&self.database, &self.sql, &parameters).await })
+        Box::pin(async move {
+            fetch_rows(
+                &self.database,
+                &self.sql,
+                &parameters,
+                self.page_size,
+                self.budget,
+            )
+            .await
+        })
     }
 }
 
@@ -255,10 +275,18 @@ async fn fetch_rows(
     database: &D1Database,
     sql: &str,
     parameters: &[Parameter],
+    page_size: PageSize,
+    budget: PageBudget,
 ) -> Result<Vec<Row>, DbError> {
     validate_placeholders(sql, parameters.len())?;
     let statement = prepare(database, sql, parameters)?;
-    let (columns, cells) = raw_with_columns(&statement).await?;
+    let (columns, cells) = raw_with_columns(
+        &statement,
+        page_size.get(),
+        budget.rows(),
+        RowLimit::default().max_columns(),
+    )
+    .await?;
     decode_raw(&columns, cells)
 }
 

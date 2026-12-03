@@ -25,7 +25,31 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
-    let buf = encode(client, &statement, params)?;
+    query_with_formats(client, statement, params, &[1]).await
+}
+
+pub async fn query_with_formats<P, I>(
+    client: &InnerClient,
+    statement: Statement,
+    params: I,
+    result_formats: &[i16],
+) -> Result<RowStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
+    if result_formats.iter().any(|&f| f != 0 && f != 1)
+        || (!result_formats.is_empty()
+            && result_formats.len() != 1
+            && result_formats.len() != statement.columns().len())
+    {
+        return Err(Error::encode(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid result column format codes",
+        )));
+    }
+    let buf = encode_with_formats(client, &statement, params, result_formats)?;
     let responses = start(client, buf).await?;
     Ok(RowStream {
         statement,
@@ -51,7 +75,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", buf, &[1])?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -116,7 +140,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", buf, &[1])?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -232,8 +256,22 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    encode_with_formats(client, statement, params, &[1])
+}
+
+pub fn encode_with_formats<P, I>(
+    client: &InnerClient,
+    statement: &Statement,
+    params: I,
+    result_formats: &[i16],
+) -> Result<Bytes, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     client.with_buf(|buf| {
-        encode_bind(statement, params, "", buf)?;
+        encode_bind_with_formats(statement, params, "", buf, result_formats)?;
         frontend::execute("", 0, buf).map_err(Error::encode)?;
         frontend::sync(buf);
         Ok(buf.split().freeze())
@@ -251,6 +289,21 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    encode_bind_with_formats(statement, params, portal, buf, &[1])
+}
+
+fn encode_bind_with_formats<P, I>(
+    statement: &Statement,
+    params: I,
+    portal: &str,
+    buf: &mut BytesMut,
+    result_formats: &[i16],
+) -> Result<(), Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     let params = params.into_iter();
     if params.len() != statement.params().len() {
         return Err(Error::parameters(params.len(), statement.params().len()));
@@ -261,6 +314,7 @@ where
         params.zip(statement.params().iter().cloned()),
         portal,
         buf,
+        result_formats,
     )
 }
 
@@ -269,6 +323,7 @@ fn encode_bind_raw<P, I>(
     params: I,
     portal: &str,
     buf: &mut BytesMut,
+    result_formats: &[i16],
 ) -> Result<(), Error>
 where
     P: BorrowToSql,
@@ -294,7 +349,7 @@ where
                 Err(e)
             }
         },
-        Some(1),
+        result_formats.iter().copied(),
         buf,
     );
     match r {

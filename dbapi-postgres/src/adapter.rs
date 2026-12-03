@@ -14,7 +14,7 @@ use neotales_dbapi::{
 use neotales_dbapi_tls::TlsMode;
 use tokio::sync::Notify;
 
-use crate::experimental::{self, Config, Lease, Profile, VerifiedTls};
+use crate::experimental::{self, Config, DecodePolicy, Lease, Profile, VerifiedTls};
 
 fn error(kind: ErrorKind) -> DbError {
     DbError::new(kind)
@@ -41,6 +41,7 @@ pub struct PoolOptions {
     max_connections: usize,
     profile: Profile,
     idle_ttl: Duration,
+    decode_policy: DecodePolicy,
 }
 
 impl PoolOptions {
@@ -75,7 +76,22 @@ impl PoolOptions {
             max_connections,
             profile,
             idle_ttl,
+            decode_policy: DecodePolicy::Strict,
         })
+    }
+
+    /// Configures the result decoding policy for custom/unknown PostgreSQL OIDs
+    /// (default: [`DecodePolicy::Strict`]).
+    #[must_use]
+    pub const fn decode_policy(mut self, policy: DecodePolicy) -> Self {
+        self.decode_policy = policy;
+        self
+    }
+
+    /// Returns the configured [`DecodePolicy`].
+    #[must_use]
+    pub const fn configured_decode_policy(self) -> DecodePolicy {
+        self.decode_policy
     }
 
     fn budget(self, options: ExecuteOptions) -> Result<Duration, DbError> {
@@ -222,6 +238,7 @@ impl PostgresPool {
     }
 
     fn wrap(pool: experimental::Pool, policy: PoolOptions) -> Self {
+        let pool = pool.with_decode_policy(policy.decode_policy);
         Self(Arc::new(Shared {
             pool,
             policy,

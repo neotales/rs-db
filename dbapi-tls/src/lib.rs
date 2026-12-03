@@ -4,13 +4,15 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, BufReader},
+    io::{self, Read as _},
     net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
+
+const MAX_PEM_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 use neotales_dbapi::{DbError, ErrorKind};
 use rustls::{
@@ -365,8 +367,8 @@ fn load_root_store(roots: &TrustRoots) -> Result<RootCertStore, TlsError> {
             }
         }
         TrustRoots::PemFile(path) => {
-            let file = File::open(path).map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
-            let mut reader = BufReader::new(file);
+            let pem = read_pem_file_bounded(path)?;
+            let mut reader = io::Cursor::new(&pem);
             let mut added = 0usize;
             for item in rustls_pemfile::certs(&mut reader) {
                 let cert = item.map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
@@ -384,6 +386,24 @@ fn load_root_store(roots: &TrustRoots) -> Result<RootCertStore, TlsError> {
         return Err(TlsError(TlsErrorKind::InvalidRoots));
     }
     Ok(store)
+}
+
+fn read_pem_file_bounded(path: &Path) -> Result<Vec<u8>, TlsError> {
+    let file = File::open(path).map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
+    if !metadata.is_file() || metadata.len() > MAX_PEM_FILE_BYTES {
+        return Err(TlsError(TlsErrorKind::InvalidRoots));
+    }
+    let mut pem = Vec::new();
+    file.take(MAX_PEM_FILE_BYTES + 1)
+        .read_to_end(&mut pem)
+        .map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
+    if pem.len() as u64 > MAX_PEM_FILE_BYTES {
+        return Err(TlsError(TlsErrorKind::InvalidRoots));
+    }
+    Ok(pem)
 }
 
 /// Computes RFC 5929 `tls-server-end-point` channel binding bytes for a DER-encoded X.509 certificate.

@@ -2,7 +2,8 @@
 #![allow(missing_docs)]
 #![allow(clippy::missing_errors_doc)]
 use neotales_dbapi::{
-    DbError, DbType, Parameter, QueryOptions, Row, RowLimit, SqlitePool, Transaction, Value,
+    DbError, DbType, Parameter, QueryOptions, Row, RowLimit, SqlitePool, Transaction, TxOptions,
+    Value,
 };
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use neotales_migration::{
@@ -624,6 +625,99 @@ impl SqliteBackend {
         .await;
         finish(tx, result).await
     }
+
+    /// Convenience overload for [`SqlitePoolProvider`]. See [`Self::inspect_with_pool`].
+    pub async fn inspect(
+        &self,
+        provider: &SqlitePoolProvider,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        self.inspect_with_pool(provider, module).await
+    }
+
+    /// Inspects applied ledger history for `module` without creating or mutating ledger tables.
+    ///
+    /// Returns `Ok(None)` when ledger tables do not exist yet or when `module` is unregistered;
+    /// verifies partial/inconsistent ledger tables when present. Safe to run against read-only
+    /// SQLite connections for `status` or dry-run planning.
+    ///
+    /// # Errors
+    /// Returns sanitized database or history corruption errors.
+    pub async fn inspect_with_pool(
+        &self,
+        provider: &dyn SqlitePool,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        let mut session = provider
+            .acquire_sqlite_async()
+            .await
+            .map_err(|_| Error::Database)?;
+        let busy_timeout = format!("PRAGMA busy_timeout = {}", self.busy_timeout_ms);
+        session
+            .execute_async(&busy_timeout, QueryOptions::new())
+            .await
+            .map_err(|_| Error::Database)?;
+        let mut tx = session
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(|_| Error::Database)?;
+        let result = self.inspect_inner(&mut *tx, module).await;
+        let _ = tx.rollback_async().await;
+        result
+    }
+
+    async fn inspect_inner(
+        &self,
+        c: &mut (dyn Transaction<'_> + '_),
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        let history_exists =
+            query("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? COLLATE NOCASE")
+                .bind(&self.table)
+                .fetch_optional(&mut *c)
+                .await
+                .map_err(|_| Error::Database)?
+                .is_some();
+        let meta_name = format!("{}_modules", self.table);
+        let meta_exists =
+            query("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? COLLATE NOCASE")
+                .bind(&meta_name)
+                .fetch_optional(&mut *c)
+                .await
+                .map_err(|_| Error::Database)?
+                .is_some();
+        match (history_exists, meta_exists) {
+            (false, false) => return Ok(None),
+            (true, false) | (false, true) => return Err(Error::History),
+            (true, true) => {}
+        }
+        let table = self.quoted();
+        let module_exists = query(AssertSqlSafe(format!(
+            "SELECT 1 FROM {} WHERE module=?",
+            self.meta()
+        )))
+        .bind(module)
+        .fetch_optional(&mut *c)
+        .await
+        .map_err(|_| Error::Database)?
+        .is_some();
+        if !module_exists {
+            let stray_row = query(AssertSqlSafe(format!(
+                "SELECT 1 FROM {table} WHERE module=? LIMIT 1"
+            )))
+            .bind(module)
+            .fetch_optional(&mut *c)
+            .await
+            .map_err(|_| Error::Database)?
+            .is_some();
+            if stray_row {
+                return Err(Error::History);
+            }
+            return Ok(None);
+        }
+        self.read_persisted(c, module).await.map(Some)
+    }
+
     fn quoted(&self) -> String {
         format!("main.\"{}\"", self.table)
     }

@@ -50,7 +50,7 @@ impl fmt::Display for DbUuid {
 
 /// SQL `DATE` represented as whole days since the Unix epoch (`1970-01-01`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DbDate(pub i32);
+pub struct DbDate(i32);
 
 impl DbDate {
     /// Creates a validated [`DbDate`] from days since `1970-01-01` (years `1..=9999`).
@@ -58,7 +58,7 @@ impl DbDate {
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`] if `unix_days` is outside Gregorian `0001-01-01..=9999-12-31`.
     pub fn from_unix_days(unix_days: i32) -> Result<Self, DbError> {
-        if wire::format_unix_date(unix_days).is_some() {
+        if wire::is_valid_unix_days(unix_days) {
             Ok(Self(unix_days))
         } else {
             Err(DbError::new(ErrorKind::InvalidArgument))
@@ -103,7 +103,7 @@ impl fmt::Display for DbDate {
 
 /// Timezone-naive SQL `TIMESTAMP` represented as microseconds since `1970-01-01T00:00:00`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DbTimestamp(pub i64);
+pub struct DbTimestamp(i64);
 
 impl DbTimestamp {
     /// Creates a validated [`DbTimestamp`] from microseconds since `1970-01-01T00:00:00`.
@@ -111,7 +111,7 @@ impl DbTimestamp {
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`] if outside years `1..=9999`.
     pub fn from_unix_micros(micros: i64) -> Result<Self, DbError> {
-        if wire::format_unix_timestamp(micros).is_some() {
+        if wire::is_valid_unix_micros(micros) {
             Ok(Self(micros))
         } else {
             Err(DbError::new(ErrorKind::InvalidArgument))
@@ -146,7 +146,7 @@ impl fmt::Display for DbTimestamp {
 
 /// Timezone-aware SQL `TIMESTAMPTZ` represented as UTC microseconds since `1970-01-01T00:00:00Z`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DbTimestampTz(pub i64);
+pub struct DbTimestampTz(i64);
 
 impl DbTimestampTz {
     /// Creates a validated [`DbTimestampTz`] from UTC microseconds since Unix epoch.
@@ -154,7 +154,7 @@ impl DbTimestampTz {
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`] if outside years `1..=9999`.
     pub fn from_unix_micros(micros: i64) -> Result<Self, DbError> {
-        if wire::format_unix_timestamptz(micros).is_some() {
+        if wire::is_valid_unix_micros(micros) {
             Ok(Self(micros))
         } else {
             Err(DbError::new(ErrorKind::InvalidArgument))
@@ -286,7 +286,7 @@ impl fmt::Display for DbJson {
 }
 
 macro_rules! impl_wrapper_traits {
-    ($ty:ty, $db_ty:expr, $variant:ident, $parse_text:expr) => {
+    ($ty:ty, $db_ty:expr, $variant:ident, $parse_text:expr, $validate_wire:expr) => {
         impl StaticDbType for $ty {
             const DB_TYPE: DbType = $db_ty;
         }
@@ -348,7 +348,13 @@ macro_rules! impl_wrapper_traits {
                         Err(DbError::new(ErrorKind::Null))
                     }
                     Value::Null(_) => Err(DbError::new(ErrorKind::WrongType)),
-                    Value::$variant(v) => Ok(Self(v.clone())),
+                    Value::$variant(v) => {
+                        if ($validate_wire)(v) {
+                            Ok(Self(v.clone()))
+                        } else {
+                            Err(DbError::new(ErrorKind::Decode))
+                        }
+                    }
                     Value::Text(text) => $parse_text(text),
                     _ => Err(DbError::new(ErrorKind::WrongType)),
                 }
@@ -357,21 +363,39 @@ macro_rules! impl_wrapper_traits {
     };
 }
 
-impl_wrapper_traits!(DbUuid, DbType::Uuid, Uuid, |text: &str| {
-    wire::parse_uuid_str(text)
-        .map(DbUuid)
-        .ok_or_else(|| DbError::new(ErrorKind::Decode))
-});
-impl_wrapper_traits!(DbDate, DbType::Date, Date, |text: &str| {
-    wire::parse_iso_date(text)
-        .map(DbDate)
-        .ok_or_else(|| DbError::new(ErrorKind::Decode))
-});
-impl_wrapper_traits!(DbTimestamp, DbType::Timestamp, Timestamp, |text: &str| {
-    wire::parse_iso_timestamp(text)
-        .map(DbTimestamp)
-        .ok_or_else(|| DbError::new(ErrorKind::Decode))
-});
+impl_wrapper_traits!(
+    DbUuid,
+    DbType::Uuid,
+    Uuid,
+    |text: &str| {
+        wire::parse_uuid_str(text)
+            .map(DbUuid)
+            .ok_or_else(|| DbError::new(ErrorKind::Decode))
+    },
+    |_bytes: &[u8; 16]| true
+);
+impl_wrapper_traits!(
+    DbDate,
+    DbType::Date,
+    Date,
+    |text: &str| {
+        wire::parse_iso_date(text)
+            .map(DbDate)
+            .ok_or_else(|| DbError::new(ErrorKind::Decode))
+    },
+    |days: &i32| wire::is_valid_unix_days(*days)
+);
+impl_wrapper_traits!(
+    DbTimestamp,
+    DbType::Timestamp,
+    Timestamp,
+    |text: &str| {
+        wire::parse_iso_timestamp(text)
+            .map(DbTimestamp)
+            .ok_or_else(|| DbError::new(ErrorKind::Decode))
+    },
+    |micros: &i64| wire::is_valid_unix_micros(*micros)
+);
 impl_wrapper_traits!(
     DbTimestampTz,
     DbType::TimestampTz,
@@ -380,22 +404,35 @@ impl_wrapper_traits!(
         wire::parse_iso_timestamptz(text)
             .map(DbTimestampTz)
             .ok_or_else(|| DbError::new(ErrorKind::Decode))
-    }
+    },
+    |micros: &i64| wire::is_valid_unix_micros(*micros)
 );
-impl_wrapper_traits!(DbDecimal, DbType::Decimal, Decimal, |text: &str| {
-    if wire::validate_decimal_str(text) {
-        Ok(DbDecimal(text.to_owned()))
-    } else {
-        Err(DbError::new(ErrorKind::Decode))
-    }
-});
-impl_wrapper_traits!(DbJson, DbType::Json, Json, |text: &str| {
-    if wire::validate_json_str(text) {
-        Ok(DbJson(text.to_owned()))
-    } else {
-        Err(DbError::new(ErrorKind::Decode))
-    }
-});
+impl_wrapper_traits!(
+    DbDecimal,
+    DbType::Decimal,
+    Decimal,
+    |text: &str| {
+        if wire::validate_decimal_str(text) {
+            Ok(DbDecimal(text.to_owned()))
+        } else {
+            Err(DbError::new(ErrorKind::Decode))
+        }
+    },
+    |text: &String| wire::validate_decimal_str(text)
+);
+impl_wrapper_traits!(
+    DbJson,
+    DbType::Json,
+    Json,
+    |text: &str| {
+        if wire::validate_json_str(text) {
+            Ok(DbJson(text.to_owned()))
+        } else {
+            Err(DbError::new(ErrorKind::Decode))
+        }
+    },
+    |text: &String| wire::validate_json_str(text)
+);
 
 #[cfg(feature = "uuid")]
 mod uuid_impls {

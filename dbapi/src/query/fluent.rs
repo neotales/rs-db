@@ -273,8 +273,7 @@ macro_rules! fluent_fetch_terminals {
         /// # Errors
         /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
         pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
-            let rows = self.all().await?;
-            rows.iter().map(Row::decode::<T>).collect()
+            Row::decode_all(&self.all().await?)
         }
 
         /// Renders and fetches at most the first row.
@@ -599,37 +598,41 @@ impl<'a, 'session> SelectBuilder<'a, 'session> {
 
     /// Returns `true` if at least one matching row exists.
     ///
-    /// If no projection was specified via `.select(...)`, automatically projects a constant `1`
-    /// and applies `LIMIT 1` (when no `LIMIT`/`OFFSET` is already set).
+    /// Replaces simple projections with `1` and clamps `LIMIT 1` (preserving explicit `LIMIT 0`
+    /// and compound/ordering semantics).
     ///
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
-    pub async fn exists(mut self) -> Result<bool, DbError> {
-        if self.query.items.is_empty() {
-            self.query = self.query.select_expr(1_i64);
-        }
-        if self.query.limit.is_none() && self.query.offset.is_none() {
-            self.query = self.query.limit(1);
-        }
-        Ok(self.first().await?.is_some())
+    pub async fn exists(self) -> Result<bool, DbError> {
+        let (sql, options) = self
+            .config
+            .build_exists(self.target.dialect(), &self.query)?;
+        Ok(self.target.first(&sql, options).await?.is_some())
     }
 
     /// Runs `SELECT COUNT(*)` for this filtered table and returns the count as `i64`.
     ///
     /// Fails closed with [`ErrorKind::InvalidArgument`] if an explicit projection, `DISTINCT`,
-    /// `GROUP BY`, `ORDER BY`, `LIMIT`, `OFFSET`, or set operation was already configured (in
-    /// those cases, build the exact query with `.select(count_all())` or a subquery).
+    /// `GROUP BY`, `HAVING`, CTEs, row locking, `ORDER BY`, `LIMIT`, `OFFSET`, or set operation
+    /// was already configured (in those cases, build the exact query with `.select(count_all())`
+    /// or a subquery).
     ///
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`], rendering, decode, or provider errors.
     pub async fn count(mut self) -> Result<i64, DbError> {
+        if !self.query.overrides.is_empty() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
         if !self.query.items.is_empty()
             || self.query.distinct
+            || !self.query.ctes.is_empty()
             || !self.query.group_by.is_empty()
+            || self.query.having.is_some()
             || !self.query.order_by.is_empty()
             || !self.query.set_ops.is_empty()
             || self.query.limit.is_some()
             || self.query.offset.is_some()
+            || self.query.lock.is_some()
         {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }

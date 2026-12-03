@@ -150,7 +150,8 @@ async fn raw_client(address: SocketAddr, password: &str) -> Client {
         username: "default".to_owned(),
         password: password.to_owned(),
         default_database: "default".to_owned(),
-        ..ClientOptions::default()
+        tcp_nodelay: true,
+        settings: klickhouse::IndexMap::default(),
     };
     Client::connect(address, options)
         .await
@@ -1023,7 +1024,8 @@ async fn synchronous_insert_overrides_server_defaults(port: u16, target: SocketA
             username: "neotales_async_test".into(),
             password: password.clone(),
             default_database: "default".into(),
-            ..ClientOptions::default()
+            tcp_nodelay: true,
+            settings: klickhouse::IndexMap::default(),
         },
     )
     .await

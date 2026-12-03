@@ -276,6 +276,7 @@ impl ManagedConnection for MySqlManagedConn {
 #[derive(Clone)]
 struct MySqlManager {
     wire_config: WireConfig,
+    tls_connector: Option<neotales_mysql_wire::TlsConnector>,
 }
 
 impl ConnectionManager for MySqlManager {
@@ -283,7 +284,9 @@ impl ConnectionManager for MySqlManager {
 
     fn connect(&self) -> DbFuture<'_, Self::Conn> {
         Box::pin(async move {
-            let wire = WireConn::connect(&self.wire_config).await?;
+            let wire =
+                WireConn::connect_with_connector(&self.wire_config, self.tls_connector.as_ref())
+                    .await?;
             Ok(MySqlManagedConn {
                 wire,
                 decode_policy: self.wire_config.decode_policy,
@@ -329,7 +332,17 @@ impl MySqlPoolProvider {
         dialect: Dialect,
     ) -> Result<Self, DbError> {
         let (wire_config, pool_config) = config.into_wire_and_pool_config()?;
-        let pool = AsyncPool::new(MySqlManager { wire_config }, pool_config)?;
+        let tls_cfg = wire_config.clone();
+        let tls_connector = tokio::task::spawn_blocking(move || tls_cfg.build_tls_connector())
+            .await
+            .map_err(|_| DbError::new(ErrorKind::Connection))??;
+        let pool = AsyncPool::new(
+            MySqlManager {
+                wire_config,
+                tls_connector,
+            },
+            pool_config,
+        )?;
         // Eagerly establish one physical connection so bad credentials or TLS fail at connect().
         let lease = match pool.acquire().await {
             Ok(lease) => lease,

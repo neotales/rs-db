@@ -330,7 +330,8 @@ impl<'a> Transaction<'a> {
 
     async fn _savepoint(&mut self, name: Option<String>) -> Result<Transaction<'_>, Error> {
         let depth = self.savepoint.as_ref().map_or(0, |sp| sp.depth) + 1;
-        let name = name.unwrap_or_else(|| format!("sp_{depth}"));
+        let raw_name = name.unwrap_or_else(|| format!("sp_{depth}"));
+        let name = validate_and_quote_savepoint(&raw_name)?;
         let query = format!("SAVEPOINT {name}");
         self.batch_execute(&query).await?;
 
@@ -344,5 +345,39 @@ impl<'a> Transaction<'a> {
     /// Returns a reference to the underlying `Client`.
     pub fn client(&self) -> &Client {
         self.client
+    }
+}
+
+fn validate_and_quote_savepoint(name: &str) -> Result<String, Error> {
+    if name.is_empty() || name.len() > 63 || name.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(Error::config("invalid savepoint name".into()));
+    }
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for ch in name.chars() {
+        if ch == '"' {
+            quoted.push('"');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_and_quote_savepoint;
+
+    #[test]
+    fn savepoint_name_validation_and_quoting() {
+        assert_eq!(validate_and_quote_savepoint("sp_1").unwrap(), "\"sp_1\"");
+        assert_eq!(
+            validate_and_quote_savepoint("a\"b; DROP").unwrap(),
+            "\"a\"\"b; DROP\""
+        );
+        assert!(validate_and_quote_savepoint("").is_err());
+        assert!(validate_and_quote_savepoint(&"a".repeat(64)).is_err());
+        assert!(validate_and_quote_savepoint("a\0b").is_err());
+        assert!(validate_and_quote_savepoint("a\nb").is_err());
     }
 }

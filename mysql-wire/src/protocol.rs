@@ -3,6 +3,7 @@
 use std::{
     fmt, io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -115,6 +116,18 @@ impl WireConfig {
             validate_loopback_host(&self.host)?;
         }
         Ok(())
+    }
+
+    /// Builds the optional TLS connector once so callers/pools can cache it across connections.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Connection`] on invalid TLS roots.
+    pub fn build_tls_connector(&self) -> Result<Option<TlsConnector>, DbError> {
+        match &self.tls {
+            TlsMode::VerifyFull(roots) => TlsConnector::new(roots).map(Some).map_err(DbError::from),
+            TlsMode::InsecureEncrypted => TlsConnector::insecure().map(Some).map_err(DbError::from),
+            TlsMode::PlaintextLoopbackOnly | TlsMode::Plaintext => Ok(None),
+        }
     }
 }
 
@@ -251,14 +264,31 @@ impl WireConn {
     /// when `connect_timeout` elapses, [`ErrorKind::Unsupported`] for incompatible server auth
     /// requirements, or [`ErrorKind::Connection`] on transport/handshake failure.
     pub async fn connect(config: &WireConfig) -> Result<Self, DbError> {
+        Self::connect_with_connector(config, None).await
+    }
+
+    /// Connects to the server using an optional pre-built [`TlsConnector`], performs TLS
+    /// negotiation (if configured), and authenticates.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] for invalid configuration, [`ErrorKind::Timeout`]
+    /// when `connect_timeout` elapses, [`ErrorKind::Unsupported`] for incompatible server auth
+    /// requirements, or [`ErrorKind::Connection`] on transport/handshake failure.
+    pub async fn connect_with_connector(
+        config: &WireConfig,
+        connector: Option<&TlsConnector>,
+    ) -> Result<Self, DbError> {
         config.validate()?;
         let deadline = config.connect_timeout;
-        timeout(deadline, Self::connect_inner(config))
+        timeout(deadline, Self::connect_inner(config, connector))
             .await
             .map_err(|_| DbError::new(ErrorKind::Timeout))?
     }
 
-    async fn connect_inner(config: &WireConfig) -> Result<Self, DbError> {
+    async fn connect_inner(
+        config: &WireConfig,
+        cached_connector: Option<&TlsConnector>,
+    ) -> Result<Self, DbError> {
         let tcp = TcpStream::connect((config.host.as_str(), config.port))
             .await
             .map_err(|err| {
@@ -291,10 +321,9 @@ impl WireConn {
             client_caps |= CLIENT_DEPRECATE_EOF;
         }
 
-        let connector = match &config.tls {
-            TlsMode::VerifyFull(roots) => Some(TlsConnector::new(roots).map_err(DbError::from)?),
-            TlsMode::InsecureEncrypted => Some(TlsConnector::insecure().map_err(DbError::from)?),
-            TlsMode::PlaintextLoopbackOnly | TlsMode::Plaintext => None,
+        let connector = match cached_connector {
+            Some(cached) => Some(cached.clone()),
+            None => config.build_tls_connector()?,
         };
 
         if let Some(connector) = connector {
@@ -599,7 +628,7 @@ impl WireConn {
             };
             match pkt.first() {
                 Some(&0x00) => {
-                    let ok = parse_ok_packet(&pkt)?;
+                    let ok = parse_ok_packet(&pkt).inspect_err(|_| self.broken = true)?;
                     self.server_status = ok.status_flags;
                     total_affected = total_affected.saturating_add(ok.affected_rows);
                     if (ok.status_flags & SERVER_MORE_RESULTS_EXISTS) == 0 {
@@ -607,13 +636,15 @@ impl WireConn {
                     }
                 }
                 Some(&0xFF) => {
-                    return Err(parse_err_packet(&pkt)?.into_write_error());
+                    return Err(parse_err_packet(&pkt)
+                        .inspect_err(|_| self.broken = true)?
+                        .into_write_error());
                 }
                 Some(_) => {
-                    let mut cur = Cursor::new(&pkt);
-                    let col_count = usize::try_from(cur.read_lenenc_int()?)
-                        .map_err(|_| DbError::new(ErrorKind::Overflow))?;
-                    let _cols = self.read_column_defs(col_count, &mut seq).await?;
+                    let col_count = self.parse_col_count(&pkt)?;
+                    let _cols = self
+                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq)
+                        .await?;
                     let status = self.drain_rows(&mut seq).await?;
                     self.server_status = status;
                     if (status & SERVER_MORE_RESULTS_EXISTS) == 0 {
@@ -648,8 +679,14 @@ impl WireConn {
             .bytes()
             .saturating_add(64 * 1024)
             .min(MAX_TOTAL_PACKET_BYTES);
-        self.collect_result_sets(&mut seq, false, &mut collector, max_row_bytes)
-            .await?;
+        self.collect_result_sets(
+            &mut seq,
+            false,
+            &mut collector,
+            max_row_bytes,
+            limit.max_columns(),
+        )
+        .await?;
         Ok(collector.into_sets())
     }
 
@@ -713,23 +750,14 @@ impl WireConn {
             }
         };
         if pkt.first() == Some(&0xFF) {
-            return Err(parse_err_packet(&pkt)?.into_write_error());
+            return Err(parse_err_packet(&pkt)
+                .inspect_err(|_| self.broken = true)?
+                .into_write_error());
         }
-        let mut cur = Cursor::new(&pkt);
-        let status = cur.read_u8()?;
-        if status != 0x00 {
-            self.broken = true;
-            return Err(DbError::new(ErrorKind::Connection));
-        }
-        let stmt_id = cur.read_u32_le()?;
-        let num_columns = cur.read_u16_le()?;
-        let num_params = cur.read_u16_le()?;
-        let _reserved = cur.read_u8()?;
-        let _warnings = if cur.remaining() >= 2 {
-            cur.read_u16_le()?
-        } else {
-            0
-        };
+        let (stmt_id, num_columns, num_params) =
+            Self::parse_prepare_ok(&pkt).inspect_err(|_| {
+                self.broken = true;
+            })?;
 
         if num_params > 0 {
             self.skip_prepare_defs(usize::from(num_params), &mut seq)
@@ -800,7 +828,7 @@ impl WireConn {
             };
             match pkt.first() {
                 Some(&0x00) => {
-                    let ok = parse_ok_packet(&pkt)?;
+                    let ok = parse_ok_packet(&pkt).inspect_err(|_| self.broken = true)?;
                     self.server_status = ok.status_flags;
                     total_affected = total_affected.saturating_add(ok.affected_rows);
                     if (ok.status_flags & SERVER_MORE_RESULTS_EXISTS) == 0 {
@@ -808,13 +836,15 @@ impl WireConn {
                     }
                 }
                 Some(&0xFF) => {
-                    return Err(parse_err_packet(&pkt)?.into_write_error());
+                    return Err(parse_err_packet(&pkt)
+                        .inspect_err(|_| self.broken = true)?
+                        .into_write_error());
                 }
                 Some(_) => {
-                    let mut cur = Cursor::new(&pkt);
-                    let col_count = usize::try_from(cur.read_lenenc_int()?)
-                        .map_err(|_| DbError::new(ErrorKind::Overflow))?;
-                    let _cols = self.read_column_defs(col_count, &mut seq).await?;
+                    let col_count = self.parse_col_count(&pkt)?;
+                    let _cols = self
+                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq)
+                        .await?;
                     let status = self.drain_rows(&mut seq).await?;
                     self.server_status = status;
                     if (status & SERVER_MORE_RESULTS_EXISTS) == 0 {
@@ -846,17 +876,50 @@ impl WireConn {
             .bytes()
             .saturating_add(64 * 1024)
             .min(MAX_TOTAL_PACKET_BYTES);
-        self.collect_result_sets(&mut seq, true, &mut collector, max_row_bytes)
-            .await?;
+        self.collect_result_sets(
+            &mut seq,
+            true,
+            &mut collector,
+            max_row_bytes,
+            limit.max_columns(),
+        )
+        .await?;
         Ok(collector.into_sets())
     }
 
+    fn parse_prepare_ok(pkt: &[u8]) -> Result<(u32, u16, u16), DbError> {
+        let mut cur = Cursor::new(pkt);
+        let status = cur.read_u8()?;
+        if status != 0x00 {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        let stmt_id = cur.read_u32_le()?;
+        let num_columns = cur.read_u16_le()?;
+        let num_params = cur.read_u16_le()?;
+        let _reserved = cur.read_u8()?;
+        if cur.remaining() >= 2 {
+            let _warnings = cur.read_u16_le()?;
+        }
+        Ok((stmt_id, num_columns, num_params))
+    }
+
+    fn parse_col_count(&mut self, pkt: &[u8]) -> Result<usize, DbError> {
+        let mut cur = Cursor::new(pkt);
+        let raw = cur.read_lenenc_int().inspect_err(|_| self.broken = true)?;
+        usize::try_from(raw).map_err(|_| {
+            self.broken = true;
+            DbError::new(ErrorKind::Overflow)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn collect_result_sets(
         &mut self,
         seq: &mut u8,
         binary: bool,
         collector: &mut BoundedRowCollector,
         max_row_packet_bytes: usize,
+        max_columns: usize,
     ) -> Result<(), DbError> {
         let mut deferred_error: Option<DbError> = None;
         loop {
@@ -871,7 +934,7 @@ impl WireConn {
             };
             match pkt.first() {
                 Some(&0x00) => {
-                    let ok = parse_ok_packet(&pkt)?;
+                    let ok = parse_ok_packet(&pkt).inspect_err(|_| self.broken = true)?;
                     self.server_status = ok.status_flags;
                     if (ok.status_flags & SERVER_MORE_RESULTS_EXISTS) == 0 {
                         return match deferred_error {
@@ -881,16 +944,24 @@ impl WireConn {
                     }
                 }
                 Some(&0xFF) => {
-                    return Err(parse_err_packet(&pkt)?.into_write_error());
+                    return Err(parse_err_packet(&pkt)
+                        .inspect_err(|_| self.broken = true)?
+                        .into_write_error());
                 }
                 Some(_) => {
-                    let mut cur = Cursor::new(&pkt);
-                    let col_count = usize::try_from(cur.read_lenenc_int()?)
-                        .map_err(|_| DbError::new(ErrorKind::Overflow))?;
-                    let cols = self.read_column_defs(col_count, seq).await?;
+                    let col_count = self.parse_col_count(&pkt)?;
+                    let cols = self.read_column_defs(col_count, max_columns, seq).await?;
+                    let shared_names: Arc<[Arc<str>]> = cols
+                        .iter()
+                        .map(|col| Arc::<str>::from(col.name.as_str()))
+                        .collect();
                     if deferred_error.is_none()
                         && let Err(err) = collector.begin_set()
                     {
+                        if err.kind() == ErrorKind::Overflow {
+                            self.broken = true;
+                            return Err(err);
+                        }
                         deferred_error = Some(err);
                     }
                     let status = loop {
@@ -905,24 +976,41 @@ impl WireConn {
                                 }
                             };
                         if row_pkt.first() == Some(&0xFF) {
-                            return Err(parse_err_packet(&row_pkt)?.into_write_error());
+                            return Err(parse_err_packet(&row_pkt)
+                                .inspect_err(|_| self.broken = true)?
+                                .into_write_error());
                         }
                         if is_resultset_end(&row_pkt) {
-                            break self.extract_end_status(&row_pkt)?;
+                            break self
+                                .extract_end_status(&row_pkt)
+                                .inspect_err(|_| self.broken = true)?;
                         }
                         if deferred_error.is_none() {
                             let decoded = if binary {
-                                decode_binary_row(&row_pkt, &cols, self.decode_policy)
+                                decode_binary_row(
+                                    &row_pkt,
+                                    &cols,
+                                    &shared_names,
+                                    self.decode_policy,
+                                )
                             } else {
-                                decode_text_row(&row_pkt, &cols, self.decode_policy)
+                                decode_text_row(&row_pkt, &cols, &shared_names, self.decode_policy)
                             };
                             match decoded {
                                 Ok(row) => {
                                     if let Err(err) = collector.push_row(row) {
+                                        if err.kind() == ErrorKind::Overflow {
+                                            self.broken = true;
+                                            return Err(err);
+                                        }
                                         deferred_error = Some(err);
                                     }
                                 }
                                 Err(err) => {
+                                    if err.kind() == ErrorKind::Overflow {
+                                        self.broken = true;
+                                        return Err(err);
+                                    }
                                     deferred_error = Some(err);
                                 }
                             }
@@ -947,9 +1035,10 @@ impl WireConn {
     async fn read_column_defs(
         &mut self,
         col_count: usize,
+        max_columns: usize,
         seq: &mut u8,
     ) -> Result<Vec<ColumnDef>, DbError> {
-        if col_count > MAX_RESULT_COLUMNS {
+        if col_count > max_columns.min(MAX_RESULT_COLUMNS) {
             self.broken = true;
             return Err(DbError::new(ErrorKind::Overflow));
         }
@@ -964,7 +1053,7 @@ impl WireConn {
                     return Err(err);
                 }
             };
-            cols.push(ColumnDef::parse(&pkt)?);
+            cols.push(ColumnDef::parse(&pkt).inspect_err(|_| self.broken = true)?);
         }
         if !self.deprecate_eof {
             match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await {
@@ -989,10 +1078,14 @@ impl WireConn {
                 }
             };
             if pkt.first() == Some(&0xFF) {
-                return Err(parse_err_packet(&pkt)?.into_write_error());
+                return Err(parse_err_packet(&pkt)
+                    .inspect_err(|_| self.broken = true)?
+                    .into_write_error());
             }
             if is_resultset_end(&pkt) {
-                return self.extract_end_status(&pkt);
+                return self
+                    .extract_end_status(&pkt)
+                    .inspect_err(|_| self.broken = true);
             }
         }
     }

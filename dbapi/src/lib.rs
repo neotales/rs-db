@@ -201,11 +201,11 @@ impl Value {
             Self::F64(value) if !value.is_finite() => {
                 Err(DbError::invalid(InvalidArgumentReason::NonFiniteFloat))
             }
-            Self::Date(days) if wire::format_unix_date(*days).is_none() => {
+            Self::Date(days) if !wire::is_valid_unix_days(*days) => {
                 Err(DbError::new(ErrorKind::InvalidArgument))
             }
             Self::Timestamp(micros) | Self::TimestampTz(micros)
-                if wire::format_unix_timestamp(*micros).is_none() =>
+                if !wire::is_valid_unix_micros(*micros) =>
             {
                 Err(DbError::new(ErrorKind::InvalidArgument))
             }
@@ -627,7 +627,7 @@ impl Dialect {
         match self {
             Self::Sqlite | Self::LibSql => Some(32_766),
             Self::Postgres | Self::MySql | Self::MariaDb => Some(65_535),
-            Self::Mssql => Some(2_100),
+            Self::Mssql => Some(2_098),
             Self::D1 => Some(100),
             Self::ClickHouse => None,
         }
@@ -1800,6 +1800,16 @@ pub trait FromRow: Sized {
     /// Returns [`ErrorKind::Decode`], [`ErrorKind::Missing`], [`ErrorKind::Null`],
     /// [`ErrorKind::WrongType`], or [`ErrorKind::Overflow`].
     fn from_row(row: &Row) -> Result<Self, DbError>;
+
+    /// Decodes a batch of rows into `Vec<Self>`.
+    ///
+    /// Derived named-struct implementations cache column ordinals across rows sharing a schema.
+    ///
+    /// # Errors
+    /// Returns the first [`FromRow`] decode error encountered.
+    fn from_rows(rows: &[Row]) -> Result<Vec<Self>, DbError> {
+        rows.iter().map(Self::from_row).collect()
+    }
 }
 
 macro_rules! impl_from_row_tuple {
@@ -1921,12 +1931,12 @@ impl Row {
         T::from_row(self)
     }
 
-    /// Decodes every row in `rows` into `Vec<T>` via [`FromRow`].
+    /// Decodes every row in `rows` into `Vec<T>` via [`FromRow::from_rows`].
     ///
     /// # Errors
     /// Returns the first [`FromRow`] decode error encountered.
     pub fn decode_all<T: FromRow>(rows: &[Self]) -> Result<Vec<T>, DbError> {
-        rows.iter().map(Self::decode).collect()
+        T::from_rows(rows)
     }
 
     /// Returns a cell by zero-based ordinal, distinguishing missing columns and null values.
@@ -1981,23 +1991,39 @@ impl Row {
             .get(ordinal)
             .ok_or_else(|| DbError::new(ErrorKind::Missing))
     }
-    /// Returns a borrowed cell by exact name, rejecting missing or duplicate names.
+    /// Returns an opaque identifier for this row's column-name schema allocation.
+    ///
+    /// Rows produced from the same result set via [`Row::from_shared`] share the same `schema_id`
+    /// while live in memory, enabling schema-cached column ordinal resolution across a slice.
+    #[must_use]
+    pub fn schema_id(&self) -> usize {
+        Arc::as_ptr(&self.names).cast::<()>().addr()
+    }
+    /// Resolves a unique zero-based column ordinal by exact name, rejecting missing or duplicates.
     ///
     /// # Errors
     /// Returns `Missing` or `Ambiguous`.
-    pub fn value_ref(&self, name: &str) -> Result<&Value, DbError> {
+    pub fn resolve_ordinal(&self, name: &str) -> Result<usize, DbError> {
         let mut found = self
             .names
             .iter()
-            .zip(&self.values)
-            .filter(|(column, _)| column.as_ref() == name);
-        let (_, value) = found
+            .enumerate()
+            .filter(|(_, column)| column.as_ref() == name);
+        let (ordinal, _) = found
             .next()
             .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
         if found.next().is_some() {
             return Err(DbError::new(ErrorKind::Ambiguous));
         }
-        Ok(value)
+        Ok(ordinal)
+    }
+    /// Returns a borrowed cell by exact name, rejecting missing or duplicate names.
+    ///
+    /// # Errors
+    /// Returns `Missing` or `Ambiguous`.
+    pub fn value_ref(&self, name: &str) -> Result<&Value, DbError> {
+        let ordinal = self.resolve_ordinal(name)?;
+        self.value_ref_at(ordinal)
     }
     /// Returns the row's portable byte cost: column-name UTF-8 bytes plus value payload bytes.
     ///
@@ -2879,13 +2905,13 @@ impl Default for QueryRunnerConfig {
 }
 
 impl QueryRunnerConfig {
-    pub(crate) fn build(
+    fn build_parts(
         self,
         dialect: Option<Dialect>,
-        query: &dyn query::Query,
+        render: impl FnOnce(Dialect) -> Result<query::BuiltQuery, DbError>,
     ) -> Result<(String, QueryOptions), DbError> {
         let dialect = dialect.ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
-        let (sql, mut options) = query.render(dialect)?.into_sql_and_options();
+        let (sql, mut options) = render(dialect)?.into_sql_and_options();
         options.timeout = self.timeout;
         options.replay_safety = self.replay_safety;
         options.telemetry = self.telemetry;
@@ -2894,6 +2920,22 @@ impl QueryRunnerConfig {
             options.limit = LimitSetting::Set(limit);
         }
         Ok((sql, options))
+    }
+
+    pub(crate) fn build(
+        self,
+        dialect: Option<Dialect>,
+        query: &dyn query::Query,
+    ) -> Result<(String, QueryOptions), DbError> {
+        self.build_parts(dialect, |d| query.render(d))
+    }
+
+    pub(crate) fn build_exists(
+        self,
+        dialect: Option<Dialect>,
+        query: &dyn query::Query,
+    ) -> Result<(String, QueryOptions), DbError> {
+        self.build_parts(dialect, |d| query.render_exists_with(query::dialect_for(d)))
     }
 }
 
@@ -3032,8 +3074,7 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
     pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
-        let rows = self.all().await?;
-        rows.iter().map(Row::decode::<T>).collect()
+        Row::decode_all(&self.all().await?)
     }
 
     /// Renders, fetches at most the first row, and decodes it as `T`.
@@ -3060,7 +3101,8 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn exists(self) -> Result<bool, DbError> {
-        Ok(self.first().await?.is_some())
+        let (sql, options) = self.config.build_exists(self.pool.dialect(), self.query)?;
+        Ok(self.pool.fetch_first_async(&sql, options).await?.is_some())
     }
 }
 
@@ -3243,8 +3285,7 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
     pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
-        let rows = self.all().await?;
-        rows.iter().map(Row::decode::<T>).collect()
+        Row::decode_all(&self.all().await?)
     }
 
     /// Renders, fetches at most the first row, and decodes it as `T`.
@@ -3271,7 +3312,14 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn exists(self) -> Result<bool, DbError> {
-        Ok(self.first().await?.is_some())
+        let (sql, options) = self
+            .config
+            .build_exists(self.session.dialect(), self.query)?;
+        Ok(self
+            .session
+            .fetch_first_async(&sql, options)
+            .await?
+            .is_some())
     }
 }
 
@@ -3459,8 +3507,7 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, decode, or provider errors.
     pub async fn all_as<T: FromRow>(self) -> Result<Vec<T>, DbError> {
-        let rows = self.all().await?;
-        rows.iter().map(Row::decode::<T>).collect()
+        Row::decode_all(&self.all().await?)
     }
 
     /// Renders, fetches at most the first row, and decodes it as `T`.
@@ -3487,7 +3534,8 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn exists(self) -> Result<bool, DbError> {
-        Ok(self.first().await?.is_some())
+        let (sql, options) = self.config.build_exists(self.tx.dialect(), self.query)?;
+        Ok(self.tx.fetch_first_async(&sql, options).await?.is_some())
     }
 }
 

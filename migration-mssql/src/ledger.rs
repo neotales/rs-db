@@ -3,7 +3,7 @@ use crate::{
     text,
 };
 use neotales_dbapi::{Parameter, QueryOptions, Transaction};
-use neotales_migration::{Applied, Migration};
+use neotales_migration::{Applied, Migration, PersistedHistory};
 use sha2::{Digest, Sha256};
 
 // Explicit ownership/format declarations. They are integrity markers, not
@@ -78,6 +78,50 @@ impl<'a> Ledger<'a> {
             .await
             .map_err(Error::Database)?;
         self.verify_tables(transaction).await
+    }
+
+    pub(super) async fn inspect_persisted(
+        &self,
+        transaction: &mut (dyn Transaction<'_> + '_),
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        let history = object_id(transaction, self.schema, self.table).await?;
+        let modules = object_id(transaction, self.schema, &self.modules).await?;
+        match (history, modules) {
+            (None, None) => return Ok(None),
+            (Some(_), Some(_)) => {}
+            _ => return Err(Error::History(HistoryReason::PartialLedger)),
+        }
+        if !is_user_table(transaction, self.schema, self.table).await?
+            || !is_user_table(transaction, self.schema, &self.modules).await?
+        {
+            return Err(Error::History(HistoryReason::IncompatibleLedger));
+        }
+        self.verify_tables(transaction).await?;
+        self.verify_history(transaction).await?;
+        let rows = transaction
+            .fetch_all_async(
+                &format!(
+                    "SELECT fingerprint, applied_count FROM {} WHERE module = @P1",
+                    self.modules_sql
+                ),
+                QueryOptions::new().bind(text(module)).limit(limit(1, 4096)),
+            )
+            .await
+            .map_err(Error::Database)?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let binding_fingerprint: String = row.get("fingerprint").map_err(Error::Database)?;
+        let count: i64 = row.get("applied_count").map_err(Error::Database)?;
+        let applied = self
+            .read_applied(transaction, module, count, usize::MAX)
+            .await?;
+        Ok(Some(PersistedHistory {
+            applied,
+            binding_fingerprint,
+            barrier: None,
+        }))
     }
 
     pub(super) async fn verify_tables(

@@ -870,6 +870,31 @@ const DURABLE_SYNCHRONOUS: i64 = 2;
 const DURABILITY_SQL: &str = "SELECT (SELECT journal_mode FROM pragma_journal_mode) AS journal_mode, (SELECT synchronous FROM pragma_synchronous) AS synchronous, (SELECT file FROM pragma_database_list WHERE name = 'main') AS main_file";
 
 fn run_ping(connection: &Connection, config: &WorkerConfig, durable: bool) -> Result<(), DbError> {
+    if !connection.is_autocommit() {
+        return Err(DbError::new(ErrorKind::Connection));
+    }
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .map_err(|_| DbError::new(ErrorKind::Connection))?;
+    {
+        let mut stmt = connection
+            .prepare("SELECT name FROM pragma_database_list")
+            .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| DbError::new(ErrorKind::Connection))?
+        {
+            let name: String = row
+                .get(0)
+                .map_err(|_| DbError::new(ErrorKind::Connection))?;
+            if name != "main" && name != "temp" {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+        }
+    }
     if durable {
         verify_durable(connection, &config.durability)?;
     }
@@ -945,6 +970,13 @@ fn run_fetch(
             .columns()
             .map(|column| (column.name().to_owned(), null_type(column.decl_type())))
             .collect();
+        if columns.len() > limit.max_columns() {
+            return Err(DbError::new(ErrorKind::Overflow));
+        }
+        let shared_names: Arc<[Arc<str>]> = columns
+            .iter()
+            .map(|(name, _)| Arc::<str>::from(name.as_str()))
+            .collect();
         let column_name_bytes = columns
             .iter()
             .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
@@ -960,6 +992,7 @@ fn run_fetch(
             result.push(materialize_row(
                 row,
                 &columns,
+                &shared_names,
                 column_name_bytes,
                 &mut bytes,
                 limit.bytes(),
@@ -1059,27 +1092,37 @@ fn checked_row_bytes<'row>(
 fn materialize_row(
     row: &rusqlite::Row<'_>,
     columns: &[(String, DbType)],
+    shared_names: &Arc<[Arc<str>]>,
     names_bytes: usize,
     total_bytes: &mut usize,
     byte_limit: usize,
     mut decode: impl FnMut(ValueRef<'_>, DbType) -> Result<Value, DbError>,
 ) -> Result<Row, DbError> {
-    *total_bytes = checked_row_bytes(
-        *total_bytes,
+    let prev_bytes = *total_bytes;
+    checked_row_bytes(
+        prev_bytes,
         names_bytes,
         (0..columns.len())
             .map(|index| row.get_ref(index).map_err(|error| map_sqlite_error(&error))),
         byte_limit,
     )?;
 
-    let mut cells = Vec::with_capacity(columns.len());
-    for (index, (name, declared)) in columns.iter().enumerate() {
+    let mut values = Vec::with_capacity(columns.len());
+    for (index, (_, declared)) in columns.iter().enumerate() {
         let raw = row
             .get_ref(index)
             .map_err(|error| map_sqlite_error(&error))?;
-        cells.push((name.clone(), decode(raw, *declared)?));
+        values.push(decode(raw, *declared)?);
     }
-    Row::new(cells)
+    let materialized = Row::from_shared(Arc::clone(shared_names), values)?;
+    let actual_total = prev_bytes
+        .checked_add(materialized.encoded_bytes()?)
+        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+    if actual_total > byte_limit {
+        return Err(DbError::new(ErrorKind::Overflow));
+    }
+    *total_bytes = actual_total;
+    Ok(materialized)
 }
 
 fn run_begin(
@@ -1268,9 +1311,12 @@ mod tests {
         let row = rows.next().expect("step succeeds").expect("one row");
         let mut decoder_calls = 0usize;
         let mut total_bytes = 0;
+        let shared_names: std::sync::Arc<[std::sync::Arc<str>]> =
+            [std::sync::Arc::from("payload")].into();
         let error = materialize_row(
             row,
             &columns,
+            &shared_names,
             "payload".len(),
             &mut total_bytes,
             64,

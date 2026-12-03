@@ -6,6 +6,30 @@ use crate::{DbError, ErrorKind};
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
+/// Minimum proleptic Gregorian date (`0001-01-01`) as days since `1970-01-01`.
+pub const MIN_UNIX_DAYS: i32 = -719_162;
+
+/// Maximum proleptic Gregorian date (`9999-12-31`) as days since `1970-01-01`.
+pub const MAX_UNIX_DAYS: i32 = 2_932_896;
+
+/// Minimum timestamp (`0001-01-01T00:00:00.000000`) as microseconds since Unix epoch.
+pub const MIN_UNIX_MICROS: i64 = (MIN_UNIX_DAYS as i64) * MICROS_PER_DAY;
+
+/// Maximum timestamp (`9999-12-31T23:59:59.999999`) as microseconds since Unix epoch.
+pub const MAX_UNIX_MICROS: i64 = (MAX_UNIX_DAYS as i64) * MICROS_PER_DAY + (MICROS_PER_DAY - 1);
+
+/// Returns `true` when `unix_days` falls within Gregorian `0001-01-01..=9999-12-31`.
+#[must_use]
+pub const fn is_valid_unix_days(unix_days: i32) -> bool {
+    unix_days >= MIN_UNIX_DAYS && unix_days <= MAX_UNIX_DAYS
+}
+
+/// Returns `true` when `micros` falls within Gregorian years `1..=9999`.
+#[must_use]
+pub const fn is_valid_unix_micros(micros: i64) -> bool {
+    micros >= MIN_UNIX_MICROS && micros <= MAX_UNIX_MICROS
+}
+
 /// Days between `1970-01-01` and PostgreSQL's `2000-01-01` epoch.
 pub const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
 
@@ -389,7 +413,8 @@ pub fn parse_iso_timestamptz(input: &str) -> Option<i64> {
         return None;
     }
     let offset_micros = sign * (hours * 3600 + mins * 60) * 1_000_000;
-    base_micros.checked_sub(offset_micros)
+    let utc = base_micros.checked_sub(offset_micros)?;
+    is_valid_unix_micros(utc).then_some(utc)
 }
 
 fn parse_timestamp_prefix(input: &str) -> Option<(i64, &str)> {
@@ -541,19 +566,70 @@ pub fn validate_decimal_str(input: &str) -> bool {
     idx == b.len()
 }
 
-/// Validates strict RFC 8259 JSON syntax with bounded nesting depth (128 levels) and no trailing junk.
+/// Maximum payload byte length accepted by [`validate_json_str`] (64 MiB).
+pub const MAX_JSON_VALIDATE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum container nesting depth accepted by [`validate_json_str`].
+pub const MAX_JSON_DEPTH: usize = 128;
+
+#[derive(Clone, Copy)]
+enum JsonContainer {
+    Array,
+    Object,
+}
+
+/// Validates strict RFC 8259 JSON syntax with bounded size (64 MiB), bounded nesting depth
+/// (128 levels), iterative explicit-stack parsing, and no trailing junk.
 #[must_use]
 pub fn validate_json_str(input: &str) -> bool {
+    if input.len() > MAX_JSON_VALIDATE_BYTES {
+        return false;
+    }
     let mut parser = JsonValidator {
         bytes: input.as_bytes(),
         pos: 0,
     };
-    parser.skip_ws();
-    if !parser.parse_value(0) {
-        return false;
+    let mut stack: Vec<JsonContainer> = Vec::new();
+    let mut expecting_value = true;
+
+    loop {
+        if expecting_value {
+            if !parser.step_value(&mut stack, &mut expecting_value) {
+                return false;
+            }
+        } else {
+            parser.skip_ws();
+            match stack.last().copied() {
+                None => return parser.pos == parser.bytes.len(),
+                Some(JsonContainer::Array) => match parser.peek() {
+                    Some(b',') => {
+                        parser.pos += 1;
+                        expecting_value = true;
+                    }
+                    Some(b']') => {
+                        parser.pos += 1;
+                        stack.pop();
+                    }
+                    _ => return false,
+                },
+                Some(JsonContainer::Object) => match parser.peek() {
+                    Some(b',') => {
+                        parser.pos += 1;
+                        parser.skip_ws();
+                        if !parser.parse_object_key_colon() {
+                            return false;
+                        }
+                        expecting_value = true;
+                    }
+                    Some(b'}') => {
+                        parser.pos += 1;
+                        stack.pop();
+                    }
+                    _ => return false,
+                },
+            }
+        }
     }
-    parser.skip_ws();
-    parser.pos == parser.bytes.len()
 }
 
 struct JsonValidator<'a> {
@@ -574,24 +650,77 @@ impl JsonValidator<'_> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, depth: usize) -> bool {
-        if depth > 128 {
-            return false;
-        }
+    fn step_value(&mut self, stack: &mut Vec<JsonContainer>, expecting_value: &mut bool) -> bool {
         self.skip_ws();
         let Some(ch) = self.peek() else {
             return false;
         };
         match ch {
-            b'n' => self.consume(b"null"),
-            b't' => self.consume(b"true"),
-            b'f' => self.consume(b"false"),
-            b'"' => self.parse_string(),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_number(),
+            b'[' => {
+                self.pos += 1;
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return false;
+                }
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    *expecting_value = false;
+                } else {
+                    stack.push(JsonContainer::Array);
+                }
+                true
+            }
+            b'{' => {
+                self.pos += 1;
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return false;
+                }
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    *expecting_value = false;
+                } else {
+                    if !self.parse_object_key_colon() {
+                        return false;
+                    }
+                    stack.push(JsonContainer::Object);
+                }
+                true
+            }
+            b'n' => {
+                *expecting_value = false;
+                self.consume(b"null")
+            }
+            b't' => {
+                *expecting_value = false;
+                self.consume(b"true")
+            }
+            b'f' => {
+                *expecting_value = false;
+                self.consume(b"false")
+            }
+            b'"' => {
+                *expecting_value = false;
+                self.parse_string()
+            }
+            b'-' | b'0'..=b'9' => {
+                *expecting_value = false;
+                self.parse_number()
+            }
             _ => false,
         }
+    }
+
+    fn parse_object_key_colon(&mut self) -> bool {
+        if !self.parse_string() {
+            return false;
+        }
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return false;
+        }
+        self.pos += 1;
+        true
     }
 
     fn consume(&mut self, lit: &[u8]) -> bool {
@@ -682,61 +811,6 @@ impl JsonValidator<'_> {
             }
         }
         true
-    }
-
-    fn parse_array(&mut self, depth: usize) -> bool {
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return true;
-        }
-        loop {
-            if !self.parse_value(depth) {
-                return false;
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> bool {
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return true;
-        }
-        loop {
-            self.skip_ws();
-            if !self.parse_string() {
-                return false;
-            }
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return false;
-            }
-            self.pos += 1;
-            if !self.parse_value(depth) {
-                return false;
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
     }
 }
 
@@ -831,5 +905,46 @@ mod tests {
         assert!(validate_json_str(r#"{"a":[1,true,null,"x\n\u0041"]}"#));
         assert!(!validate_json_str("{bad}"));
         assert!(!validate_json_str("[1,2,]"));
+        assert!(!validate_json_str("{\"a\":1}{\"b\":2}"));
+
+        // Temporal bounds match exact proleptic Gregorian years 1..=9999.
+        assert_eq!(
+            civil_from_unix_days(i64::from(MIN_UNIX_DAYS)),
+            Some((1, 1, 1))
+        );
+        assert_eq!(
+            civil_from_unix_days(i64::from(MIN_UNIX_DAYS - 1)),
+            Some((0, 12, 31))
+        );
+        assert_eq!(
+            civil_from_unix_days(i64::from(MAX_UNIX_DAYS)),
+            Some((9999, 12, 31))
+        );
+        assert_eq!(
+            civil_from_unix_days(i64::from(MAX_UNIX_DAYS + 1)),
+            Some((10000, 1, 1))
+        );
+        assert!(is_valid_unix_days(MIN_UNIX_DAYS));
+        assert!(is_valid_unix_days(MAX_UNIX_DAYS));
+        assert!(!is_valid_unix_days(MIN_UNIX_DAYS - 1));
+        assert!(!is_valid_unix_days(MAX_UNIX_DAYS + 1));
+        assert!(is_valid_unix_micros(MIN_UNIX_MICROS));
+        assert!(is_valid_unix_micros(MAX_UNIX_MICROS));
+        assert!(!is_valid_unix_micros(MIN_UNIX_MICROS - 1));
+        assert!(!is_valid_unix_micros(MAX_UNIX_MICROS + 1));
+
+        // Post-offset timestamptz overflow outside 1..=9999 fails closed.
+        assert!(parse_iso_timestamptz("0001-01-01T00:00:00+01:00").is_none());
+        assert!(parse_iso_timestamptz("9999-12-31T23:59:59-01:00").is_none());
+        assert!(parse_iso_timestamptz("0001-01-01T01:00:00+01:00").is_some());
+
+        // Iterative JSON depth bound: 128 levels succeeds, 129 fails.
+        let depth_128 = format!("{}1{}", "[".repeat(128), "]".repeat(128));
+        assert!(validate_json_str(&depth_128));
+        let depth_129 = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+        assert!(!validate_json_str(&depth_129));
+        let obj_128 = format!("{}{}", "{\"k\":".repeat(127), "{}");
+        let obj_128 = format!("{obj_128}{}", "}".repeat(127));
+        assert!(validate_json_str(&obj_128));
     }
 }

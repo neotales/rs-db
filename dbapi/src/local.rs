@@ -716,7 +716,7 @@ async fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Ve
 }
 
 macro_rules! local_runner_decode_methods {
-    () => {
+    ($target:ident) => {
         /// Renders, fetches, and decodes the first column of the single required row as `V`.
         ///
         /// # Errors
@@ -758,7 +758,14 @@ macro_rules! local_runner_decode_methods {
         /// # Errors
         /// Returns rendering, unsupported-dialect, overflow, or provider errors.
         pub async fn exists(self) -> Result<bool, DbError> {
-            Ok(self.first().await?.is_some())
+            let (sql, options) = self
+                .config
+                .build_exists(self.$target.dialect(), self.query)?;
+            Ok(self
+                .$target
+                .fetch_first_async(&sql, options)
+                .await?
+                .is_some())
         }
     };
 }
@@ -836,7 +843,7 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
         self.pool.fetch_scalar_async(&sql, options).await
     }
 
-    local_runner_decode_methods!();
+    local_runner_decode_methods!(pool);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete local [`Pool`] types.
@@ -958,7 +965,7 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
         self.session.fetch_scalar_async(&sql, options).await
     }
 
-    local_runner_decode_methods!();
+    local_runner_decode_methods!(session);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete local [`Session`] types.
@@ -1079,7 +1086,7 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
         self.tx.fetch_scalar_async(&sql, options).await
     }
 
-    local_runner_decode_methods!();
+    local_runner_decode_methods!(tx);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.with_savepoint(...)` to concrete local [`Transaction`] types.

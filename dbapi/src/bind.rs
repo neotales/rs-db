@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::query::typed::SqlSegment;
 use crate::{DbError, DbType, Dialect, ErrorKind, InvalidArgumentReason, Parameter, Value};
 
 /// Caller-supplied parameters for portable SQL compilation.
@@ -107,8 +108,7 @@ pub fn compile(sql: &str, params: &Params<'_>, dialect: Dialect) -> Result<Compi
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
-        allow_semicolon: true,
-        allow_postgres_positional: false,
+        mode: CompileMode::Statement,
         paren_depth: None,
         start_index: 0,
     };
@@ -149,12 +149,64 @@ pub(crate) fn compile_raw_fragment(
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
-        allow_semicolon: false,
-        allow_postgres_positional: true,
+        mode: CompileMode::RawFragment,
         paren_depth: Some(0),
         start_index,
     };
     compiler.run()?;
+    compiler.finish()?;
+    Ok((compiler.out, compiler.parameters))
+}
+
+pub(crate) fn compile_sql_segments(
+    segments: &[SqlSegment],
+    dialect: Dialect,
+) -> Result<(String, Vec<Parameter>), DbError> {
+    let mut compiler = Compiler {
+        sql: "",
+        bytes: &[],
+        dialect,
+        params: Params::Positional(&[]),
+        out: String::new(),
+        parameters: Vec::new(),
+        named_indices: BTreeMap::new(),
+        used_names: BTreeSet::new(),
+        used_indices: BTreeSet::new(),
+        next_positional: 0,
+        has_code: false,
+        mode: CompileMode::SqlSegments,
+        paren_depth: Some(0),
+        start_index: 0,
+    };
+    for segment in segments {
+        match segment {
+            SqlSegment::Text(text) => {
+                if text.as_bytes().contains(&0) {
+                    return Err(invalid());
+                }
+                if !text.is_empty() {
+                    compiler.sql = text;
+                    compiler.bytes = text.as_bytes();
+                    compiler.run()?;
+                }
+            }
+            SqlSegment::Param(param) => {
+                compiler.emit_positional_placeholder(param)?;
+            }
+            SqlSegment::List(list) => {
+                if list.is_empty() {
+                    return Err(DbError::invalid(InvalidArgumentReason::EmptyListParameter));
+                }
+                for (idx, param) in list.iter().enumerate() {
+                    if idx > 0 {
+                        compiler.out.push_str(", ");
+                    }
+                    compiler.emit_positional_placeholder(param)?;
+                }
+            }
+            SqlSegment::Error(err) => return Err(*err),
+        }
+    }
     compiler.finish()?;
     Ok((compiler.out, compiler.parameters))
 }
@@ -170,6 +222,13 @@ enum StringEscape {
     ServerDependent,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CompileMode {
+    Statement,
+    RawFragment,
+    SqlSegments,
+}
+
 struct Compiler<'a> {
     sql: &'a str,
     bytes: &'a [u8],
@@ -182,8 +241,7 @@ struct Compiler<'a> {
     used_indices: BTreeSet<usize>,
     next_positional: usize,
     has_code: bool,
-    allow_semicolon: bool,
-    allow_postgres_positional: bool,
+    mode: CompileMode,
     paren_depth: Option<usize>,
     start_index: usize,
 }
@@ -294,7 +352,7 @@ impl Compiler<'_> {
                     index += 1;
                 }
                 b';' => {
-                    if self.allow_semicolon && self.rest_is_terminator(index + 1)? {
+                    if self.mode == CompileMode::Statement && self.rest_is_terminator(index + 1)? {
                         self.out.push_str(&self.sql[index..]);
                         return Ok(());
                     }
@@ -501,7 +559,7 @@ impl Compiler<'_> {
         self.out.push_str(&self.sql[start..end]);
         // Ensure a trailing `--` comment inside an embedded fragment cannot comment out the
         // enclosing `)` or subsequent clauses.
-        if !self.allow_semicolon && end == self.bytes.len() {
+        if self.mode != CompileMode::Statement && end == self.bytes.len() {
             self.out.push('\n');
         }
         end
@@ -647,7 +705,7 @@ impl Compiler<'_> {
                 // read as a portable positional placeholder in full-statement SQL. Inside raw
                 // builder fragments, `?` is explicitly the fragment parameter marker (while `?|`
                 // and `?&` remain preserved above).
-                if self.dialect == Dialect::Postgres && !self.allow_postgres_positional {
+                if self.dialect == Dialect::Postgres && self.mode != CompileMode::RawFragment {
                     return Err(invalid());
                 }
                 self.bind_positional()?;
@@ -726,8 +784,13 @@ impl Compiler<'_> {
         };
         let parameter = values
             .get(self.next_positional)
-            .ok_or_else(|| DbError::invalid(InvalidArgumentReason::RawPlaceholderMismatch))?;
+            .ok_or_else(|| DbError::invalid(InvalidArgumentReason::RawPlaceholderMismatch))?
+            .clone();
         self.next_positional += 1;
+        self.emit_positional_placeholder(&parameter)
+    }
+
+    fn emit_positional_placeholder(&mut self, parameter: &Parameter) -> Result<(), DbError> {
         self.has_code = true;
         let one_based = self
             .start_index

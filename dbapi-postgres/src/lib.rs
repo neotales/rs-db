@@ -56,5 +56,5 @@ pub mod experimental;
 pub mod tls;
 
 pub use adapter::{PoolOptions, PostgresPool};
-pub use experimental::{Config, Profile, VerifiedTls};
+pub use experimental::{Config, DecodePolicy, Profile, VerifiedTls};
 pub use neotales_dbapi_tls::{TlsMode, TrustRoots};

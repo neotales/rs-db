@@ -101,21 +101,7 @@ fn wrap_decode(
     args: &FieldArgs,
     span: proc_macro2::Span,
 ) -> TokenStream {
-    let decoded_expr = if let Some(wire_ty) = &args.try_from {
-        quote_spanned! { span =>
-            (#read_expr).and_then(|raw: #wire_ty| {
-                <#target_ty as ::core::convert::TryFrom<#wire_ty>>::try_from(raw)
-                    .map_err(|_| #crate_path::DbError::new(#crate_path::ErrorKind::Decode))
-            })
-        }
-    } else {
-        quote_spanned! { span =>
-            {
-                let res: ::core::result::Result<#target_ty, #crate_path::DbError> = #read_expr;
-                res
-            }
-        }
-    };
+    let decoded_expr = wrap_try_from(crate_path, target_ty, read_expr, args, span);
 
     if args.default {
         quote_spanned! { span =>
@@ -138,46 +124,176 @@ fn wrap_decode(
     }
 }
 
-fn expand_named_fields(fields: &syn::FieldsNamed, crate_path: &Path) -> syn::Result<TokenStream> {
-    let mut inits = Vec::with_capacity(fields.named.len());
-    for field in &fields.named {
-        let field_ident = field
-            .ident
-            .as_ref()
-            .ok_or_else(|| syn::Error::new_spanned(field, "expected named field"))?;
-        let field_ty = &field.ty;
-        let args = parse_field_args(&field.attrs)?;
-
-        if args.flatten && (args.rename.is_some() || args.try_from.is_some()) {
-            return Err(syn::Error::new_spanned(
-                field,
-                "`#[db(flatten)]` cannot be combined with `rename` or `try_from`",
-            ));
+fn wrap_try_from(
+    crate_path: &Path,
+    target_ty: &syn::Type,
+    read_expr: &TokenStream,
+    args: &FieldArgs,
+    span: proc_macro2::Span,
+) -> TokenStream {
+    if let Some(wire_ty) = &args.try_from {
+        quote_spanned! { span =>
+            (#read_expr).and_then(|raw: #wire_ty| {
+                <#target_ty as ::core::convert::TryFrom<#wire_ty>>::try_from(raw)
+                    .map_err(|_| #crate_path::DbError::new(#crate_path::ErrorKind::Decode))
+            })
         }
-
-        let init_expr = if args.flatten {
-            let read_expr = quote_spanned! { field.span() =>
-                <#field_ty as #crate_path::FromRow>::from_row(row)
-            };
-            wrap_decode(crate_path, field_ty, &read_expr, &args, field.span())
-        } else {
-            let col_name = args.rename.clone().unwrap_or_else(|| {
-                let s = field_ident.to_string();
-                s.strip_prefix("r#").map_or(s.clone(), ToOwned::to_owned)
-            });
-            let wire_ty = args.try_from.as_ref().unwrap_or(field_ty);
-            let read_expr = quote_spanned! { field.span() =>
-                row.read::<#wire_ty>(#col_name)
-            };
-            wrap_decode(crate_path, field_ty, &read_expr, &args, field.span())
-        };
-        inits.push(quote! { #field_ident: #init_expr });
+    } else {
+        quote_spanned! { span =>
+            {
+                let res: ::core::result::Result<#target_ty, #crate_path::DbError> = #read_expr;
+                res
+            }
+        }
     }
-    Ok(quote! {
+}
+
+fn expand_named_field_parts(
+    field_idx: usize,
+    field: &syn::Field,
+    crate_path: &Path,
+) -> syn::Result<Option<(TokenStream, TokenStream, TokenStream, TokenStream)>> {
+    let field_ident = field
+        .ident
+        .as_ref()
+        .ok_or_else(|| syn::Error::new_spanned(field, "expected named field"))?;
+    let field_ty = &field.ty;
+    let args = parse_field_args(&field.attrs)?;
+
+    if args.flatten && (args.rename.is_some() || args.try_from.is_some()) {
+        return Err(syn::Error::new_spanned(
+            field,
+            "`#[db(flatten)]` cannot be combined with `rename` or `try_from`",
+        ));
+    }
+
+    if args.flatten {
+        let read_expr = quote_spanned! { field.span() =>
+            <#field_ty as #crate_path::FromRow>::from_row(row)
+        };
+        let init_expr = wrap_decode(crate_path, field_ty, &read_expr, &args, field.span());
+        return Ok(Some((
+            quote! { #field_ident: #init_expr },
+            TokenStream::new(),
+            TokenStream::new(),
+            TokenStream::new(),
+        )));
+    }
+
+    let col_name = args.rename.clone().unwrap_or_else(|| {
+        let s = field_ident.to_string();
+        s.strip_prefix("r#").map_or(s.clone(), ToOwned::to_owned)
+    });
+    let wire_ty = args.try_from.as_ref().unwrap_or(field_ty);
+    let read_expr = quote_spanned! { field.span() =>
+        row.read::<#wire_ty>(#col_name)
+    };
+    let init_expr = wrap_decode(crate_path, field_ty, &read_expr, &args, field.span());
+
+    let resolve_expr = if args.default {
+        quote_spanned! { field.span() =>
+            match row.resolve_ordinal(#col_name) {
+                ::core::result::Result::Ok(idx) => ::core::option::Option::Some(idx),
+                ::core::result::Result::Err(err)
+                    if err.kind() == #crate_path::ErrorKind::Missing =>
+                {
+                    ::core::option::Option::None
+                }
+                ::core::result::Result::Err(err) => {
+                    return ::core::result::Result::Err(err);
+                }
+            }
+        }
+    } else {
+        quote_spanned! { field.span() =>
+            ::core::option::Option::Some(row.resolve_ordinal(#col_name)?)
+        }
+    };
+
+    let read_at_expr = quote_spanned! { field.span() =>
+        row.read_at::<#wire_ty>(idx)
+    };
+    let decoded_at = wrap_try_from(crate_path, field_ty, &read_at_expr, &args, field.span());
+    let cached_init = if args.default {
+        quote_spanned! { field.span() =>
+            match cached_ordinals[#field_idx] {
+                ::core::option::Option::Some(idx) => (#decoded_at)?,
+                ::core::option::Option::None => ::core::default::Default::default(),
+            }
+        }
+    } else {
+        quote_spanned! { field.span() =>
+            {
+                let idx = cached_ordinals[#field_idx]
+                    .ok_or_else(|| #crate_path::DbError::new(#crate_path::ErrorKind::Missing))?;
+                (#decoded_at)?
+            }
+        }
+    };
+
+    Ok(Some((
+        quote! { #field_ident: #init_expr },
+        resolve_expr,
+        quote! { #field_ident: #cached_init },
+        quote! { 1 },
+    )))
+}
+
+fn expand_named_fields(
+    fields: &syn::FieldsNamed,
+    crate_path: &Path,
+) -> syn::Result<(TokenStream, Option<TokenStream>)> {
+    let mut inits = Vec::with_capacity(fields.named.len());
+    let mut resolve_exprs = Vec::with_capacity(fields.named.len());
+    let mut cached_inits = Vec::with_capacity(fields.named.len());
+    let mut has_flatten = false;
+
+    for (field_idx, field) in fields.named.iter().enumerate() {
+        let Some((init, resolve, cached, flag)) =
+            expand_named_field_parts(field_idx, field, crate_path)?
+        else {
+            continue;
+        };
+        inits.push(init);
+        if flag.is_empty() {
+            has_flatten = true;
+        } else {
+            resolve_exprs.push(resolve);
+            cached_inits.push(cached);
+        }
+    }
+
+    let from_row_body = quote! {
         ::core::result::Result::Ok(Self {
             #(#inits),*
         })
-    })
+    };
+    let field_count = fields.named.len();
+    let from_rows_method = (!has_flatten && field_count > 0).then(|| {
+        quote! {
+            fn from_rows(
+                rows: &[#crate_path::Row],
+            ) -> ::core::result::Result<::std::vec::Vec<Self>, #crate_path::DbError> {
+                let mut out = ::std::vec::Vec::with_capacity(rows.len());
+                let mut cached_schema: ::core::option::Option<usize> = ::core::option::Option::None;
+                let mut cached_ordinals: [::core::option::Option<usize>; #field_count] =
+                    [::core::option::Option::None; #field_count];
+                for row in rows {
+                    let schema = row.schema_id();
+                    if cached_schema != ::core::option::Option::Some(schema) {
+                        cached_ordinals = [#(#resolve_exprs),*];
+                        cached_schema = ::core::option::Option::Some(schema);
+                    }
+                    out.push(Self {
+                        #(#cached_inits),*
+                    });
+                }
+                ::core::result::Result::Ok(out)
+            }
+        }
+    });
+
+    Ok((from_row_body, from_rows_method))
 }
 
 fn expand_unnamed_fields(
@@ -239,9 +355,9 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         ));
     };
 
-    let body = match &data_struct.fields {
+    let (body, extra_methods) = match &data_struct.fields {
         Fields::Named(fields) => expand_named_fields(fields, crate_path)?,
-        Fields::Unnamed(fields) => expand_unnamed_fields(fields, crate_path)?,
+        Fields::Unnamed(fields) => (expand_unnamed_fields(fields, crate_path)?, None),
         Fields::Unit => {
             return Err(syn::Error::new_spanned(
                 &input.ident,
@@ -255,6 +371,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn from_row(row: &#crate_path::Row) -> ::core::result::Result<Self, #crate_path::DbError> {
                 #body
             }
+            #extra_methods
         }
     })
 }

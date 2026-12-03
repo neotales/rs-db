@@ -1112,4 +1112,287 @@ mod tests {
             assert_eq!(built.sql(), "SELECT \"id\" FROM \"t\" LIMIT -1 OFFSET 20");
         }
     }
+
+    #[test]
+    fn builder_security_and_stack_guards() {
+        assert_eq!(Dialect::Mssql.max_parameters(), Some(2_098));
+
+        // Savepoint per-dialect length caps.
+        let sp32 = Ident::new("a".repeat(32)).unwrap();
+        let sp33 = Ident::new("a".repeat(33)).unwrap();
+        assert!(savepoint_statements(Dialect::Mssql, &sp32).is_ok());
+        assert_eq!(
+            savepoint_statements(Dialect::Mssql, &sp33)
+                .unwrap_err()
+                .reason(),
+            Some(InvalidArgumentReason::InvalidIdentifier)
+        );
+        let sp63 = Ident::new("a".repeat(63)).unwrap();
+        let sp64 = Ident::new("a".repeat(64)).unwrap();
+        assert!(savepoint_statements(Dialect::Postgres, &sp63).is_ok());
+        assert!(savepoint_statements(Dialect::Postgres, &sp64).is_err());
+        assert!(savepoint_statements(Dialect::MySql, &sp64).is_ok());
+        let sp65 = Ident::new("a".repeat(65)).unwrap();
+        assert!(savepoint_statements(Dialect::MySql, &sp65).is_err());
+
+        // Trivially-true WHERE predicates cannot bypass MissingWhereClause on UPDATE/DELETE.
+        for pred in [
+            Expr::val(true),
+            Expr::val(1_i64).eq(1_i64),
+            Expr::raw("1 = 1", Vec::new()),
+            Expr::And(Vec::new()),
+        ] {
+            let err = Update::table("users")
+                .set("active", false)
+                .where_expr(pred.clone())
+                .render(Dialect::Postgres)
+                .unwrap_err();
+            assert_eq!(
+                err.reason(),
+                Some(InvalidArgumentReason::MissingWhereClause)
+            );
+            let del_err = Delete::from("users")
+                .where_expr(pred)
+                .render(Dialect::Postgres)
+                .unwrap_err();
+            assert_eq!(
+                del_err.reason(),
+                Some(InvalidArgumentReason::MissingWhereClause)
+            );
+        }
+
+        // Dialect override mismatch & post-override where_expr fail closed.
+        let mysql_built = BuiltQuery::new(Dialect::MySql, "SELECT 1".to_owned(), Vec::new());
+        let mismatch = Select::from_table("users")
+            .select("id")
+            .override_dialect(Dialect::Postgres, mysql_built)
+            .render(Dialect::Postgres)
+            .unwrap_err();
+        assert_eq!(mismatch.kind(), crate::ErrorKind::InvalidArgument);
+
+        let pg_built = BuiltQuery::new(Dialect::Postgres, "SELECT 1".to_owned(), Vec::new());
+        let after_override = Select::from_table("users")
+            .select("id")
+            .override_dialect(Dialect::Postgres, pg_built)
+            .where_eq("id", 1_i64)
+            .render(Dialect::Postgres)
+            .unwrap_err();
+        assert_eq!(after_override.kind(), crate::ErrorKind::InvalidArgument);
+
+        // Wide Insert::row (> 8 columns) aligns properly.
+        let row1 = crate::query::NamedRow::new()
+            .set("c1", 1_i64)
+            .set("c2", 2_i64)
+            .set("c3", 3_i64)
+            .set("c4", 4_i64)
+            .set("c5", 5_i64)
+            .set("c6", 6_i64)
+            .set("c7", 7_i64)
+            .set("c8", 8_i64)
+            .set("c9", 9_i64)
+            .set("c10", 10_i64);
+        let row2 = crate::query::NamedRow::new()
+            .set("c10", 20_i64)
+            .set("c9", 19_i64)
+            .set("c8", 18_i64)
+            .set("c7", 17_i64)
+            .set("c6", 16_i64)
+            .set("c5", 15_i64)
+            .set("c4", 14_i64)
+            .set("c3", 13_i64)
+            .set("c2", 12_i64)
+            .set("c1", 11_i64);
+        let wide_ins = Insert::into("wide")
+            .row(row1)
+            .row(row2)
+            .render(Dialect::Postgres)
+            .unwrap();
+        assert_eq!(wide_ins.parameters().len(), 20);
+
+        // Deeply nested Select UNION chain drops iteratively without stack overflow.
+        let mut deep = Select::from_table("t").select("id");
+        for _ in 0..2_000 {
+            let next = Select::from_table("t").select("id");
+            deep = deep.union_all(next);
+        }
+        drop(deep);
+    }
+
+    #[test]
+    fn empty_in_and_duplicate_columns_fail_closed() {
+        // 1. Empty IN () still validates left-hand expression before collapsing to (1 = 0)/(1 = 1).
+        let bad_in = Select::new()
+            .select("id")
+            .from("users")
+            .where_expr(raw("a = ?", vec![]).in_list(Vec::<i64>::new()))
+            .render(Dialect::Postgres)
+            .unwrap_err();
+        assert_eq!(
+            bad_in.reason(),
+            Some(InvalidArgumentReason::RawPlaceholderMismatch)
+        );
+
+        let mut deep_lhs = val(1_i64);
+        for _ in 0..140 {
+            deep_lhs = deep_lhs.plus(1_i64);
+        }
+        let deep_in = Select::new()
+            .select("id")
+            .from("users")
+            .where_expr(deep_lhs.in_list(Vec::<i64>::new()))
+            .render(Dialect::Postgres)
+            .unwrap_err();
+        assert_eq!(
+            deep_in.reason(),
+            Some(InvalidArgumentReason::ExpressionTooDeep)
+        );
+
+        let valid_empty_in = Select::new()
+            .select("id")
+            .from("users")
+            .where_expr(col!("id").in_list(Vec::<i64>::new()))
+            .where_expr(col!("id").not_in_list(Vec::<i64>::new()))
+            .render(Dialect::Postgres)
+            .unwrap();
+        assert_eq!(
+            valid_empty_in.sql(),
+            "SELECT \"id\" FROM \"users\" WHERE ((1 = 0) AND (1 = 1))"
+        );
+
+        // 2. Duplicate columns and silent overwrites fail closed.
+        assert_eq!(
+            Insert::into("users")
+                .columns(["id", "id"])
+                .values((1_i64, 2_i64))
+                .render(Dialect::Postgres)
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            Insert::into("users")
+                .set("name", "Ada")
+                .columns(["email"])
+                .render(Dialect::Postgres)
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            Insert::into("users")
+                .columns(["name"])
+                .columns(["email"])
+                .values(["ada@example.com"])
+                .render(Dialect::Postgres)
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            Update::table("users")
+                .set("name", "Ada")
+                .set("name", "Grace")
+                .where_eq("id", 1_i64)
+                .render(Dialect::Postgres)
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn compound_union_and_exists_guards() {
+        // 3. Compound SELECT (UNION) precedence & dialect safety guards.
+        let rhs_cte = Select::new().select("id").from("a").union(
+            Select::new()
+                .with_cte("c", Select::new().select("id").from("b"))
+                .select("id")
+                .from("c"),
+        );
+        for d in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::MariaDb,
+            Dialect::Sqlite,
+        ] {
+            assert_eq!(
+                rhs_cte.render(d).unwrap_err().kind(),
+                crate::ErrorKind::Unsupported
+            );
+        }
+
+        let rhs_limit = Select::new().select("id").from("a").union(
+            Select::new()
+                .select("id")
+                .from("b")
+                .order_desc("id")
+                .limit(1),
+        );
+        for d in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+            assert_eq!(
+                rhs_limit.render(d).unwrap_err().kind(),
+                crate::ErrorKind::Unsupported
+            );
+        }
+        let pg_union = rhs_limit.render(Dialect::Postgres).unwrap();
+        assert_eq!(
+            pg_union.sql(),
+            "(SELECT \"id\" FROM \"a\") UNION (SELECT \"id\" FROM \"b\" ORDER BY \"id\" DESC LIMIT 1)"
+        );
+
+        let mssql_compound_unordered = Select::new()
+            .select("id")
+            .from("a")
+            .union(Select::new().select("id").from("b"))
+            .limit(5);
+        assert_eq!(
+            mssql_compound_unordered
+                .render(Dialect::Mssql)
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::Unsupported
+        );
+        let mssql_compound_ordered = mssql_compound_unordered.order_asc("id");
+        let built_mssql = mssql_compound_ordered.render(Dialect::Mssql).unwrap();
+        assert_eq!(
+            built_mssql.sql(),
+            "(SELECT [id] FROM [a]) UNION (SELECT [id] FROM [b]) ORDER BY [id] ASC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY"
+        );
+
+        // 4. Select::render_exists_with clamps LIMIT 1 and replaces simple projections with 1.
+        let simple = Select::from_table("users")
+            .select(["id", "name"])
+            .where_eq("id", 7_i64)
+            .limit(25);
+        let exists_sql = simple
+            .render_exists_with(super::dialect_for(Dialect::Postgres))
+            .unwrap();
+        assert_eq!(
+            exists_sql.sql(),
+            "SELECT 1 FROM \"users\" WHERE (\"id\" = $1) LIMIT 1"
+        );
+        assert_eq!(exists_sql.parameters().len(), 1);
+
+        let zero_limit = Select::from_table("users")
+            .select("id")
+            .limit(0)
+            .render_exists_with(super::dialect_for(Dialect::Postgres))
+            .unwrap();
+        assert_eq!(zero_limit.sql(), "SELECT 1 FROM \"users\" LIMIT 0");
+
+        let agg = Select::from_table("users")
+            .select_expr(Expr::count_all())
+            .render_exists_with(super::dialect_for(Dialect::Postgres))
+            .unwrap();
+        assert_eq!(agg.sql(), "SELECT COUNT(*) FROM \"users\" LIMIT 1");
+
+        let bad_proj = Select::from_table("users")
+            .select("bad\0col")
+            .render_exists_with(super::dialect_for(Dialect::Postgres))
+            .unwrap_err();
+        assert_eq!(
+            bad_proj.reason(),
+            Some(InvalidArgumentReason::InvalidIdentifier)
+        );
+    }
 }

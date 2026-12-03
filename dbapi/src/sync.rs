@@ -581,7 +581,7 @@ fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Vec<Row>
 }
 
 macro_rules! sync_runner_decode_methods {
-    () => {
+    ($target:ident) => {
         /// Renders, fetches, and decodes the first column of the single required row as `V`.
         ///
         /// # Errors
@@ -623,7 +623,10 @@ macro_rules! sync_runner_decode_methods {
         /// # Errors
         /// Returns rendering, unsupported-dialect, overflow, or provider errors.
         pub fn exists(self) -> Result<bool, DbError> {
-            Ok(self.first()?.is_some())
+            let (sql, options) = self
+                .config
+                .build_exists(self.$target.dialect(), self.query)?;
+            Ok(self.$target.fetch_first(&sql, options)?.is_some())
         }
     };
 }
@@ -701,7 +704,7 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
         self.pool.fetch_scalar(&sql, options)
     }
 
-    sync_runner_decode_methods!();
+    sync_runner_decode_methods!(pool);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete synchronous [`Pool`] types.
@@ -820,7 +823,7 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
         self.session.fetch_scalar(&sql, options)
     }
 
-    sync_runner_decode_methods!();
+    sync_runner_decode_methods!(session);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.transaction(...)` to concrete synchronous [`Session`] types.
@@ -940,7 +943,7 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
         self.tx.fetch_scalar(&sql, options)
     }
 
-    sync_runner_decode_methods!();
+    sync_runner_decode_methods!(tx);
 }
 
 /// Extension trait adding fluent `.query(&q)` runners and `.with_savepoint(...)` to concrete synchronous [`Transaction`] types.

@@ -1515,3 +1515,40 @@ async fn down_rejects_temp_shadow_case_variants_and_preserves_all_data() {
         assert_eq!(metadata, (1, Some(1)));
     }
 }
+
+#[tokio::test]
+async fn inspect_is_non_bootstrapping_and_reads_existing_history() {
+    let (_dir, pool, provider) = make_pool(1).await;
+    let backend = SqliteBackend::new("migration_log", 100).unwrap();
+
+    // 1. Uninitialized DB returns None without creating ledger tables.
+    assert_eq!(backend.inspect(&provider, "mod_a").await.unwrap(), None);
+    assert_eq!(
+        pool.scalar_i64(
+            "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN ('migration_log','migration_log_modules')",
+        ),
+        0
+    );
+
+    // 2. Partial ledger table fails closed with Error::History.
+    pool.execute("CREATE TABLE main.migration_log (module TEXT)");
+    assert!(matches!(
+        backend.inspect(&provider, "mod_a").await,
+        Err(Error::History)
+    ));
+    pool.execute("DROP TABLE main.migration_log");
+
+    // 3. Registered & applied module returns full PersistedHistory matching validate_persisted.
+    let ms = definitions(vec![m(1, "init", "items")]);
+    backend
+        .up_with_pool(&provider, "mod_a", &ms, "fp-a", &["items"])
+        .await
+        .unwrap();
+    assert_eq!(backend.inspect(&provider, "mod_b").await.unwrap(), None);
+    let inspected = backend.inspect(&provider, "mod_a").await.unwrap().unwrap();
+    assert_eq!(inspected.binding_fingerprint, "fp-a");
+    assert_eq!(inspected.applied.len(), 1);
+    assert_eq!(inspected.applied[0].version, 1);
+    let validated = ms.validate_persisted(&inspected).unwrap();
+    assert!(ms.plan_up(&validated, "fp-a").unwrap().is_empty());
+}

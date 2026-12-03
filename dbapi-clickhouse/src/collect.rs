@@ -5,6 +5,8 @@
 //! the connection is not poisoned for an otherwise complete query. Server or transport
 //! failures win over a local failure because a fetch statement can have side effects.
 
+use std::sync::Arc;
+
 use futures_util::{Stream, StreamExt};
 use klickhouse::{QueryEvent, Type, Value as NativeValue};
 use neotales_dbapi::{DbError, DbType, ErrorKind, Row, RowLimit, Value};
@@ -49,6 +51,7 @@ where
     let mut bytes = 0usize;
     let mut failure: Option<ErrorKind> = None;
     let mut schema: Option<Vec<(String, Type)>> = None;
+    let mut shared_names: Option<Arc<[Arc<str>]>> = None;
     loop {
         match events.next().await {
             Some(Ok(QueryEvent::Data(mut block))) => {
@@ -64,6 +67,11 @@ where
                 // ClickHouse can send a schema-less empty block as a keepalive. It does not
                 // change the result schema and carries no rows.
                 if block.column_types.is_empty() && block.column_data.is_empty() && count == 0 {
+                    continue;
+                }
+                if block.column_types.len() > limit.max_columns() {
+                    rows.clear();
+                    failure = Some(ErrorKind::Overflow);
                     continue;
                 }
                 let current_schema = block
@@ -82,6 +90,17 @@ where
                 if schema.is_none() {
                     schema = Some(current_schema);
                 }
+                let names_arc = if let Some(cached) = &shared_names {
+                    Arc::clone(cached)
+                } else {
+                    let built: Arc<[Arc<str>]> = block
+                        .column_types
+                        .keys()
+                        .map(|name| Arc::<str>::from(name.as_str()))
+                        .collect();
+                    shared_names = Some(Arc::clone(&built));
+                    built
+                };
                 if (count > 0 && block.column_types.is_empty())
                     || block.column_data.len() != block.column_types.len()
                     || !block.column_data.keys().eq(block.column_types.keys())
@@ -98,8 +117,8 @@ where
                     continue;
                 }
                 for native in block.take_iter_rows() {
-                    let mut columns = Vec::with_capacity(native.len());
-                    for (name, ty, value) in native {
+                    let mut values = Vec::with_capacity(native.len());
+                    for (_name, ty, value) in native {
                         let converted = match (ty, value) {
                             (Type::Int64, NativeValue::Int64(value)) => Value::I64(value),
                             (Type::UInt64, NativeValue::UInt64(value)) => {
@@ -148,12 +167,12 @@ where
                                 break;
                             }
                         };
-                        columns.push((name.to_owned(), converted));
+                        values.push(converted);
                     }
                     if failure.is_some() {
                         break;
                     }
-                    let Ok(row) = Row::new(columns) else {
+                    let Ok(row) = Row::from_shared(Arc::clone(&names_arc), values) else {
                         failure = Some(ErrorKind::Decode);
                         break;
                     };

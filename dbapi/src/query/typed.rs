@@ -3,7 +3,7 @@
 use std::{fmt, marker::PhantomData};
 
 use crate::{
-    DbError, DbType, ErrorKind, InvalidArgumentReason, Parameter, Value, bind,
+    DbError, DbType, InvalidArgumentReason, Parameter, bind,
     query::{
         BuiltQuery, ColumnRef, Expr, Ident, IntoColumnExpr, IntoExpr, IntoIdent, IntoOrderBy,
         IntoQueryValue, IntoSelectItem, OrderBy, Query, SelectItem, dialect::SqlDialect,
@@ -123,8 +123,20 @@ impl<T> Eq for TypedCol<T> {}
 
 impl<T> TypedCol<T> {
     /// Creates a typed column descriptor bound to static `table` and `column` names.
+    ///
+    /// # Panics
+    /// Panics at compile time (when evaluated in `const`) or runtime if `table` or `column`
+    /// is empty, exceeds 128 bytes, or contains NUL / ASCII control bytes.
     #[must_use]
     pub const fn new(table: &'static str, column: &'static str) -> Self {
+        assert!(
+            super::ast::is_valid_ident_bytes(table.as_bytes()),
+            "invalid static table identifier"
+        );
+        assert!(
+            super::ast::is_valid_ident_bytes(column.as_bytes()),
+            "invalid static column identifier"
+        );
         Self {
             table,
             column,
@@ -345,7 +357,7 @@ pub trait IntoSqlParam {
     /// Converts `self` into a bound [`Parameter`].
     ///
     /// # Errors
-    /// Returns [`ErrorKind::InvalidArgument`] if conversion/validation fails (e.g. non-finite float).
+    /// Returns [`crate::ErrorKind::InvalidArgument`] if conversion/validation fails (e.g. non-finite float).
     fn into_sql_param(self) -> Result<Parameter, DbError>;
 }
 
@@ -521,8 +533,12 @@ impl SqlSegment {
         I: IntoIterator<Item = T>,
         T: IntoSqlParam,
     {
+        const MAX_SQL_LIST_PARAMS: usize = 65_536;
         let mut params = Vec::new();
         for item in items {
+            if params.len() >= MAX_SQL_LIST_PARAMS {
+                return Self::Error(DbError::invalid(InvalidArgumentReason::TooManyParameters));
+            }
             match item.into_sql_param() {
                 Ok(param) => params.push(param),
                 Err(err) => return Self::Error(err),
@@ -565,50 +581,8 @@ impl SqlQuery {
 
 impl Query for SqlQuery {
     fn render_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
-        let mut raw_sql = String::new();
-        let mut values: Vec<Value> = Vec::new();
-
-        for segment in &self.segments {
-            match segment {
-                SqlSegment::Text(text) => raw_sql.push_str(text),
-                SqlSegment::Param(param) => {
-                    raw_sql.push('?');
-                    values.push(param.value().clone());
-                }
-                SqlSegment::List(list) => {
-                    if list.is_empty() {
-                        return Err(DbError::invalid(InvalidArgumentReason::EmptyListParameter));
-                    }
-                    for (idx, param) in list.iter().enumerate() {
-                        if idx > 0 {
-                            raw_sql.push_str(", ");
-                        }
-                        raw_sql.push('?');
-                        values.push(param.value().clone());
-                    }
-                }
-                SqlSegment::Error(err) => return Err(*err),
-            }
-        }
-
         let target = dialect.dialect();
-        let (compiled_sql, compiled_params) =
-            bind::compile_raw_fragment(&raw_sql, &values, target, 0)?;
-        if let Some(max) = target.max_parameters()
-            && compiled_params.len() > usize::try_from(max).unwrap_or(usize::MAX)
-        {
-            return Err(DbError::invalid(InvalidArgumentReason::TooManyParameters));
-        }
-        if compiled_params
-            .iter()
-            .any(|p| matches!(p.value(), Value::Null(_)) && target == crate::Dialect::ClickHouse)
-        {
-            // Let dialect placeholder validation reject untyped nulls cleanly if ClickHouse.
-            for (idx, p) in compiled_params.iter().enumerate() {
-                let _ = dialect.placeholder(idx + 1, p.value())?;
-            }
-        }
-        let _ = ErrorKind::InvalidArgument;
+        let (compiled_sql, compiled_params) = bind::compile_sql_segments(&self.segments, target)?;
         Ok(BuiltQuery::new(target, compiled_sql, compiled_params))
     }
 }

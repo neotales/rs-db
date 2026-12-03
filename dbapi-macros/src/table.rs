@@ -17,7 +17,10 @@ struct FieldArgs {
 }
 
 fn validate_sql_ident_str(value: &str, span: proc_macro2::Span) -> syn::Result<()> {
-    if value.is_empty() || value.len() > 128 || value.bytes().any(|b| b == 0 || b < 0x20) {
+    if value.is_empty()
+        || value.len() > 128
+        || value.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
         return Err(syn::Error::new(
             span,
             "SQL identifier must be 1..=128 bytes with no NUL or ASCII control characters",

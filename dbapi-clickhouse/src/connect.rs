@@ -30,14 +30,42 @@ fn unsupported() -> DbError {
     DbError::new(ErrorKind::Unsupported)
 }
 
-/// Opens one exclusive native connection and verifies the server version.
-pub(crate) async fn connect(config: &ClickHouseConfig) -> Result<Client, DbError> {
+/// Builds and caches the optional `rustls::ClientConfig` once per pool provider.
+pub(crate) async fn build_tls_config(
+    config: &ClickHouseConfig,
+) -> Result<Option<Arc<rustls::ClientConfig>>, DbError> {
+    if config.is_plaintext() {
+        return Ok(None);
+    }
     let deadline = Instant::now()
         .checked_add(config.configured_connect_timeout())
         .ok_or_else(connection)?;
-    let client = tokio::time::timeout(remaining(deadline), connect_native(config, deadline))
+    let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
         .await
         .map_err(|_| connection())??;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| connection())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Some(Arc::new(tls)))
+}
+
+/// Opens one exclusive native connection and verifies the server version.
+pub(crate) async fn connect(
+    config: &ClickHouseConfig,
+    cached_tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Client, DbError> {
+    let deadline = Instant::now()
+        .checked_add(config.configured_connect_timeout())
+        .ok_or_else(connection)?;
+    let client = tokio::time::timeout(
+        remaining(deadline),
+        connect_native(config, cached_tls, deadline),
+    )
+    .await
+    .map_err(|_| connection())??;
     verify_version(&client, remaining(deadline)).await?;
     Ok(client)
 }
@@ -46,12 +74,16 @@ fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-async fn connect_native(config: &ClickHouseConfig, deadline: Instant) -> Result<Client, DbError> {
+async fn connect_native(
+    config: &ClickHouseConfig,
+    cached_tls: Option<&Arc<rustls::ClientConfig>>,
+    deadline: Instant,
+) -> Result<Client, DbError> {
     let options = client_options(config);
     if config.is_plaintext() {
         connect_plaintext(config, options, deadline).await
     } else {
-        connect_tls(config, options, deadline).await
+        connect_tls(config, options, cached_tls, deadline).await
     }
 }
 
@@ -135,20 +167,26 @@ async fn connect_plaintext_address(
 async fn connect_tls(
     config: &ClickHouseConfig,
     options: ClientOptions,
+    cached_tls: Option<&Arc<rustls::ClientConfig>>,
     deadline: Instant,
 ) -> Result<Client, DbError> {
-    let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
-        .await
-        .map_err(|_| connection())??;
+    let tls = if let Some(cached) = cached_tls {
+        Arc::clone(cached)
+    } else {
+        let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
+            .await
+            .map_err(|_| connection())??;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let built = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| connection())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(built)
+    };
     let name = config.configured_server_name().to_owned();
     let name = ServerName::try_from(name).map_err(|_| invalid())?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| connection())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls));
+    let connector = TlsConnector::from(tls);
     let stream = tokio::time::timeout(
         remaining(deadline),
         TcpStream::connect((config.configured_host(), config.configured_port())),

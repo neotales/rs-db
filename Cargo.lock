@@ -2074,6 +2074,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "uuid 1.26.1",
+ "zeroize",
 ]
 
 [[package]]

@@ -64,7 +64,10 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
+
+const DROP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -625,7 +628,7 @@ impl BlockingReader<'_> {
             .is_ok()
             && !in_worker_thread()
         {
-            let _ = response.recv();
+            let _ = response.recv_timeout(DROP_CLOSE_TIMEOUT);
         }
     }
 }
@@ -716,7 +719,7 @@ impl BlockingTransaction<'_> {
     fn close(&self) {
         let (ack, response) = mpsc::sync_channel(1);
         if self.commands.send(TransactionCommand::Close(ack)).is_ok() && !in_worker_thread() {
-            let _ = response.recv();
+            let _ = response.recv_timeout(DROP_CLOSE_TIMEOUT);
         }
     }
 }
