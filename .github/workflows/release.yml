@@ -128,9 +128,9 @@ jobs:
               "neotales-klickhouse": "klickhouse/Cargo.toml",
               "neotales-libsql": "libsql/Cargo.toml",
               "neotales-tokio-postgres": "tokio-postgres/Cargo.toml",
-              "neotales-dbapi-tls": "dbapi-tls/Cargo.toml",
               "neotales-dbapi-macros": "dbapi-macros/Cargo.toml",
               "neotales-dbapi": "dbapi/Cargo.toml",
+              "neotales-dbapi-tls": "dbapi-tls/Cargo.toml",
               "neotales-migration": "migration/Cargo.toml",
               "neotales-mysql-wire": "mysql-wire/Cargo.toml",
               "neotales-dbapi-d1": "dbapi-d1/Cargo.toml",
@@ -220,9 +220,9 @@ jobs:
             neotales-klickhouse
             neotales-libsql
             neotales-tokio-postgres
-            neotales-dbapi-tls
             neotales-dbapi-macros
             neotales-dbapi
+            neotales-dbapi-tls
             neotales-migration
             neotales-mysql-wire
             neotales-dbapi-d1
@@ -247,9 +247,9 @@ jobs:
               neotales-klickhouse) echo klickhouse/Cargo.toml ;;
               neotales-libsql) echo libsql/Cargo.toml ;;
               neotales-tokio-postgres) echo tokio-postgres/Cargo.toml ;;
-              neotales-dbapi-tls) echo dbapi-tls/Cargo.toml ;;
               neotales-dbapi-macros) echo dbapi-macros/Cargo.toml ;;
               neotales-dbapi) echo dbapi/Cargo.toml ;;
+              neotales-dbapi-tls) echo dbapi-tls/Cargo.toml ;;
               neotales-migration) echo migration/Cargo.toml ;;
               neotales-mysql-wire) echo mysql-wire/Cargo.toml ;;
               neotales-dbapi-d1) echo dbapi-d1/Cargo.toml ;;

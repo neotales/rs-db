@@ -54,9 +54,9 @@ exists on crates.io at the same version.
 | 1 | `neotales-klickhouse` | `klickhouse/` | none |
 | 2 | `neotales-libsql` | `libsql/` | none |
 | 3 | `neotales-tokio-postgres` | `tokio-postgres/` | none |
-| 4 | `neotales-dbapi-tls` | `dbapi-tls/` | none |
-| 5 | `neotales-dbapi-macros` | `dbapi-macros/` | none |
-| 6 | `neotales-dbapi` | `dbapi/` | `neotales-resilience` (registry), optional `neotales-dbapi-macros` |
+| 4 | `neotales-dbapi-macros` | `dbapi-macros/` | none |
+| 5 | `neotales-dbapi` | `dbapi/` | `neotales-resilience` (registry), optional `neotales-dbapi-macros` |
+| 6 | `neotales-dbapi-tls` | `dbapi-tls/` | `neotales-dbapi` |
 | 7 | `neotales-migration` | `migration/` | none |
 | 8 | `neotales-mysql-wire` | `mysql-wire/` | `neotales-dbapi`, `neotales-dbapi-tls` |
 | 9 | `neotales-dbapi-d1` | `dbapi-d1/` | `neotales-dbapi` |
@@ -103,9 +103,9 @@ every crate is uploaded, not part of any one crate.
    ~/work/rs/publish.sh klickhouse
    ~/work/rs/publish.sh libsql
    ~/work/rs/publish.sh tokio-postgres
-   ~/work/rs/publish.sh dbapi-tls
    ~/work/rs/publish.sh dbapi-macros
    ~/work/rs/publish.sh dbapi
+   ~/work/rs/publish.sh dbapi-tls
    ~/work/rs/publish.sh migration
    ~/work/rs/publish.sh mysql-wire
    ~/work/rs/publish.sh dbapi-d1
@@ -147,8 +147,8 @@ tag.
 Before the first upload, `cargo publish --dry-run` succeeds only for crates whose
 internal dependencies are all already on the registry. In this repository that
 is `neotales-klickhouse`, `neotales-libsql`, `neotales-tokio-postgres`,
-`neotales-dbapi-tls`, `neotales-dbapi-macros`, `neotales-dbapi`, and
-`neotales-migration`. Every other crate fails with an exact registry-resolution error such as:
+`neotales-dbapi-macros`, `neotales-dbapi`, and `neotales-migration`. Every
+other crate fails with an exact registry-resolution error such as:
 
 ```text
 no matching package named `neotales-dbapi` found

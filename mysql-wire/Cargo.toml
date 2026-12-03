@@ -1,7 +1,7 @@
 [package]
 name = "neotales-mysql-wire"
 description = "Clean-room pure-Rust MySQL protocol v10 wire driver for neotales-dbapi"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0" }
-neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.0" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.1" }
+neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.1" }
 bytes.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
