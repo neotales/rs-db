@@ -1,9 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, DbType, ErrorKind, ExecuteOptions,
-    ImmediateTransaction, Parameter, Pool, PoolDefaults, QueryOptions, Reader, Row, RowLimit,
-    Session, Transaction, TxOptions, Value,
+    BufferedReader, Capabilities, ConstraintKind, DbError, DbFuture, DbType, Dialect, ErrorKind,
+    ExecuteOptions, ImmediateTransaction, Parameter, Pool, PoolDefaults, QueryOptions, Reader, Row,
+    RowLimit, Session, Transaction, TxOptions, Value,
+    collect::BoundedRowCollector,
+    query::{Ident, savepoint_statements},
 };
 use std::{
     fmt,
@@ -173,13 +175,21 @@ fn connection_error() -> DbError {
 }
 
 fn map_code(code: i32) -> DbError {
+    if code & 0xff == 19 {
+        return match code {
+            2067 | 1555 | 2579 => DbError::constraint(ConstraintKind::Unique),
+            787 => DbError::constraint(ConstraintKind::ForeignKey),
+            1299 => DbError::constraint(ConstraintKind::NotNull),
+            275 => DbError::constraint(ConstraintKind::Check),
+            _ => DbError::new(ErrorKind::Constraint),
+        };
+    }
     match code & 0xff {
         1 | 21 | 25 => invalid(),
         3 | 8 => DbError::new(ErrorKind::Unsupported),
         5 | 6 => DbError::new(ErrorKind::Busy),
         9 => DbError::new(ErrorKind::Cancelled),
         18 => overflow(),
-        19 => DbError::new(ErrorKind::Constraint),
         20 => DbError::new(ErrorKind::Decode),
         _ => connection_error(),
     }
@@ -356,6 +366,10 @@ impl LibsqlPoolProvider {
 }
 
 impl Pool for LibsqlPoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::LibSql)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -427,42 +441,36 @@ impl LibsqlSession {
         parameters: &[Parameter],
         limit: RowLimit,
     ) -> Result<Vec<Row>, DbError> {
+        let params = to_params(parameters)?;
         let mut rows = connection
-            .query(sql, to_params(parameters))
+            .query(sql, params_from_iter(params))
             .await
             .map_err(map_write_error)?;
-        let mut result = Vec::new();
-        let mut bytes = 0usize;
+        let mut collector = BoundedRowCollector::new(limit);
         loop {
             let Some(row) = rows.next().await.map_err(map_write_error)? else {
                 break;
             };
-            if result.len() == limit.rows() {
-                return Err(overflow());
-            }
             let mut cells = Vec::with_capacity(usize::try_from(row.column_count()).unwrap_or(0));
             for index in 0..row.column_count() {
                 let name = row.column_name(index).unwrap_or_default().to_owned();
-                bytes = bytes.checked_add(name.len()).ok_or_else(overflow)?;
                 let value = decode(
                     row.get_value(index)
                         .map_err(|_| DbError::new(ErrorKind::Decode))?,
                 )?;
-                bytes = bytes
-                    .checked_add(value_bytes(&value))
-                    .ok_or_else(overflow)?;
-                if bytes > limit.bytes() {
-                    return Err(overflow());
-                }
                 cells.push((name, value));
             }
-            result.push(Row::new(cells)?);
+            collector.push_row(Row::new(cells)?)?;
         }
-        Ok(result)
+        Ok(collector.into_rows())
     }
 }
 
 impl Session for LibsqlSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::LibSql)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -471,11 +479,11 @@ impl Session for LibsqlSession {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            validate_statement(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::LibSql)?;
+            validate_statement(&resolved_sql, &parameters)?;
             let connection = self.live()?;
             let flight = Flight::new(&self.interrupted);
-            match execute_inner(&connection, sql, parameters, budget).await {
+            match execute_inner(&connection, &resolved_sql, &parameters, budget).await {
                 Ok(rows) => {
                     flight.disarm();
                     Ok(rows)
@@ -496,11 +504,11 @@ impl Session for LibsqlSession {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            validate_statement(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::LibSql)?;
+            validate_statement(&resolved_sql, &parameters)?;
             let connection = self.live()?;
             let flight = Flight::new(&self.interrupted);
-            match fetch_with_budget(&connection, sql, parameters, limit, budget).await {
+            match fetch_with_budget(&connection, &resolved_sql, &parameters, limit, budget).await {
                 Ok(rows) => {
                     flight.disarm();
                     Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>)
@@ -608,6 +616,10 @@ impl LibsqlTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::LibSql)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -616,13 +628,13 @@ impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
         Box::pin(async move {
             options.prepare_execute_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            validate_statement(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::LibSql)?;
+            validate_statement(&resolved_sql, &parameters)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = {
                 let tx = self.live()?;
-                execute_inner(tx, sql, parameters, budget).await
+                execute_inner(tx, &resolved_sql, &parameters, budget).await
             };
             match result {
                 Ok(rows) => {
@@ -645,13 +657,13 @@ impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
         Box::pin(async move {
             let limit = options.prepare_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let parameters = options.parameters.as_slice();
-            validate_statement(sql, parameters)?;
+            let (resolved_sql, parameters) = options.resolve_for_dialect(sql, Dialect::LibSql)?;
+            validate_statement(&resolved_sql, &parameters)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = {
                 let tx = self.live()?;
-                fetch_with_budget(tx, sql, parameters, limit, budget).await
+                fetch_with_budget(tx, &resolved_sql, &parameters, limit, budget).await
             };
             match result {
                 Ok(rows) => {
@@ -741,6 +753,52 @@ impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
             }
         })
     }
+
+    fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (sql, _, _) = savepoint_statements(Dialect::LibSql, &ident)?;
+            self.run_savepoint_sql(&sql).await
+        })
+    }
+
+    fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (_, release_sql, _) = savepoint_statements(Dialect::LibSql, &ident)?;
+            let sql = release_sql.ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            self.run_savepoint_sql(&sql).await
+        })
+    }
+
+    fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move {
+            let ident = Ident::new(name)?;
+            let (_, _, rollback_sql) = savepoint_statements(Dialect::LibSql, &ident)?;
+            self.run_savepoint_sql(&rollback_sql).await
+        })
+    }
+}
+
+impl LibsqlTransaction<'_> {
+    async fn run_savepoint_sql(&mut self, sql: &str) -> Result<(), DbError> {
+        self.session.ensure_live()?;
+        let flight = Flight::new(&self.session.interrupted);
+        let result = {
+            let tx = self.live()?;
+            execute_inner(tx, sql, &[], None).await
+        };
+        match result {
+            Ok(_) => {
+                flight.disarm();
+                Ok(())
+            }
+            Err(error) => {
+                self.session.discard();
+                Err(error)
+            }
+        }
+    }
 }
 
 impl Drop for LibsqlTransaction<'_> {
@@ -759,7 +817,8 @@ async fn execute_inner(
     parameters: &[Parameter],
     budget: Option<Duration>,
 ) -> Result<u64, DbError> {
-    let future = silent(connection.execute(sql, to_params(parameters)));
+    let params = to_params(parameters)?;
+    let future = silent(connection.execute(sql, params_from_iter(params)));
     match budget {
         None => future.await.map_err(map_write_error),
         Some(duration) => match tokio::time::timeout(duration, future).await {
@@ -805,15 +864,31 @@ async fn script_with_budget(
     }
 }
 
-fn to_params(parameters: &[Parameter]) -> impl libsql::params::IntoParams + '_ {
-    params_from_iter(parameters.iter().map(|parameter| match parameter.value() {
-        Value::Null(_) => LibsqlValue::Null,
-        Value::Bool(value) => LibsqlValue::Integer(i64::from(*value)),
-        Value::I64(value) => LibsqlValue::Integer(*value),
-        Value::F64(value) => LibsqlValue::Real(*value),
-        Value::Text(value) => LibsqlValue::Text(value.clone()),
-        Value::Bytes(value) => LibsqlValue::Blob(value.clone()),
-    }))
+fn to_params(parameters: &[Parameter]) -> Result<Vec<LibsqlValue>, DbError> {
+    use neotales_dbapi::wire;
+    parameters
+        .iter()
+        .map(|parameter| match parameter.value() {
+            Value::Null(_) => Ok(LibsqlValue::Null),
+            Value::Bool(value) => Ok(LibsqlValue::Integer(i64::from(*value))),
+            Value::I64(value) => Ok(LibsqlValue::Integer(*value)),
+            Value::F64(value) => Ok(LibsqlValue::Real(*value)),
+            Value::Text(value) | Value::Decimal(value) | Value::Json(value) => {
+                Ok(LibsqlValue::Text(value.clone()))
+            }
+            Value::Bytes(value) => Ok(LibsqlValue::Blob(value.clone())),
+            Value::Uuid(bytes) => Ok(LibsqlValue::Text(wire::format_uuid_bytes(bytes))),
+            Value::Date(days) => wire::format_unix_date(*days)
+                .map(LibsqlValue::Text)
+                .ok_or_else(invalid),
+            Value::Timestamp(micros) => wire::format_unix_timestamp(*micros)
+                .map(LibsqlValue::Text)
+                .ok_or_else(invalid),
+            Value::TimestampTz(micros) => wire::format_unix_timestamptz(*micros)
+                .map(LibsqlValue::Text)
+                .ok_or_else(invalid),
+        })
+        .collect()
 }
 
 fn decode(value: LibsqlValue) -> Result<Value, DbError> {
@@ -824,14 +899,6 @@ fn decode(value: LibsqlValue) -> Result<Value, DbError> {
         LibsqlValue::Real(_) => Err(DbError::new(ErrorKind::Decode)),
         LibsqlValue::Text(value) => Ok(Value::Text(value)),
         LibsqlValue::Blob(value) => Ok(Value::Bytes(value)),
-    }
-}
-
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Text(text) => text.len(),
-        Value::Bytes(bytes) => bytes.len(),
-        _ => 0,
     }
 }
 
@@ -1138,7 +1205,8 @@ mod tests {
         map_write_error, silent,
     };
     use neotales_dbapi::{
-        DbType, ErrorKind, ExecuteOptions, IsolationLevel, Parameter, TxOptions, Value,
+        ConstraintKind, DbType, ErrorKind, ExecuteOptions, IsolationLevel, Parameter, TxOptions,
+        Value,
     };
     use std::sync::{
         Arc,
@@ -1316,11 +1384,25 @@ mod tests {
     #[test]
     fn errors_discard_driver_text() {
         let error = map_error(libsql::Error::SqliteFailure(
-            19,
+            2067,
             "secret constraint name".to_owned(),
         ));
         assert_eq!(error.kind(), ErrorKind::Constraint);
+        assert_eq!(error.constraint_kind(), Some(ConstraintKind::Unique));
         assert!(!format!("{error:?}").contains("secret"));
+
+        assert_eq!(
+            super::map_code(787).constraint_kind(),
+            Some(ConstraintKind::ForeignKey)
+        );
+        assert_eq!(
+            super::map_code(1299).constraint_kind(),
+            Some(ConstraintKind::NotNull)
+        );
+        assert_eq!(
+            super::map_code(275).constraint_kind(),
+            Some(ConstraintKind::Check)
+        );
 
         let error = map_write_error(libsql::Error::ConnectionFailed(
             "token secret and endpoint".to_owned(),

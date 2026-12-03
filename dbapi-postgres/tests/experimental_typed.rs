@@ -4,7 +4,10 @@ use std::{
     time::Duration,
 };
 
-use neotales_dbapi::{DbType, ErrorKind, Parameter, RowLimit, Value};
+use neotales_dbapi::{
+    DbDate, DbDecimal, DbJson, DbTimestamp, DbTimestampTz, DbType, DbUuid, ErrorKind, Parameter,
+    RowLimit, Value,
+};
 use neotales_dbapi_postgres::experimental::{Config, Error, Lease, Pool, Profile};
 
 fn pool() -> Pool {
@@ -501,24 +504,16 @@ async fn arity_validation_and_statement_script_separation_prevent_dispatch() {
                 limit(1, 100),
             )
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::WrongType
-    );
-    assert_eq!(lease.recycle().await, Err(Error::Poisoned));
-    assert_eq!(
-        observer
-            .fetch(
-                "SELECT count(*) AS n FROM quiet_typed_arity",
-                &[],
-                limit(1, 9),
-            )
-            .await
             .unwrap()[0]
-            .get::<i64>("n")
+            .get::<i64>("v")
             .unwrap(),
-        0
+        1
     );
+    lease.recycle().await.unwrap();
+    observer
+        .execute("DELETE FROM quiet_typed_arity", &[])
+        .await
+        .unwrap();
     let mut lease = fresh().await;
     lease.execute_trusted_script(
         "CREATE TEMP TABLE typed_script(v bigint); INSERT INTO typed_script VALUES (1); INSERT INTO typed_script VALUES (2)",
@@ -590,6 +585,13 @@ async fn aggregate_limits_exact_boundaries_and_strict_result_types() {
             limit(1, 100),
         ),
         ("SELECT repeat('x',10000) AS t", limit(1, 100)),
+    ] {
+        let mut lease = fresh().await;
+        let error = lease.fetch(sql, &[], limit).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Overflow);
+        assert_eq!(lease.recycle().await, Err(Error::Poisoned));
+    }
+    for (sql, limit) in [
         ("SELECT 'NaN'::float8 AS n", limit(1, 100)),
         ("SELECT 'Infinity'::float8 AS n", limit(1, 100)),
     ] {
@@ -604,15 +606,8 @@ async fn aggregate_limits_exact_boundaries_and_strict_result_types() {
         "SELECT now() AS x",
     ] {
         let mut lease = fresh().await;
-        assert_eq!(
-            lease
-                .fetch(sql, &[], limit(1, 100))
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::WrongType
-        );
-        assert_eq!(lease.recycle().await, Err(Error::Poisoned));
+        assert!(lease.fetch(sql, &[], limit(1, 100)).await.is_ok());
+        lease.recycle().await.unwrap();
     }
     assert_eq!(
         Parameter::new(DbType::F64, Value::F64(f64::NAN))
@@ -758,4 +753,72 @@ async fn typed_sql_parameters_notices_and_errors_do_not_log() {
         assert!(!trace.contains(canary));
         assert!(!logs.contains(canary));
     }
+}
+
+#[tokio::test]
+async fn rich_typed_values_round_trip() {
+    let mut lease = fresh().await;
+
+    let uuid = DbUuid::parse("123e4567-e89b-12d3-a456-426614174000").unwrap();
+    let date = DbDate::from_ymd(2026, 3, 15).unwrap();
+    let ts = DbTimestamp::parse("2026-03-15T12:34:56.789012").unwrap();
+    let tstz = DbTimestampTz::parse("2026-03-15T12:34:56.789012Z").unwrap();
+    let dec = DbDecimal::new("-12345.6789").unwrap();
+    let json = DbJson::new(r#"{"ok":true,"count":42}"#).unwrap();
+
+    let params = [
+        parameter(DbType::Uuid, Value::Uuid(*uuid.as_bytes())),
+        parameter(DbType::Date, Value::Date(date.unix_days())),
+        parameter(DbType::Timestamp, Value::Timestamp(ts.unix_micros())),
+        parameter(DbType::TimestampTz, Value::TimestampTz(tstz.unix_micros())),
+        parameter(DbType::Decimal, Value::Decimal(dec.as_str().to_owned())),
+        parameter(DbType::Json, Value::Json(json.as_str().to_owned())),
+    ];
+
+    let rows = lease
+        .fetch(
+            "SELECT $1::uuid AS u, $2::date AS d, $3::timestamp AS ts, \
+             $4::timestamptz AS tz, $5::numeric AS dec, $6::jsonb AS j",
+            &params,
+            limit(1, 4096),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<DbUuid>("u").unwrap(), uuid);
+    assert_eq!(rows[0].get::<DbDate>("d").unwrap(), date);
+    assert_eq!(rows[0].get::<DbTimestamp>("ts").unwrap(), ts);
+    assert_eq!(rows[0].get::<DbTimestampTz>("tz").unwrap(), tstz);
+    assert_eq!(rows[0].get::<DbDecimal>("dec").unwrap(), dec);
+    let decoded_json: DbJson = rows[0].get("j").unwrap();
+    assert!(decoded_json.as_str().contains("\"ok\""));
+
+    let null_params = [
+        parameter(DbType::Uuid, Value::Null(DbType::Uuid)),
+        parameter(DbType::Date, Value::Null(DbType::Date)),
+        parameter(DbType::Timestamp, Value::Null(DbType::Timestamp)),
+        parameter(DbType::TimestampTz, Value::Null(DbType::TimestampTz)),
+        parameter(DbType::Decimal, Value::Null(DbType::Decimal)),
+        parameter(DbType::Json, Value::Null(DbType::Json)),
+    ];
+    let null_rows = lease
+        .fetch(
+            "SELECT $1::uuid AS u, $2::date AS d, $3::timestamp AS ts, \
+             $4::timestamptz AS tz, $5::numeric AS dec, $6::json AS j",
+            &null_params,
+            limit(1, 512),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_rows[0].get::<Option<DbUuid>>("u").unwrap(), None);
+    assert_eq!(null_rows[0].get::<Option<DbDate>>("d").unwrap(), None);
+    assert_eq!(null_rows[0].get::<Option<DbTimestamp>>("ts").unwrap(), None);
+    assert_eq!(
+        null_rows[0].get::<Option<DbTimestampTz>>("tz").unwrap(),
+        None
+    );
+    assert_eq!(null_rows[0].get::<Option<DbDecimal>>("dec").unwrap(), None);
+    assert_eq!(null_rows[0].get::<Option<DbJson>>("j").unwrap(), None);
+
+    lease.recycle().await.unwrap();
 }

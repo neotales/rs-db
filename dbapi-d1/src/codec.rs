@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 use neotales_dbapi::RowLimit;
-use neotales_dbapi::{Capabilities, DbError, DbType, ErrorKind, Row, Value};
+use neotales_dbapi::{Capabilities, ConstraintKind, DbError, DbType, ErrorKind, Row, Value};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
@@ -22,12 +22,17 @@ pub(crate) fn classify(message: Option<&str>) -> DbError {
     let Some(message) = message else {
         return DbError::new(ErrorKind::Connection);
     };
-    if message.contains("UNIQUE constraint failed")
-        || message.contains("FOREIGN KEY constraint failed")
-        || message.contains("NOT NULL constraint failed")
-        || message.contains("CHECK constraint failed")
-    {
-        return DbError::new(ErrorKind::Constraint);
+    if message.contains("UNIQUE constraint failed") {
+        return DbError::constraint(ConstraintKind::Unique);
+    }
+    if message.contains("FOREIGN KEY constraint failed") {
+        return DbError::constraint(ConstraintKind::ForeignKey);
+    }
+    if message.contains("NOT NULL constraint failed") {
+        return DbError::constraint(ConstraintKind::NotNull);
+    }
+    if message.contains("CHECK constraint failed") {
+        return DbError::constraint(ConstraintKind::Check);
     }
     if message.contains("database is locked") || message.contains("SQLITE_BUSY") {
         return DbError::new(ErrorKind::Busy);
@@ -772,5 +777,26 @@ mod tests {
         assert_eq!(cell(nested.into()), D1Cell::Invalid);
 
         assert_eq!(cell(JsValue::from(Object::new())), D1Cell::Invalid);
+    }
+
+    #[test]
+    fn classify_preserves_constraint_kind() {
+        use neotales_dbapi::ConstraintKind;
+        assert_eq!(
+            classify(Some("UNIQUE constraint failed: u.email")).constraint_kind(),
+            Some(ConstraintKind::Unique)
+        );
+        assert_eq!(
+            classify(Some("FOREIGN KEY constraint failed")).constraint_kind(),
+            Some(ConstraintKind::ForeignKey)
+        );
+        assert_eq!(
+            classify(Some("NOT NULL constraint failed: u.name")).constraint_kind(),
+            Some(ConstraintKind::NotNull)
+        );
+        assert_eq!(
+            classify(Some("CHECK constraint failed: positive_age")).constraint_kind(),
+            Some(ConstraintKind::Check)
+        );
     }
 }

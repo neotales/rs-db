@@ -10,13 +10,14 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0" }
-futures-util.workspace = true
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "mysql-rsa", "tls-rustls-ring"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0", features = ["pool"] }
+neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.0" }
+neotales-mysql-wire = { path = "../mysql-wire", version = "=0.0.0-alpha.0" }
 tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 getrandom.workspace = true
 testcontainers = "=0.28.0"
 tempfile = "3.24"

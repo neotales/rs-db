@@ -1,5 +1,8 @@
 //! Exclusive, connection-affine transaction ownership, independent of `SQLx`.
-use neotales_dbapi::{DbError, ErrorKind, IsolationLevel, Parameter, Row, RowLimit, TxOptions};
+use neotales_dbapi::{
+    DbError, Dialect, ErrorKind, IsolationLevel, Parameter, Row, RowLimit, TxOptions,
+    query::{Ident, savepoint_statements},
+};
 
 use super::{
     Lease, TransactionState, pg,
@@ -244,5 +247,113 @@ impl Transaction {
         self.lease.transaction = TransactionState::Autocommit;
         self.lease.in_flight = false;
         Ok(self.lease)
+    }
+
+    /// Creates a named savepoint inside this active PostgreSQL transaction.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` if `name` is not a valid SQL identifier, or a sanitized
+    /// connection/timeout error if the transaction is aborted or savepoint creation fails.
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let ident = Ident::new(name)?;
+        let (sql, _, _) = savepoint_statements(Dialect::Postgres, &ident)?;
+        self.run_active_savepoint(&sql, pg::CommandTag::Savepoint)
+            .await
+    }
+
+    /// Releases a previously created savepoint inside this active PostgreSQL transaction.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` if `name` is not a valid SQL identifier, or a sanitized
+    /// connection/timeout error if the transaction is aborted or release fails.
+    pub async fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let ident = Ident::new(name)?;
+        let (_, release_sql, _) = savepoint_statements(Dialect::Postgres, &ident)?;
+        let sql = release_sql.ok_or_else(|| error(ErrorKind::Unsupported))?;
+        self.run_active_savepoint(&sql, pg::CommandTag::Release)
+            .await
+    }
+
+    /// Rolls back work performed since savepoint `name`, restoring an aborted transaction back to
+    /// `Active` when the savepoint succeeds.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` if `name` is not a valid SQL identifier, or a sanitized
+    /// connection/timeout error if the rollback fails.
+    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let ident = Ident::new(name)?;
+        let (_, _, rollback_sql) = savepoint_statements(Dialect::Postgres, &ident)?;
+        if !matches!(
+            self.lease.transaction,
+            TransactionState::Active | TransactionState::Aborted
+        ) {
+            return Err(error(ErrorKind::Connection));
+        }
+        let budget = self.lease.pool.lifecycle_timeout();
+        let client = self
+            .lease
+            .check()
+            .map_err(|_| error(ErrorKind::Connection))?;
+        let outcome = tokio::time::timeout(
+            budget,
+            control(
+                client,
+                &rollback_sql,
+                pg::CommandTag::Rollback,
+                pg::TransactionStatus::Active,
+            ),
+        )
+        .await;
+        self.lease.in_flight = false;
+        match outcome {
+            Ok(Ok(())) => {
+                self.lease.transaction = TransactionState::Active;
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                self.lease.poisoned = true;
+                self.lease.connection.take();
+                Err(err)
+            }
+            Err(_) => {
+                self.lease.poisoned = true;
+                self.lease.connection.take();
+                Err(error(ErrorKind::Timeout))
+            }
+        }
+    }
+
+    async fn run_active_savepoint(
+        &mut self,
+        sql: &str,
+        expected_tag: pg::CommandTag,
+    ) -> Result<(), DbError> {
+        if self.lease.transaction != TransactionState::Active {
+            return Err(error(ErrorKind::Connection));
+        }
+        let budget = self.lease.pool.lifecycle_timeout();
+        let client = self
+            .lease
+            .check()
+            .map_err(|_| error(ErrorKind::Connection))?;
+        let outcome = tokio::time::timeout(
+            budget,
+            control(client, sql, expected_tag, pg::TransactionStatus::Active),
+        )
+        .await;
+        self.lease.in_flight = false;
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.lease.poisoned = true;
+                self.lease.connection.take();
+                Err(err)
+            }
+            Err(_) => {
+                self.lease.poisoned = true;
+                self.lease.connection.take();
+                Err(error(ErrorKind::Timeout))
+            }
+        }
     }
 }

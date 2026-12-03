@@ -53,15 +53,16 @@ do not round-trip as `Bool`.
 
 ## Scope
 
-`MySQL` implementation of the driver-neutral [`neotales_dbapi`] contract. The
-public API does not expose `SQLx` types.
+`MySQL` implementation of the driver-neutral [`neotales_dbapi`] contract backed by
+`neotales-mysql-wire` and `neotales-dbapi-tls`. There is zero `SQLx` in the
+normal or development dependency graph.
 
 [`neotales_dbapi`]: https://docs.rs/neotales-dbapi
 
-## Scope
+## Wire protocol and compatibility
 
-This crate speaks the `MySQL` client/server protocol through the `SQLx` `MySQL`
-driver. It is tested against `MySQL` 8.4 only. MariaDB compatibility is not
+This crate speaks the `MySQL` client/server protocol v10 through the pure-Rust
+`neotales-mysql-wire` driver. It is tested against `MySQL` 8.4 only. MariaDB compatibility is not
 claimed: the wire protocol overlaps, but authentication plugins, error numbers,
 DDL behaviour and SQL syntax differ and no MariaDB server is in this crate's
 test lane. `ClickHouse` exposes a MySQL interface, but its statements,
@@ -113,8 +114,8 @@ way to disable TLS, and it accepts numeric loopback hosts only. There is no
 silent fallback from a requested TLS mode.
 
 Statement and slow-statement logging are disabled on provider connections so
-SQL text and embedded literals are not emitted. Pool lifecycle logging remains
-at `SQLx` defaults; it does not include SQL or bound values.
+SQL text and embedded literals are not emitted. Pool lifecycle operations use
+`neotales_dbapi::pool::AsyncPool` and emit no unrequested SQL or bound values.
 
 ## Trusted SQL and trusted database objects
 
@@ -223,14 +224,14 @@ the session is returned. A server or session inherited with `autocommit=0` is
 overridden; if the read-back is not 1, acquisition fails closed. Public `SET`
 statements that would change `autocommit` are rejected.
 
-`SQLx` appends `PIPES_AS_CONCAT` to the session `sql_mode` by default, and some
-MySQL-protocol servers, including `Vitess` `vtgate`, reject that addition at
-connect time. This provider disables the addition, so `||` keeps whatever
-meaning the server's configured `sql_mode` gives it. The provider never uses
-`||` for concatenation and the placeholder scanner does not depend on it.
-Trusted SQL that relied on the old appended mode must use `CONCAT(...)`; a
-public `SET` that changes `sql_mode` is rejected. The fail-closed rejection of
-`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` is unchanged.
+This provider leaves `PIPES_AS_CONCAT` disabled unless the server enables it,
+because some MySQL-protocol servers, including `Vitess` `vtgate`, reject adding
+it at connect time. Thus `||` keeps whatever meaning the server's configured
+`sql_mode` gives it. The provider never uses `||` for concatenation and the
+placeholder scanner does not depend on it.
+Trusted SQL must use `CONCAT(...)`; a public `SET` that changes `sql_mode` is
+rejected. The fail-closed rejection of `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`
+is unchanged.
 
 `MySQL` does not support nested transactions. Use one exclusive session for an
 interactive transaction, never independent pool requests.

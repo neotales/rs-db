@@ -7,9 +7,11 @@ use std::{
 };
 
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, ErrorKind, ExecuteOptions, IsolationLevel,
-    Pool, PoolDefaults, QueryOptions, Reader, Session, TimeoutSetting, Transaction, TxOptions,
+    BufferedReader, Capabilities, DbError, DbFuture, Dialect, ErrorKind, ExecuteOptions,
+    IsolationLevel, Pool, PoolDefaults, QueryOptions, Reader, Session, TimeoutSetting, Transaction,
+    TxOptions,
 };
+use neotales_dbapi_tls::TlsMode;
 use tokio::sync::Notify;
 
 use crate::experimental::{self, Config, Lease, Profile, VerifiedTls};
@@ -200,6 +202,25 @@ impl PostgresPool {
         Ok(Self::wrap(pool, policy))
     }
 
+    /// Creates a lazy pool using the specified [`TlsMode`].
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for unsupported/invalid configuration or trust roots.
+    pub fn connect_with_tls(
+        config: Config,
+        tls_mode: TlsMode,
+        policy: PoolOptions,
+    ) -> Result<Self, DbError> {
+        let pool = experimental::Pool::connect_with_tls(
+            config,
+            tls_mode,
+            policy.max_connections,
+            policy.profile,
+        )?
+        .with_idle_ttl(policy.idle_ttl);
+        Ok(Self::wrap(pool, policy))
+    }
+
     fn wrap(pool: experimental::Pool, policy: PoolOptions) -> Self {
         Self(Arc::new(Shared {
             pool,
@@ -264,6 +285,18 @@ impl Pool for PostgresPool {
         }
     }
 
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Postgres)
+    }
+
+    fn close(&self) {
+        PostgresPool::close(self);
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        Box::pin(PostgresPool::wait_for_cleanup(self))
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.0.policy.defaults()
     }
@@ -316,6 +349,10 @@ impl PgSession {
 }
 
 impl Session for PgSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Postgres)
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.shared.policy.defaults()
     }
@@ -335,8 +372,14 @@ impl Session for PgSession {
                 .shared
                 .policy
                 .budget(options.provider_execute_options())?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::Postgres)?;
             self.lease()?
-                .execute_bounded(sql, &options.parameters, Some(budget))
+                .execute_bounded(
+                    resolved_sql.as_ref(),
+                    resolved_params.as_ref(),
+                    Some(budget),
+                )
                 .await
         })
     }
@@ -354,9 +397,16 @@ impl Session for PgSession {
                 .shared
                 .policy
                 .budget(options.provider_execute_options())?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::Postgres)?;
             let rows = self
                 .lease()?
-                .fetch_bounded(sql, &options.parameters, limit, Some(budget))
+                .fetch_bounded(
+                    resolved_sql.as_ref(),
+                    resolved_params.as_ref(),
+                    limit,
+                    Some(budget),
+                )
                 .await?;
             Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>)
         })
@@ -415,6 +465,10 @@ impl PgTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for PgTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Postgres)
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.policy.defaults()
     }
@@ -430,8 +484,10 @@ impl<'session> Transaction<'session> for PgTransaction<'session> {
             }
             options.prepare_execute_provider(self.policy.defaults())?;
             let budget = self.policy.budget(options.provider_execute_options())?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::Postgres)?;
             self.transaction()?
-                .execute_with_budget(sql, &options.parameters, budget)
+                .execute_with_budget(resolved_sql.as_ref(), resolved_params.as_ref(), budget)
                 .await
         })
     }
@@ -446,9 +502,16 @@ impl<'session> Transaction<'session> for PgTransaction<'session> {
             }
             let limit = options.prepare_provider(self.policy.defaults())?;
             let budget = self.policy.budget(options.provider_execute_options())?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::Postgres)?;
             let rows = self
                 .transaction()?
-                .fetch_with_budget(sql, &options.parameters, limit, budget)
+                .fetch_with_budget(
+                    resolved_sql.as_ref(),
+                    resolved_params.as_ref(),
+                    limit,
+                    budget,
+                )
                 .await?;
             Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>)
         })
@@ -488,5 +551,14 @@ impl<'session> Transaction<'session> for PgTransaction<'session> {
             *self.slot = Some(lease);
             Ok(())
         })
+    }
+    fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move { self.transaction()?.savepoint(name).await })
+    }
+    fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move { self.transaction()?.release_savepoint(name).await })
+    }
+    fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
+        Box::pin(async move { self.transaction()?.rollback_to_savepoint(name).await })
     }
 }

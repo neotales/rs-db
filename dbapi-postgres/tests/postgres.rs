@@ -158,16 +158,22 @@ async fn public_types_nulls_bounds_and_native_positions() {
     drop(session);
     pool.wait_for_cleanup().await.unwrap();
     assert_eq!(rows[0].get::<i64>("i").unwrap(), i64::MIN);
-    for (sql, bound) in [
+    for (sql, bound, expected) in [
         (
             "SELECT '界'::text AS \"é\" FROM generate_series(1,2)",
             RowLimit::new(2, 9).unwrap(),
+            ErrorKind::Overflow,
         ),
         (
             "SELECT 1::bigint AS n FROM generate_series(1,2)",
             RowLimit::new(1, 100).unwrap(),
+            ErrorKind::Overflow,
         ),
-        ("SELECT 'NaN'::float8", RowLimit::new(1, 100).unwrap()),
+        (
+            "SELECT 'NaN'::float8",
+            RowLimit::new(1, 100).unwrap(),
+            ErrorKind::WriteOutcomeUnknown,
+        ),
     ] {
         let mut session = erased.acquire_async().await.unwrap();
         assert_eq!(
@@ -176,7 +182,7 @@ async fn public_types_nulls_bounds_and_native_positions() {
                 .await
                 .unwrap_err()
                 .kind(),
-            ErrorKind::WriteOutcomeUnknown
+            expected
         );
     }
     pool.close();

@@ -196,7 +196,7 @@ async fn arity_savepoints_preserve_prior_writes_and_support_values_nulls_and_scr
         ErrorKind::InvalidArgument
     );
     assert_eq!(
-        tx.fetch("SELECT now()", &[], limit())
+        tx.fetch("SELECT now()::timetz", &[], limit())
             .await
             .unwrap_err()
             .kind(),

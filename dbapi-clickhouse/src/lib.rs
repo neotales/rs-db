@@ -23,8 +23,8 @@ use std::{
 use futures_util::StreamExt;
 use klickhouse::{Client, KlickhouseError, QueryEvent};
 use neotales_dbapi::{
-    BufferedReader, Capabilities, DbError, DbFuture, ErrorKind, ExecuteOptions, Parameter, Pool,
-    PoolDefaults, QueryOptions, QuerySetting, Reader, Session, TelemetryOutcome, Transaction,
+    BufferedReader, Capabilities, DbError, DbFuture, Dialect, ErrorKind, ExecuteOptions, Parameter,
+    Pool, PoolDefaults, QueryOptions, QuerySetting, Reader, Session, TelemetryOutcome, Transaction,
     TxOptions,
 };
 
@@ -124,6 +124,10 @@ impl ClickHousePoolProvider {
 }
 
 impl Pool for ClickHousePoolProvider {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::ClickHouse)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: false,
@@ -217,13 +221,17 @@ impl ClickHouseSession {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(unknown());
         }
-        let parameters = prepare_no_count(sql, &options.parameters)?;
+        let (resolved_sql, resolved_params) =
+            options.resolve_for_dialect(sql, Dialect::ClickHouse)?;
+        let parameters = prepare_no_count(&resolved_sql, &resolved_params)?;
         let guard = PoisonGuard::arm(Arc::clone(&self.poisoned));
         let work = async {
             let result = if parameters.is_empty() {
-                self.client.query_events(sql, None).await
+                self.client.query_events(resolved_sql.as_ref(), None).await
             } else {
-                self.client.query_bound_validated(sql, parameters).await
+                self.client
+                    .query_bound_validated(resolved_sql.as_ref(), parameters)
+                    .await
             };
             let mut events = match result {
                 Ok(events) => events,
@@ -255,6 +263,10 @@ impl ClickHouseSession {
 }
 
 impl Session for ClickHouseSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::ClickHouse)
+    }
+
     fn defaults(&self) -> PoolDefaults {
         self.defaults
     }
@@ -284,15 +296,19 @@ impl Session for ClickHouseSession {
             if self.poisoned.load(Ordering::Acquire) {
                 return Err(unknown());
             }
-            let scan = sql::scan(sql)?;
-            sql::check_fetch(sql, &scan)?;
-            let parameters = params::bind(&scan, &options.parameters)?;
+            let (resolved_sql, resolved_params) =
+                options.resolve_for_dialect(sql, Dialect::ClickHouse)?;
+            let scan = sql::scan(&resolved_sql)?;
+            sql::check_fetch(&resolved_sql, &scan)?;
+            let parameters = params::bind(&scan, &resolved_params)?;
             let guard = PoisonGuard::arm(Arc::clone(&self.poisoned));
             let work = async {
                 let events = if parameters.is_empty() {
-                    self.client.query_events(sql, None).await
+                    self.client.query_events(resolved_sql.as_ref(), None).await
                 } else {
-                    self.client.query_bound_validated(sql, parameters).await
+                    self.client
+                        .query_bound_validated(resolved_sql.as_ref(), parameters)
+                        .await
                 };
                 match events {
                     Ok(events) => collect::collect(events, limit).await,

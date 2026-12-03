@@ -16,6 +16,7 @@ fn public_provider_uses_only_the_quiet_verified_transport() {
     assert!(output.status.success());
     let graph = String::from_utf8(output.stdout).unwrap();
     assert!(!graph.contains("sqlx"));
+    assert!(!graph.contains("openssl"));
     assert!(graph.contains("neotales-tokio-postgres v"));
-    assert!(graph.contains("neotales-dbapi-postgres-tls v"));
+    assert!(graph.contains("neotales-dbapi-tls v"));
 }

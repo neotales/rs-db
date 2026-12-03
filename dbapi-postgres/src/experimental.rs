@@ -40,9 +40,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neotales_dbapi_postgres_tls::VerifiedCancel;
-/// Explicit verified trust store for the default TLS transport.
-pub use neotales_dbapi_postgres_tls::VerifiedTls;
+pub use crate::tls::VerifiedTls;
+use crate::tls::{self, VerifiedCancel};
+use neotales_dbapi_tls::{TlsConnector, TlsMode};
 use neotales_tokio_postgres as pg;
 /// Fork configuration and parameter interoperability for this experimental API.
 pub use neotales_tokio_postgres::{Config, types::ToSql};
@@ -59,6 +59,8 @@ pub use transaction::Transaction;
 enum Transport {
     /// Only for a disposable local server; never selected implicitly.
     LoopbackPlaintextForTests,
+    /// Explicit plaintext opt-in (e.g. private/container network).
+    Plaintext,
     Verified(VerifiedTls),
 }
 
@@ -288,6 +290,28 @@ impl Pool {
         Self::build(config, Transport::LoopbackPlaintextForTests, max, profile)
     }
 
+    /// Creates a lazy pool using the specified [`TlsMode`].
+    ///
+    /// # Errors
+    /// Returns `InvalidPolicy` for invalid capacity, hosts, trust anchors, or unsupported options.
+    pub fn connect_with_tls(
+        config: pg::Config,
+        tls_mode: TlsMode,
+        max: usize,
+        profile: Profile,
+    ) -> Result<Self, Error> {
+        let transport = match tls_mode {
+            TlsMode::VerifyFull(roots) => {
+                let connector = TlsConnector::new(&roots).map_err(|_| Error::InvalidPolicy)?;
+                Transport::Verified(VerifiedTls::from_connector(connector))
+            }
+            TlsMode::PlaintextLoopbackOnly => Transport::LoopbackPlaintextForTests,
+            TlsMode::Plaintext => Transport::Plaintext,
+            TlsMode::InsecureEncrypted => return Err(Error::InvalidPolicy),
+        };
+        Self::build(config, transport, max, profile)
+    }
+
     fn build(
         config: pg::Config,
         transport: Transport,
@@ -380,7 +404,7 @@ impl Pool {
 
     async fn establish(&self) -> Result<(pg::Client, DriverFuture, Canceller), Error> {
         match &self.0.transport {
-            Transport::LoopbackPlaintextForTests => {
+            Transport::LoopbackPlaintextForTests | Transport::Plaintext => {
                 let mut config = self.0.config.clone();
                 config.ssl_mode(pg::config::SslMode::Disable);
                 let (client, driver) = config
@@ -391,10 +415,9 @@ impl Pool {
                 Ok((client, Box::pin(driver), canceller))
             }
             Transport::Verified(tls) => {
-                let (client, driver, cancel) =
-                    neotales_dbapi_postgres_tls::connect(&self.0.config, tls.clone())
-                        .await
-                        .map_err(|_| Error::Connection)?;
+                let (client, driver, cancel) = tls::connect(&self.0.config, tls.clone())
+                    .await
+                    .map_err(|_| Error::Connection)?;
                 Ok((client, Box::pin(driver), Canceller::Verified(cancel)))
             }
         }

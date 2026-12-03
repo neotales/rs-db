@@ -16,10 +16,11 @@ use std::{
 
 use futures_util::TryStreamExt;
 use neotales_dbapi::{
-    Capabilities, DbEvent, DbType, ErrorKind, Operation, Parameter, PolicyPool, Pool, PoolPolicy,
-    QueryOptions, Row, RowLimit, Session, TelemetryOutcome, TxOptions, Value,
+    Capabilities, DbDate, DbDecimal, DbEvent, DbTimestamp, DbType, DbUuid, ErrorKind, Operation,
+    Parameter, PolicyPool, Pool, PoolPolicy, QueryOptions, Row, RowLimit, Session,
+    TelemetryOutcome, TxOptions, Value,
 };
-use neotales_dbapi_mariadb::{MariaDbConfig, MariaDbPoolProvider, MariaDbTls};
+use neotales_dbapi_mariadb::{DecodePolicy, MariaDbConfig, MariaDbPoolProvider, MariaDbTls};
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
     core::{AccessMode, Mount, WaitFor, wait::LogWaitStrategy},
@@ -329,6 +330,7 @@ async fn mariadb_provider_contract() {
 
     database_selection_cannot_leak(port, &password).await;
     round_trips_supported_types(&provider).await;
+    round_trips_rich_types(port, &password).await;
     reader_is_bounded_and_single_set(&provider).await;
     mariadb_specific_types_and_check_errors(&provider).await;
     constraint_errors_are_sanitized(&provider).await;
@@ -616,7 +618,7 @@ async fn round_trips_supported_types(provider: &MariaDbPoolProvider) {
         .unwrap_err();
     assert_eq!(overflow.kind(), ErrorKind::Overflow);
 
-    // An unsupported column type fails the row rather than inventing text.
+    // Under StrictDbapi (default), extended SQL column types fail closed rather than inventing text.
     let mut session = provider.acquire_async().await.unwrap();
     let decode = session
         .fetch_all_async(
@@ -629,6 +631,68 @@ async fn round_trips_supported_types(provider: &MariaDbPoolProvider) {
 
     let mut session = provider.acquire_async().await.unwrap();
     drop_table(session.as_mut(), table).await;
+}
+
+async fn round_trips_rich_types(port: u16, password: &str) {
+    let provider = MariaDbPoolProvider::connect(
+        MariaDbConfig::plaintext_loopback("127.0.0.1", port, "root", "neotales_test")
+            .unwrap()
+            .password(password)
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .decode_policy(DecodePolicy::Extended),
+    )
+    .await
+    .unwrap();
+    let mut session = provider.acquire_async().await.unwrap();
+    let table = "neotales_mariadb_rich_types";
+    drop_table(session.as_mut(), table).await;
+    run(
+        session.as_mut(),
+        &format!(
+            "CREATE TABLE `{table}` (
+                id BIGINT PRIMARY KEY,
+                dec_col DECIMAL(18, 4) NOT NULL,
+                date_col DATE NOT NULL,
+                dt_col DATETIME(6) NOT NULL,
+                uuid_col VARCHAR(36) NULL
+            )"
+        ),
+    )
+    .await;
+    let uuid = DbUuid::parse("123e4567-e89b-12d3-a456-426614174000").unwrap();
+    let dec = DbDecimal::new("12345.6789").unwrap();
+    let date = DbDate::from_ymd(2026, 3, 15).unwrap();
+    let ts = DbTimestamp::parse("2026-03-15T12:34:56.789012").unwrap();
+
+    session
+        .execute_async(
+            &format!("INSERT INTO `{table}` VALUES (?, ?, ?, ?, ?)"),
+            QueryOptions::new().bind_all(&[
+                i64_parameter(1),
+                Parameter::new(DbType::Decimal, Value::Decimal(dec.as_str().to_owned())).unwrap(),
+                Parameter::new(DbType::Date, Value::Date(date.unix_days())).unwrap(),
+                Parameter::new(DbType::Timestamp, Value::Timestamp(ts.unix_micros())).unwrap(),
+                Parameter::new(DbType::Uuid, Value::Uuid(*uuid.as_bytes())).unwrap(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let rows = fetch(
+        session.as_mut(),
+        &format!("SELECT dec_col, date_col, dt_col, uuid_col FROM `{table}` WHERE id = 1"),
+        &[],
+    )
+    .await;
+    assert_eq!(rows[0].get::<DbDecimal>("dec_col").unwrap(), dec);
+    assert_eq!(rows[0].get::<DbDate>("date_col").unwrap(), date);
+    assert_eq!(rows[0].get::<DbTimestamp>("dt_col").unwrap(), ts);
+    assert_eq!(rows[0].get::<DbUuid>("uuid_col").unwrap(), uuid);
+
+    drop_table(session.as_mut(), table).await;
+    drop(session);
+    provider.close().await;
 }
 
 #[allow(clippy::too_many_lines)] // One ordered MariaDB type and constraint contract.

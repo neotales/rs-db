@@ -1,6 +1,6 @@
 # neotales-dbapi-sqlite
 
-SQLite provider for `neotales-dbapi`, backed by `SQLx` with statement logging disabled.
+SQLite provider for `neotales-dbapi` built directly on `rusqlite`, with no SQLx in its graph.
 
 By [x0craft](https://github.com/x0craft).
 
@@ -12,265 +12,261 @@ By [x0craft](https://github.com/x0craft).
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-sqlite
-cargo add tokio --features macros,rt-multi-thread
 ```
 
 ## What you can do 🔧
 
-**Open a file-backed database and run a transaction.** `SqlitePoolProvider::connect` opens the
-pool; `acquire_sqlite` returns an exclusive session with immediate-transaction support. The
-database file is created when absent. This is a complete program.
+**Use the same DBAPI traits over rusqlite.** Each physical connection is owned by one blocking
+worker thread; async callers await a reply instead of blocking the executor.
 
-```rust
-use neotales_dbapi::{DbError, Pool, QueryOptions, RowLimit};
-use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
+```rust,no_run
+use std::time::Duration;
+use neotales_dbapi::{Pool, QueryOptions, RowLimit};
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
-#[tokio::main]
-async fn main() -> Result<(), DbError> {
+async fn query() -> Result<(), neotales_dbapi::DbError> {
     let provider = SqlitePoolProvider::connect(
-        SqliteConfig::new("audit.sqlite")
-            .busy_timeout(std::time::Duration::from_secs(2))
-            .max_connections(4)
-            .durability(SqliteDurability::Durable),
+        SqliteConfig::new("app.sqlite")
+            .busy_timeout(Duration::from_secs(2))
+            .max_connections(4),
     )
     .await?;
-
-    let mut session = provider.acquire_sqlite().await?;
-    let mut transaction = session.begin_immediate_async().await?;
-    transaction
-        .execute_async(
-            "CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, event TEXT NOT NULL)",
-            QueryOptions::new(),
-        )
-        .await?;
-    transaction.commit_async().await?;
-
+    let mut session = provider.acquire_async().await?;
     let row = session
         .fetch_one_async(
-            "SELECT count(*) AS n FROM audit",
+            "SELECT 1 AS answer",
             QueryOptions::new().limit(RowLimit::new(1, 64)?),
         )
         .await?;
-    let count: i64 = row.read("n")?;
-    println!("{count} audit rows");
+    assert_eq!(row.get::<i64>("answer")?, 1);
     Ok(())
 }
 ```
 
-Run the same connection shape without the durability policy in
-[`examples/connect_and_query.rs`](examples/connect_and_query.rs), or run this durable program as
-[`examples/durable_transaction.rs`](examples/durable_transaction.rs):
+**Keep SQLx out of the runtime graph.** `bundled` compiles the vendored SQLite source by default;
+`eng/check-sqlite-no-sqlx.sh` verifies the normal dependency graph.
 
-```sh
-cargo run -p neotales-dbapi-sqlite --example connect_and_query
-cargo run -p neotales-dbapi-sqlite --example durable_transaction
-```
+**Choose a session only when you need the concrete API.** `acquire_sync_sqlite` and
+`begin_immediate` are the synchronous counterparts; the trait paths stay driver-neutral.
 
-**Choose the durability policy per pool.** `SqliteDurability::Inherit` changes nothing.
-`SqliteDurability::Durable` opens every connection with `journal_mode=WAL` and
-`synchronous=FULL`, reads both back, and revalidates them before every write, transaction,
-trusted script, and `COMMIT`.
-
-**Use a native blocking consumer.** The synchronous traits and `blocking::BlockingPool` work
-without changing the provider. Explicit per-statement timeouts are rejected with `Unsupported`;
-the configured busy timeout is a SQLite lock wait, not a statement deadline.
 
 ## Scope
 
-Configure it with `SqliteConfig` (file path, busy timeout, maximum connections, and durability
-policy), then open it with `SqlitePoolProvider::connect`. No SQLx type appears in the public API.
-`acquire_sqlite` returns a session implementing `ImmediateTransaction`, whose immediate begin
-issues `BEGIN IMMEDIATE` on that same exclusive connection.
+SQLite provider for `neotales-dbapi` built directly on [`rusqlite`](https://crates.io/crates/rusqlite). It implements the asynchronous and synchronous traits, option types, rows,
+limits, and sanitized errors without `SQLx` anywhere in its dependency graph.
 
-SQLite inherits the portable no-statement-timeout default. Its configured busy timeout is a
-separate SQLite lock-wait setting, not a deadline for arbitrary SQL. Explicit per-statement
-timeouts are rejected with `Unsupported` before dispatch.
+`neotales-dbapi-sqlite` implements DBAPI's `SqlitePool` extension and is used by
+`neotales-migration-sqlite` through the driver-neutral `neotales_dbapi` traits.
 
-## Durability policy
+Use DBAPI's `SqlitePolicyPool` when telemetry or SQL capture is needed. It
+retains the immediate-transaction extension and delegates policy behavior to the
+same observer/capture implementation as `PolicyPool`; telemetry and SQL capture
+remain opt-in, session/transaction statements are never retried, and observers
+receive only sanitized fixed-cardinality events unless SQL capture is explicitly
+enabled.
 
-`SqliteConfig::durability` selects a per-pool policy. The default, `SqliteDurability::Inherit`,
-changes nothing and leaves SQLite's own journal mode and `synchronous` setting in effect.
+## Why rusqlite
 
-`SqliteDurability::Durable` opens every physical connection with
-`journal_mode=WAL` and `synchronous=FULL` in the SQLx connect options. At open and before every
-`execute_async`, `fetch_async`, transaction statement, `begin_async`, `begin_immediate_async`, trusted script, and `COMMIT`,
-the provider reads `pragma_journal_mode`, `pragma_synchronous`, and `pragma_database_list`, and
-compares the main-file identity with the one recorded at open. A different value, a changed file
-identity, a non-file-backed main database, or a failed read discards that connection and returns a
-sanitized `DbError` (`Unsupported`, `Busy`, `Connection`, or another driver-derived kind); no
-unverified connection is used. A replacement connection opened after a discard is checked at its
-acquisition as well.
+- Safe wrapper over SQLite's C API. All `unsafe` lives in rusqlite/libsqlite3-sys; this crate is
+  covered by the workspace's `unsafe_code = "forbid"`.
+- Exposes the pieces this contract needs: an `InterruptHandle` for cancellation, declared column
+  types for typed nulls, prepared-statement caching, raw positional binding, and an autocommit
+  check for transaction state.
+- `bundled` compiles the vendored SQLite source with `cc`, so no system package or preinstalled
+  `libsqlite3` is required. The default build uses it. Disable default features to link the
+  platform library instead.
+- The selected version, `rusqlite 0.39`, uses `libsqlite3-sys 0.37` with the `bundled`
+  feature enabled by default so no preinstalled native library is required.
+- Native targets only. The `bundled` build compiles the vendored C source. WebAssembly needs a
+  different rusqlite configuration and is out of scope for this provider.
 
-A failed pre-commit check does not dispatch `COMMIT`. It is not reported as
-`CommitOutcomeUnknown`; the connection is discarded and SQLite rolls back its open transaction when
-the connection closes. A single `PRAGMA` statement is permitted because the migration backend sets
-`busy_timeout` and the spill reads `encoding`. If it changes the durability policy, the next
-boundary fails closed and the session must be discarded; a restoring `PRAGMA` on the same session
-is not dispatched.
+## Usage
 
-### Durable script constraint
+```rust,no_run
+use std::time::Duration;
+use neotales_dbapi::{DbError, Pool, QueryOptions, RowLimit, Session};
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
-A trusted script executes several statements before returning, so it could change the policy and
-write in one call. Durable sessions reject a trusted script that contains `pragma`, `attach`,
-`detach`, or `load_extension` anywhere, including comments and string literals. This is a
-conservative byte exclusion, not a SQL parser: SQLite requires the literal keyword for those
-statements, so excluding it prevents them from running, and a script that uses one of those words
-as an ordinary identifier or literal is also rejected. Durable sessions reject `ATTACH`/`DETACH`
-as the leading command of a single statement. Attached databases are outside this policy.
-
-The policy requires a stable, file-backed database path and a filesystem that supports SQLite
-shared memory and locking. `:memory:`, `file:` URIs with `mode=memory`, and the `memdb` VFS are
-rejected with `InvalidArgument` before any connection is opened. A competing connection can stop
-the initial change to WAL; the open then fails closed instead of retaining the previous mode.
-A custom memory-backed VFS cannot be recognized from its name, so use a real file-backed path.
-Prefer an absolute path: the main-file identity is resolved from the path at each check, so a
-changed working directory or a retargeted symlink makes the check fail closed. The check is
-check-time evidence, not inode pinning: an ABA replacement that restores the path before the next
-check is not detected, and non-Unix platforms compare the canonical path only.
-
-`Durable` is a connection-level policy, not proof against power loss. Filesystem and storage-device
-write caches, WAL checkpointing, backups, and retained event copies remain the application's
-responsibility. It also does not change unrelated pool settings such as the busy timeout, maximum
-connections, page cache, page size, foreign keys, or statement logging.
-
-```rust
-use neotales_dbapi::DbError;
-use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
-
-#[tokio::main]
-async fn main() -> Result<(), DbError> {
-    let provider = SqlitePoolProvider::connect(
-        SqliteConfig::new("audit.sqlite")
-            .durability(SqliteDurability::Durable),
+async fn example() -> Result<(), DbError> {
+let provider = SqlitePoolProvider::connect(
+    SqliteConfig::new("app.sqlite")
+        .busy_timeout(Duration::from_secs(2))
+        .max_connections(4),
+)
+.await?;
+let mut session = provider.acquire_async().await?;
+let row = session
+    .fetch_one_async(
+        "SELECT 1 AS answer",
+        QueryOptions::new().limit(RowLimit::new(1, 64)?),
     )
     .await?;
-
-    // Use the provider here. Dropping it closes its idle connections.
-    drop(provider);
-    Ok(())
+assert_eq!(row.get::<i64>("answer")?, 1);
+Ok(())
 }
 ```
 
-Fetches detach all rows. The aggregate byte limit counts UTF-8 bytes in every returned column
-name plus portable value payload bytes: bool 1, integer/float 8, text/blob length, and typed
-null 0. The byte, row, and result-set ceilings are checked as each row is decoded, before it is added to
-the result. An excess fails the entire fetch; no partial rows are returned. One executable statement
-has one result set, so `has_next_set_async` returns `false` and the batch fits any validated `max_sets`.
+Synchronous-only callers use `SqlitePoolProvider::connect_sync`, `acquire_sync_sqlite`, and the
+`neotales_dbapi::sync` traits. The concrete `SqliteSession` also exposes `begin_immediate`, the
+synchronous counterpart of `ImmediateTransaction::begin_immediate_async`.
 
-SQLite dynamic storage classes are decoded strictly: INTEGER as `i64`, REAL as `f64`, TEXT as
-UTF-8 `String`, BLOB as bytes, and NULL as a typed null inferred from the result column's declared
-type affinity. When SQLite supplies no declared type (for example, a bare `NULL` expression), the
-provider uses `Text`. SQLite has no distinct boolean storage class. Parameters declared `Bool` bind
-as integer 0/1; returned integers are `I64`, not booleans.
+## Worker and pool model
 
-An installed SQLite progress handler replaces any existing handler. It stays installed while an
-internal pooled connection is idle and is replaced on the provider's next acquisition; callers
-cannot access this private pool. Dropping an unfinished operation requests interruption and
-discards its connection; progress callbacks interrupt VM
-execution, not blocked user functions, VFS calls, or a busy handler. Busy timeout bounds lock
-waits, but prompt cancellation is not guaranteed. A canceled/failed transaction connection is
-discarded to avoid reuse after implicit rollback or stale SQLx transaction state. Discarding the
-last connection can destroy a private in-memory database.
+`rusqlite::Connection` is `Send` but not `Sync` and uses interior mutability. Each physical
+connection is owned for its whole life by one blocking worker thread. Callers exchange owned
+commands and owned rows over channels:
 
-Ordinary `execute_async` and `fetch_async` accept exactly one executable statement. A conservative lexical
-check recognizes common SQLite quote and comment delimiters but is not a SQL parser; ambiguous or
-malformed input is rejected. It also rejects ordinary `CREATE TRIGGER` definitions containing
-body semicolons. Ordinary parameterized statements accept either anonymous `?` placeholders or
-indexed `?NNN` placeholders, but reject SQL mixing the forms. Use trusted script SQL for trigger
-definitions or intentional multi-statement execution; scripts must not manage transactions,
-attach databases, or create external side effects.
+- Async callers await a one-shot reply and never block the executor.
+- Sync callers block on a reply.
+- The pool bounds live workers by `max_connections`, reuses clean idle workers for `idle_ttl`, and
+  pings a reused worker before handing it out.
+- Opening a connection, durability readback, schema work, and statement execution all run on the
+  worker thread.
 
-Standalone pool/session `execute_async` and `fetch_async` reject transaction-control commands before dispatch;
-use the transaction interfaces instead. Leading commands must be unquoted ASCII tokens after
-ASCII space, tab, CR, LF, form feed, or line/block comments. Other prefix forms, including BOM and
-vertical tab, fail closed with `InvalidArgument`, even when SQLite accepts them for ordinary SQL.
-This is lexical screening of the leading command, not a general SQL parser.
+A worker is **quarantined** after any dispatched failure, interrupted or abandoned operation, or
+panic. It reports the result and then closes; its connection is never reused. Capacity remains
+held by the worker thread until it actually stops, so dropping a future never frees a slot while
+its statement may still be running.
 
-Validation failures detected before dispatch—including unsupported options, NUL-containing SQL,
-placeholder/parameter count mismatches, mixed placeholder forms, and multiple statements—leave a
-live session/transaction unchanged.
-Dispatched statement errors or interruption invalidate and discard the connection; callers must
-not assume the transaction remains usable. A failed/interrupted transaction is never committed.
-If a dispatched standalone write's result itself is unknown, the provider returns
-`WriteOutcomeUnknown`. If a dispatched commit's result itself is unknown, it returns
-`CommitOutcomeUnknown`. Neither category is retried or downgraded to a cancellation/deadline.
-Standalone fetches can execute `INSERT ... RETURNING`; their transport/interruption failures
-conservatively report `WriteOutcomeUnknown` too, rather than assuming fetch means read-only.
+Dropping a session with an open transaction closes the worker, which rolls the transaction back in
+SQLite. Dropping a transaction without commit or rollback invalidates the session. A dispatched
+`COMMIT` whose result is unknown is `CommitOutcomeUnknown`, never a rollback claim.
 
-For per-pool convenience methods, policy, and telemetry, wrap the provider in
-`neotales_dbapi::PolicyPool`. SQL capture is opt-in because SQL literals and
-comments can contain secrets; SQLx statement logging remains disabled. Policy
-events never include parameter values, rows, affected-row counts, driver
-messages, or connection strings. `RetryPolicy::Disabled` is the default.
-Standalone pool `execute_async`/`fetch_async` retries require an explicit
-`ReplaySafety::ExplicitlyReplaySafe` per-operation assertion and caller-supplied
-`RetryRuntime`; pool/session transaction methods, scripts, and commit outcomes
-are never retried. Busy and Connection errors are candidates; Timeout is opt-in.
-Acquisition and transaction begin/commit/rollback boundaries are not separately
-observed.
+## Semantics
 
-## Keyset paging example
+- **Positional parameters.** SQLite `?` and `?NNN` forms are accepted, but not mixed. Named forms
+  (`:name`, `@name`, `$name`) are rejected as `Unsupported`. Parameter count must match the
+  highest placeholder. SQL is never rewritten.
+- **Booleans.** SQLite has no boolean storage class. `Bool` parameters bind as integer 0/1 and
+  fetched integers remain `I64`.
+- **Typed nulls.** A SQL null is typed from the column's declared affinity: `INT*` → `I64`,
+  `REAL`/`FLOA`/`DOUB` → `F64`, `BLOB` → `Bytes`, `BOOL*` → `Bool`, anything else or no declared
+  type → `Text`. An expression without a declared type therefore yields a `Text` null.
+- **Limits.** `RowLimit` bounds rows, portable bytes (column-name UTF-8 plus payload), and result
+  sets. Fetches materialize one bounded set, fail with `Overflow` rather than truncate, and return
+  no partial rows. `has_next_set_async` returns `false`.
+- **Foreign keys.** Enabled on every connection.
+- **Statements.** Ordinary statement calls accept one executable statement, with optional trailing
+  semicolons/comments. The lexical boundary check is conservative and rejects, for example, an
+  ordinary `CREATE TRIGGER` body containing a semicolon. Use a trusted script for that.
+- **Transaction control.** Standalone pool/session statement calls reject `BEGIN`, `COMMIT`,
+  `ROLLBACK`, `SAVEPOINT`, and `RELEASE` before dispatch. Use the transaction traits.
+- **Scripts.** Trusted scripts are unparameterized and may contain multiple statements. They are
+  trusted input: do not manage transactions or create external side effects.
 
-`examples/keyset_paging.rs` runs the provider-neutral multi-request pager against an in-memory
-database with a hand-written `PageSource`. It shows both a cross-tenant administrative scan and a
-tenant-scoped scan whose authorized tenant is a separate predicate, not the continuation cursor. The
-reusable source is `examples/support/keyset_source.rs`, exercised by `tests/keyset_paging.rs`; it
-requires a unique `NOT NULL` ordering key and authors SQLite `?` placeholders. Its `source_bytes`
-allowance bounds the portable encoded bytes of the rows accepted for one request, not provider
-allocations or buffering.
+## No statement timeout
 
-`examples/sql_page_source.rs` is the generic counterpart: a `SqlPagePlan` in
-`examples/support/sql_keyset_plan.rs` supplies the same SQL, typed parameters, and scoped
-continuation, and `neotales_dbapi::paging::multi::sql::SqlPageSource` owns the hard `RowLimit`,
-lookahead removal, single-result-set completion, and no-retry behavior. `tests/sql_page_source.rs`
-exercises the same plan against SQLite. Its crafted tokens prove that a foreign plan and a cursor
-outside the authorized tenant are rejected.
+The portable default has no statement deadline, and SQLite cannot enforce one for arbitrary SQL.
+An explicitly requested timeout is rejected with `Unsupported` before dispatch, never silently
+ignored. `busy_timeout` is a separate SQLite lock-wait setting; it does not bound a long-running
+statement or a user function.
 
-SQLite, libSQL, MySQL, and MariaDB use `?` placeholders. PostgreSQL uses `$1`-style placeholders,
-SQL Server uses `@P1`-style names and `TOP (@P3)`, and ClickHouse uses `{p1:Int64}`-style names.
-The SQLite forms are exercised by the fixture-free `tests/sql_page_source.rs`. Ignored live tests in
-the other provider crates exercise their own native forms against pinned containers; each provider
-README names its test and image, and a plain `cargo test` does not run them.
+## Cancellation and unknown outcomes
 
-## Logging boundary
+Dropping an async operation future interrupts the worker through `sqlite3_interrupt` and poisons
+the session. The session cannot dispatch again because the interrupt could still land; it is
+discarded on drop. The worker is not reused even if SQLite reports a clean rollback, because an
+interrupt is not proof of rollback. SQLite may ignore an interrupt before a statement starts or
+between script statements. A worker-lifetime cancellation latch is also checked before each command,
+before preparing and stepping each script statement, and by SQLite's progress callback every 1,000
+VM instructions. Scripts use SQLite's parser, including trigger bodies; no transaction is added and
+no existing transaction is implicitly committed. Once a boundary observes cancellation, no next
+statement is prepared or stepped. Cancellation is cooperative, not atomic with a boundary check:
+preparation and a short statement racing the last check can still finish; earlier autocommit effects
+can remain. Never infer non-application from cancellation. The latch is never reset: the lease stays
+held until the worker stops, and a new session gets a new connection.
 
-Every pooled connection is opened with `ConnectOptions::disable_statement_logging`,
-so SQLx's `sqlx::query` statement and slow-statement events stay off at every
-level. The provider itself emits no `tracing` or `log` records.
+Dropping an async future means the caller receives no result. If the reply channel is lost for a
+dispatched execute/fetch/script, the provider reports `WriteOutcomeUnknown`; a lost commit reply is
+`CommitOutcomeUnknown`. Neither is retried or downgraded to a retryable transport error.
+`sqlite3_interrupt` cannot interrupt a blocked user function, VFS call, or busy handler; busy
+waits are bounded by the configured busy timeout.
 
-SQLx 0.9.0 still logs from the pool lifecycle, and this provider cannot silence
-that without replacing SQLx. For this configuration the reachable lines cannot
-carry user data:
+## Durability
 
-- Idle-acquire and release pings (`sqlx-core` `pool::inner::check_idle_conn` and
-  `pool::connection::return_to_pool`) log the ping error. SQLite's `ping` only
-  round-trips a command to its worker thread, so the only possible error is
-  `sqlx::Error::WorkerCrashed`, whose text is the fixed string "attempted to
-  communicate with a crashed background worker". SQL text, bound values, SQLite
-  messages, and file names cannot reach it.
-- Closing a pooled connection (`sqlx-core` `pool::connection::Floating::close`)
-  logs a close error at debug level. `optimize_on_close` is left disabled, so
-  closing runs no SQL; the only failure is the same worker handshake.
-- Slow-acquire warnings (`sqlx-core` `pool::inner`) appear only when a pool
-  acquire exceeds the default two-second threshold and carry the elapsed and
-  threshold durations, with no SQL, parameter values, driver messages, or file
-  names.
-- `after_connect`, `after_release`, and `before_acquire` log lines embed
-  caller-supplied hook errors. The provider installs no hooks.
-- `sqlx-sqlite` has one error-level line, "failed to rollback cancelled
-  transaction", that embeds a SQLite error message
-  (`sqlx-sqlite` `connection::worker`). It is reachable only through SQLx's
-  `Connection::begin`/`Transaction` commands. This provider never calls that
-  API: it issues `BEGIN`, `COMMIT`, and `ROLLBACK` as ordinary statements and
-  tracks transaction state itself. Keep it that way; adopting SQLx transactions
-  would make that line reachable.
+`SqliteDurability::Inherit` is the default and changes nothing. `SqliteDurability::Durable` opens
+every connection with `journal_mode=WAL` and `synchronous=FULL` and reads both back. It also
+records the main database file's canonical path (plus device/inode on Unix) and revalidates the
+settings and identity before every write, transaction begin, trusted script, and `COMMIT`.
 
-Driver errors returned to the provider can contain SQL text (for example, a
-syntax error echoes the offending token), but the provider converts them into
-`DbError` values with no message or source and never logs them.
-`tests/lifecycle_logging.rs` captures every `tracing` event and `log` record
-under an unrestricted subscriber, with a stock SQLx pool as the positive
-control, and asserts these boundaries.
+- A mismatch, unreadable policy, or changed identity discards the connection and returns a
+  sanitized error.
+- A failed pre-commit check does not dispatch `COMMIT` and is not `CommitOutcomeUnknown`.
+- A durable trusted script may not contain `pragma`, `attach`, `detach`, or `load_extension`
+  anywhere, including comments and literals. This is a conservative byte exclusion, not a parser,
+  and may reject valid SQL. Durable sessions also reject `ATTACH`/`DETACH` as a leading command of
+  a single statement.
+- The policy requires a stable, file-backed path and a filesystem with SQLite shared memory and
+  locking. It is check-time evidence, not inode pinning: an ABA replacement that restores the path
+  before the next check is not detected. Non-Unix platforms compare the canonical path only.
+- `Durable` is not proof against power loss, filesystem/storage write caches, or missing WAL
+  checkpoints/backups. Those remain the application's responsibility.
+
+## In-memory databases
+
+Each physical SQLite connection to `:memory:` has its own private database. A multi-connection pool
+would therefore hand out isolated databases under one name. In-memory names are accepted only with
+`max_connections(1)`; the default multi-connection configuration and any durable policy are
+rejected with `InvalidArgument`. The idle reuse window does not expire an in-memory worker, because
+that connection holds the only copy of the data. Discarding the worker after an error, or closing
+the provider, destroys the in-memory database.
+
+`SqliteConfig` rejects **all** `file:` URIs, including ordinary file-backed URIs and URI options
+such as `mode`, `cache`, and `vfs`. SQLite's URI parser can select temporary or in-memory databases
+through multiple syntactic forms; rejecting the entire scheme avoids misclassifying them. Use a
+plain filesystem path instead, or explicit `:memory:` under the restrictions above. On Unix, a
+literal filename beginning with `file:` can be addressed with a path such as `./file:name`.
+
+## Telemetry, retries, and logging
+
+Wrap the provider in `neotales_dbapi::PolicyPool` for observer events, opt-in SQL capture, and
+retries. The provider itself never retries. `PolicyPool` retries only standalone pool operations
+with an explicit `ReplaySafety::ExplicitlyReplaySafe` assertion and a caller-supplied
+`RetryRuntime`; session, transaction, script, commit, and unknown outcomes are never retried.
+Observer events carry a fixed operation name, duration, sanitized outcome, and optional captured
+SQL. They never carry parameters, rows, affected-row counts, driver messages, or connection
+strings.
+
+This crate has no `tracing` or `log` dependency and emits no records. rusqlite's `trace` feature is
+off, so SQL text, bound values, rows, and file paths are not logged. `tests/lifecycle_logging.rs`
+installs a permissive `tracing` subscriber and `log` logger, proves the capture works with a
+positive control, and asserts that distinctive SQL, bind values, and paths never appear.
+
+## Verification
+
+```sh
+cargo test -p neotales-dbapi-sqlite --all-targets
+cargo test -p neotales-migration-sqlite --all-targets
+cargo clippy -p neotales-dbapi-sqlite --all-targets -- -D warnings
+cargo doc -p neotales-dbapi-sqlite --no-deps
+eng/check-sqlite-no-sqlx.sh
+```
+
+The test suite covers the core provider contract, typed values and nulls, placeholder validation,
+row/byte limits, constraints, immediate transactions, synchronous traits, pool saturation, idle
+reuse, worker discard, close/cleanup, durability readback and file replacement, async future
+cancellation for execute/fetch/begin/commit/rollback, worker panics, trace privacy, and live
+query-builder execution. The migration integration suite also runs against this provider, covering
+migration up/down/flatten, failure rollback, history drift, and untracked-object rejection.
+`eng/check-sqlite-no-sqlx.sh` verifies that `SQLx` is absent from all dependency graphs.
+Tests use unique `tempfile` databases and need no database server.
+
+## Limitations
+
+- One OS thread per live physical connection. That is the price of a `!Sync` driver and is bounded
+  by `max_connections`.
+- Interruption is cooperative at the SQLite VM level. A blocked busy handler, user function, or VFS
+  call is not interrupted promptly; the session and its capacity stay held until it returns.
+- A short statement may complete before the progress callback observes cancellation. The outcome
+  remains unknown; the session is discarded and is never reused.
+- The lexical statement/placeholder screening is deliberately conservative, not a SQL parser.
+- The in-memory database rule requires an explicit single connection.
+- No statement deadline; explicit timeouts are rejected.
+- The crate does not implement encryption, backup, WAL checkpointing, or an untrusted-SQL sandbox.
+- The `bundled` build is the portable configuration: it was verified on Linux with `libsqlite3.a`
+  produced from the vendored source. Windows and macOS use the same `cc` path but were not
+  executed in this environment; the only platform-specific code is the Unix device/inode
+  refinement of the durable file identity.
 
 ## Licence 📜
 MIT. See [LICENSE.md](LICENSE.md).

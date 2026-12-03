@@ -4,7 +4,6 @@
 use neotales_dbapi::{
     DbError, DbType, Parameter, QueryOptions, Row, RowLimit, SqlitePool, Transaction, Value,
 };
-#[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use neotales_migration::{
     Applied, Checksum, FlattenManifest, HistoryState, Migrations, PersistedHistory,
@@ -213,8 +212,7 @@ impl SqliteBackend {
         })
     }
 
-    /// SQLx-provider compatibility overload. See [`Self::up_with_pool`] for the complete contract.
-    #[cfg(feature = "sqlx-compat")]
+    /// Convenience overload for [`SqlitePoolProvider`]. See [`Self::up_with_pool`] for the complete contract.
     pub async fn up(
         &self,
         provider: &SqlitePoolProvider,
@@ -250,7 +248,7 @@ impl SqliteBackend {
     /// method's per-operation override.
     ///
     /// ```no_run
-    /// use neotales_dbapi_sqlite_direct::{SqliteConfig, SqlitePoolProvider};
+    /// use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
     /// use neotales_migration::{Migration, Migrations};
     /// use neotales_migration_sqlite::SqliteBackend;
     ///
@@ -399,8 +397,7 @@ impl SqliteBackend {
         Ok(())
     }
 
-    /// SQLx-provider compatibility overload. See [`Self::down_with_pool`] for the complete contract.
-    #[cfg(feature = "sqlx-compat")]
+    /// Convenience overload for [`SqlitePoolProvider`]. See [`Self::down_with_pool`] for the complete contract.
     pub async fn down(
         &self,
         provider: &SqlitePoolProvider,
@@ -502,8 +499,7 @@ impl SqliteBackend {
         finish(tx, result).await
     }
 
-    /// SQLx-provider compatibility overload. See [`Self::flatten_with_pool`] for the complete contract.
-    #[cfg(feature = "sqlx-compat")]
+    /// Convenience overload for [`SqlitePoolProvider`]. See [`Self::flatten_with_pool`] for the complete contract.
     pub async fn flatten(
         &self,
         provider: &SqlitePoolProvider,

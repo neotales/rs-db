@@ -6,8 +6,11 @@ import re
 import subprocess
 import sys
 
-EXPECTED = "neotales-dbapi's blocking feature is unsupported on wasm32; disable it and consult your provider's supported APIs"
-SUMMARY = 'error: could not compile `neotales-dbapi` (lib) due to 1 previous error'
+EXPECTED = [
+    "neotales-dbapi's blocking feature is unsupported on wasm32; disable it and consult your provider's supported APIs",
+    "neotales-dbapi's pool feature is unsupported on wasm32; disable it and consult your provider's supported APIs",
+]
+SUMMARY = 'error: could not compile `neotales-dbapi` (lib) due to 2 previous errors'
 COMMAND = ["cargo", "check", "--target", "wasm32-unknown-unknown", "-p", "neotales-dbapi", "-p", "neotales-dbapi-d1", "--all-features", "--message-format=json"]
 
 
@@ -33,7 +36,7 @@ def verify(result):
         return False
     stderr_errors = [line for line in result.stderr.splitlines()
                      if re.match(r"^error(?:\[.*?\])?:", line)]
-    return errors == [EXPECTED] and finished == [False] and stderr_errors == [SUMMARY]
+    return sorted(errors) == sorted(EXPECTED) and finished == [False] and stderr_errors == [SUMMARY]
 
 
 def main():

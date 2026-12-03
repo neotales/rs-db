@@ -68,6 +68,42 @@ Run it:
 cargo run -p neotales-dbapi-sqlite --example connect_and_query
 ```
 
+**Or use the fluent, dialect-portable query builder** directly on any `Pool`, `Session`, or
+`Transaction` (no manual `?`/`$1` placeholders, named inserts with `row!`, `where_eq` / `order_desc`
+shortcuts, typed `all_as` / `one_as` / `scalar_as` decoding, and fail-closed `UPDATE`/`DELETE`
+guards):
+
+```rust
+use neotales_dbapi::query::prelude::*;
+
+let ada_id: i64 = pool
+    .insert_into("users")
+    .set("name", "Ada")
+    .set("nick", "ada_l")
+    .set("active", true)
+    .returning("id")
+    .scalar_as()
+    .await?;
+
+let users: Vec<(i64, String, Option<String>)> = pool
+    .from("users")
+    .select(["id", "name", "nick"])
+    .where_eq("active", true)
+    .order_desc("id")
+    .limit(20)
+    .all_as()
+    .await?;
+```
+
+Run the complete SQLite query builder example or read the full guide & agent reference:
+
+```sh
+cargo run -p neotales-dbapi-sqlite --example query_builder
+```
+
+See [`docs/query-builder.md`](docs/query-builder.md) for CRUD, `row!` + `null`, upserts, partial
+`PATCH` updates, joins, transactions, and the full 8-dialect reference.
+
 **Wrap policy around any pool.** `neotales_dbapi::PolicyPool` adds opt-in telemetry, SQL capture,
 and replay-safe retries without changing the provider. SQL capture is off by default because
 literals and comments can contain secrets.
@@ -76,18 +112,17 @@ literals and comments can contain secrets.
 
 | Crate | Directory | What it does |
 | --- | --- | --- |
-| `neotales-dbapi` | `dbapi/` | Driver-neutral SQL execution with asynchronous and synchronous row access |
+| `neotales-dbapi` | `dbapi/` | Driver-neutral SQL execution, query builder, and bounded async/sync row access |
+| `neotales-dbapi-macros` | `dbapi-macros/` | Procedural macros (`FromRow`, `Table`, and `sql!`) enabled via `neotales-dbapi/macros` |
 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | Native-protocol ClickHouse provider |
 | `neotales-dbapi-d1` | `dbapi-d1/` | Experimental fail-closed Cloudflare D1 operations |
 | `neotales-dbapi-libsql` | `dbapi-libsql/` | Remote libSQL/Turso provider |
-| `neotales-dbapi-mariadb` | `dbapi-mariadb/` | MariaDB provider |
-| `neotales-dbapi-mssql` | `dbapi-mssql/` | SQL Server provider |
-| `neotales-dbapi-mssql-direct` | `dbapi-mssql-direct/` | Experimental direct TDS SQL Server provider, not published |
-| `neotales-dbapi-mysql` | `dbapi-mysql/` | MySQL provider |
-| `neotales-dbapi-postgres` | `dbapi-postgres/` | PostgreSQL provider |
-| `neotales-dbapi-postgres-tls` | `dbapi-postgres-tls/` | Verified TLS adapter for the isolated PostgreSQL driver |
-| `neotales-dbapi-sqlite` | `dbapi-sqlite/` | SQLite provider |
-| `neotales-dbapi-sqlite-direct` | `dbapi-sqlite-direct/` | SQLite provider built directly on `rusqlite` |
+| `neotales-dbapi-mariadb` | `dbapi-mariadb/` | MariaDB provider (backed by `neotales-mysql-wire`) |
+| `neotales-dbapi-mssql` | `dbapi-mssql/` | Pure-Rust SQL Server provider over `tiberius` and `rustls` |
+| `neotales-dbapi-mysql` | `dbapi-mysql/` | Pure-Rust MySQL 8.4 provider over `neotales-mysql-wire` and `neotales-dbapi-tls` |
+| `neotales-dbapi-postgres` | `dbapi-postgres/` | PostgreSQL provider with `rustls` verified TLS (`neotales-dbapi-tls`) |
+| `neotales-dbapi-sqlite` | `dbapi-sqlite/` | SQLite provider built directly on `rusqlite` |
+| `neotales-dbapi-tls` | `dbapi-tls/` | Shared pure-Rust `rustls` verified TLS connector and loopback policy |
 | `neotales-migration` | `migration/` | Driver-free validated migration planning |
 | `neotales-migration-clickhouse` | `migration-clickhouse/` | Explicit-recovery ClickHouse migrations |
 | `neotales-migration-libsql` | `migration-libsql/` | Transactional remote libSQL/Turso migrations |
@@ -96,6 +131,7 @@ literals and comments can contain secrets.
 | `neotales-migration-mysql` | `migration-mysql/` | Explicit-recovery MySQL migrations |
 | `neotales-migration-postgres` | `migration-postgres/` | Locked transactional PostgreSQL migrations |
 | `neotales-migration-sqlite` | `migration-sqlite/` | Transactional SQLite migrations |
+| `neotales-mysql-wire` | `mysql-wire/` | Clean-room pure-Rust MySQL protocol v10 wire driver |
 
 Transport forks ship from their own top-level directories so the
 providers can be packaged:
@@ -105,14 +141,9 @@ providers can be packaged:
 | `neotales-klickhouse` | `klickhouse/` | Fork of `klickhouse` 0.16.0 |
 | `neotales-libsql` | `libsql/` | Remote-only fork of `libsql` 0.10.0 |
 | `neotales-tokio-postgres` | `tokio-postgres/` | Fork of `tokio-postgres` 0.7.18 |
-| `neotales-sqlx-mssql` | `sqlx-mssql/` | Fork of `sqlx-mssql-rs-core` 0.1.2 |
 
 The fork READMEs and `PROVENANCE.md`/`FORK.md` files name the exact upstream
 release, the local delta and the retained licence text.
-
-`neotales-dbapi-mssql-direct` is intentionally `publish = false`. Its quiet
-vendored roots live under `dbapi-mssql-direct/vendor/` and are covered by the
-sealed inventory in `vendor/SHA256SUMS`.
 
 ## Build and test
 
@@ -162,5 +193,4 @@ order: the transport forks first, then `neotales-dbapi` and
 ## Licence 📜
 
 [MIT](LICENSE.md). See [LICENSE.md](LICENSE.md). The forks retain their upstream licences:
-`klickhouse` and `tokio-postgres` are MIT OR Apache-2.0, `neotales-libsql` is MIT, and
-`neotales-sqlx-mssql` is Apache-2.0.
+`klickhouse` and `tokio-postgres` are MIT OR Apache-2.0, and `neotales-libsql` is MIT.

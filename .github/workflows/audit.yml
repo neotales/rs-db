@@ -74,14 +74,13 @@ jobs:
       # `cargo audit` reads no config file. Every advisory ignore lives in
       # deny.toml with its reason and delete condition, and is repeated here as
       # `--ignore`. The list is deliberately short: two rustc-serialize entries
-      # behind an unused optional feature, the sqlx SQLite cap, an unmaintained
-      # testcontainers dependency, and chrono in the ClickHouse timezone fork.
+      # behind an unused optional feature, an unmaintained testcontainers
+      # dependency, and chrono in the ClickHouse timezone fork.
       # Do not add another to make a red build green.
       - name: Check the lockfile against the advisory database
         run: >-
           cargo audit
           --ignore RUSTSEC-2025-0025
           --ignore RUSTSEC-2022-0004
-          --ignore RUSTSEC-2026-0459
           --ignore RUSTSEC-2026-0440
           --ignore RUSTSEC-2026-0543

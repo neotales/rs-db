@@ -73,13 +73,10 @@ inventing insecure or surprising defaults. Use:
   `SCRAM-SHA-256-PLUS` only when the server offers it and a usable binding can
   be computed from the verified certificate; otherwise it falls back to plain
   `SCRAM-SHA-256`. `require` fails unless the bound mechanism is used, and a
-  certificate with no usable signature digest (Ed25519 has none; RSA-PSS's
-  parameter-dependent digest is not exposed by the safe OpenSSL binding) fails
-  `require` explicitly rather than claiming a binding. `disable` sends plain
-  `SCRAM-SHA-256`.
-  This uses the OpenSSL adapter (a native system dependency), not SQLx's former
-  rustls backend; see `dbapi-postgres-tls/README.md` in the `rs/lib` source
-  tree.
+  certificate with no usable signature digest fails `require` explicitly rather
+  than claiming a binding. `disable` sends plain `SCRAM-SHA-256`.
+  Verified TLS uses the pure-Rust `neotales-dbapi-tls` (`rustls`) crate with no
+  native OpenSSL system dependency.
 - `PostgresPool::loopback_plaintext_for_tests(Config, PoolOptions)` only for
   disposable test servers. Every host must be a numeric loopback IP and every
   supplied hostaddr must be loopback too.

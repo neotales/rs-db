@@ -4,16 +4,47 @@ use neotales_dbapi::{
     SqlitePool as DbSqlitePool, TelemetryOutcome,
     sync::{Pool as SyncPool, Session as SyncSession},
 };
-use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
-use neotales_dbapi_sqlite_direct::{
-    SqliteConfig as DirectConfig, SqlitePoolProvider as DirectProvider,
+use neotales_dbapi_sqlite::{
+    SqliteConfig as DirectConfig, SqliteConfig, SqlitePoolProvider as DirectProvider,
+    SqlitePoolProvider,
 };
 use neotales_migration::{FlattenManifest, Migration, Migrations};
 use neotales_migration_sqlite::{Error, SqliteBackend};
-use sqlx::{Connection, Row, SqlitePool, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions};
-use std::{str::FromStr, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
-async fn make_pool(max: u32) -> (tempfile::TempDir, SqlitePool, SqlitePoolProvider) {
+struct InspectPool {
+    path: PathBuf,
+}
+
+impl InspectPool {
+    fn open(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.path).unwrap()
+    }
+
+    fn execute(&self, sql: &str) {
+        self.open().execute(sql, []).unwrap();
+    }
+
+    fn execute_batch(&self, sql: &str) {
+        self.open().execute_batch(sql).unwrap();
+    }
+
+    fn scalar_i64(&self, sql: &str) -> i64 {
+        self.open().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn scalar_string(&self, sql: &str) -> String {
+        self.open().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn metadata(&self, sql: &str) -> (i64, Option<i64>) {
+        self.open()
+            .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+    }
+}
+
+async fn make_pool(max: u32) -> (tempfile::TempDir, InspectPool, SqlitePoolProvider) {
     let dir = tempfile::tempdir().unwrap();
     let database_path = dir.path().join("db.sqlite");
     let provider = SqlitePoolProvider::connect(
@@ -23,15 +54,10 @@ async fn make_pool(max: u32) -> (tempfile::TempDir, SqlitePool, SqlitePoolProvid
     )
     .await
     .unwrap();
-    let options = SqliteConnectOptions::new()
-        .filename(database_path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(max)
-        .connect_with(options)
-        .await
-        .unwrap();
-    (dir, pool, provider)
+    let inspect = InspectPool {
+        path: database_path,
+    };
+    (dir, inspect, provider)
 }
 fn m(v: u64, n: &str, table: &str) -> Migration {
     Migration::new(
@@ -358,8 +384,7 @@ async fn direct_scalar(provider: &DirectProvider, sql: &str) -> i64 {
 }
 
 #[tokio::test]
-#[cfg(feature = "sqlx-compat")]
-async fn sqlx_compatibility_overloads_cover_up_down_and_flatten() {
+async fn compatibility_overloads_cover_up_down_and_flatten() {
     let (_dir, _inspect, provider) = make_pool(1).await;
     let backend = SqliteBackend::new("compat_migration_log", 100).unwrap();
     let first = definitions(vec![m(1, "first", "compat_first")]);
@@ -406,7 +431,7 @@ async fn sqlx_compatibility_overloads_cover_up_down_and_flatten() {
 }
 
 #[tokio::test]
-async fn sqlx_provider_restores_configured_timeout_after_migration_override() {
+async fn sqlite_provider_restores_configured_timeout_after_migration_override() {
     let dir = tempfile::tempdir().unwrap();
     let provider = SqlitePoolProvider::connect(
         SqliteConfig::new(dir.path().join("timeout-reset.sqlite"))
@@ -468,9 +493,9 @@ async fn migration_policy_observes_write_failure_without_sql_capture() {
     assert!(matches!(result, Err(Error::Database)));
     let events = events.lock().unwrap();
     assert!(
-        events
-            .iter()
-            .any(|event| { event.outcome == TelemetryOutcome::Error(ErrorKind::Connection) })
+        events.iter().any(|event| {
+            event.outcome == TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
+        })
     );
     assert!(events.iter().all(|event| event.sql.is_none()));
 }
@@ -600,13 +625,9 @@ async fn fresh_repeat_up_down_and_fingerprint_validation() {
         .await
         .unwrap();
     assert_eq!(
-        sqlx::query(
+        pool.scalar_i64(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('one','two')"
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-        .get::<i64, _>(0),
+        ),
         2
     );
     assert!(matches!(
@@ -620,11 +641,7 @@ async fn fresh_repeat_up_down_and_fingerprint_validation() {
         .await
         .unwrap();
     assert_eq!(
-        sqlx::query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='two'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get::<i64, _>(0),
+        pool.scalar_i64("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='two'"),
         0
     );
 }
@@ -648,13 +665,9 @@ async fn down_preflight_and_sql_failure_have_no_partial_effects() {
         Err(Error::Core)
     ));
     assert_eq!(
-        sqlx::query(
+        pool.scalar_i64(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('one','two')"
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-        .get::<i64, _>(0),
+        ),
         2
     );
     let bad = definitions(vec![
@@ -668,20 +681,19 @@ async fn down_preflight_and_sql_failure_have_no_partial_effects() {
             .await,
         Err(Error::Database)
     ));
-    assert_eq!(sqlx::query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('good','migration_log')").fetch_one(&failed_pool).await.unwrap().get::<i64,_>(0), 0);
+    assert_eq!(
+        failed_pool.scalar_i64(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('good','migration_log')"
+        ),
+        0
+    );
 }
 
 #[tokio::test]
 async fn untracked_schema_and_identifier_injection_are_rejected_intact() {
     let (_dir, pool, provider) = make_pool(1).await;
-    sqlx::query("CREATE TABLE application_data (value TEXT)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO application_data VALUES ('preserve')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("CREATE TABLE application_data (value TEXT)");
+    pool.execute("INSERT INTO application_data VALUES ('preserve')");
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let ms = definitions(vec![m(1, "one", "one")]);
     assert!(matches!(
@@ -690,11 +702,7 @@ async fn untracked_schema_and_identifier_injection_are_rejected_intact() {
             .await,
         Err(Error::UntrackedObjects)
     ));
-    let preserved: String = sqlx::query("SELECT value FROM application_data")
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-        .get(0);
+    let preserved = pool.scalar_string("SELECT value FROM application_data");
     assert_eq!(preserved, "preserve");
     assert!(SqliteBackend::new("log; DROP TABLE application_data", 100).is_err());
     let manifest = FlattenManifest::new(
@@ -725,10 +733,7 @@ async fn persisted_checksum_drift_is_rejected() {
         .up_with_pool(&provider, "module", &ms, "fp", &["one"])
         .await
         .unwrap();
-    sqlx::query("UPDATE migration_log SET checksum='tampered' WHERE module='module'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("UPDATE migration_log SET checksum='tampered' WHERE module='module'");
     assert!(matches!(
         backend
             .up_with_pool(&provider, "module", &ms, "fp", &[])
@@ -761,11 +766,9 @@ async fn flatten_fresh_complete_and_partial_history() {
         .await
         .unwrap();
     assert_eq!(
-        sqlx::query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='replacement'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get::<i64, _>(0),
+        pool.scalar_i64(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='replacement'"
+        ),
         0
     );
     backend
@@ -837,8 +840,8 @@ async fn concurrent_same_module_and_lock_timeout() {
         "concurrent migration outcomes: {a:?}, {b:?}; stages: {:?}",
         events.lock().unwrap()
     );
-    let mut held = pool.acquire().await.unwrap();
-    let tx = held.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let holder = pool.open();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let task = {
         let backend = SqliteBackend::new("migration_log", 80).unwrap();
         let provider = provider.clone();
@@ -856,7 +859,7 @@ async fn concurrent_same_module_and_lock_timeout() {
             .unwrap()
             .is_err()
     );
-    tx.rollback().await.unwrap();
+    holder.execute_batch("ROLLBACK").unwrap();
 }
 
 #[tokio::test]
@@ -883,14 +886,14 @@ async fn cancelled_operation_rolls_back_and_pool_connection_is_reusable() {
     tokio::time::sleep(Duration::from_millis(25)).await;
     task.abort();
     let _ = task.await;
-    let mut reused = pool.acquire().await.unwrap();
-    let _ = sqlx::query("SELECT 1")
-        .fetch_one(&mut *reused)
-        .await
-        .unwrap();
-    drop(reused);
-    assert_eq!(sqlx::query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('one','migration_log')")
-        .fetch_one(&pool).await.unwrap().get::<i64,_>(0), 0, "cancelled transaction must roll back DDL and history");
+    assert_eq!(pool.scalar_i64("SELECT 1"), 1);
+    assert_eq!(
+        pool.scalar_i64(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('one','migration_log')"
+        ),
+        0,
+        "cancelled transaction must roll back DDL and history"
+    );
     let fast = definitions(vec![m(1, "fast", "one")]);
     // A second operation proves the returned pooled connection was not left in a transaction.
     backend
@@ -898,11 +901,7 @@ async fn cancelled_operation_rolls_back_and_pool_connection_is_reusable() {
         .await
         .unwrap();
     assert_eq!(
-        sqlx::query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='one'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get::<i64, _>(0),
+        pool.scalar_i64("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='one'"),
         1
     );
 }
@@ -921,10 +920,7 @@ async fn unregistered_module_rejects_existing_objects_case_insensitively() {
         )
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE Existing (value TEXT)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("CREATE TABLE Existing (value TEXT)");
     let ms = definitions(vec![m(1, "two", "two")]);
     assert!(matches!(
         backend
@@ -937,17 +933,8 @@ async fn unregistered_module_rejects_existing_objects_case_insensitively() {
 #[tokio::test]
 async fn cancellation_interrupt_reproduction() {
     let (dir, pool, provider) = make_pool(1).await;
-    let options = SqliteConnectOptions::from_str(&format!(
-        "sqlite://{}",
-        dir.path().join("db.sqlite").display()
-    ))
-    .unwrap()
-    .busy_timeout(Duration::from_millis(20));
-    let writer = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let writer = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+    writer.busy_timeout(Duration::from_millis(20)).unwrap();
     let backend = SqliteBackend::new("migration_log", 5_000).unwrap();
     // An unbounded INSERT made the synchronization wait consume unbounded disk under load.
     // This aggregate is just as nonterminating, but has constant storage.
@@ -974,23 +961,16 @@ async fn cancellation_interrupt_reproduction() {
     let mut operation = Box::pin(backend.up_with_pool(&observed, "slow", &ms, "fp", &[]));
     wait_for_script_pending(&mut operation, &script_polled).await;
     // The migration is now past BEGIN IMMEDIATE: the inspector cannot steal its lock first.
-    let error = sqlx::query("BEGIN IMMEDIATE")
-        .execute(&writer)
-        .await
-        .unwrap_err();
+    let error = writer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
     assert_eq!(
-        error
-            .as_database_error()
-            .and_then(sqlx::error::DatabaseError::code)
-            .as_deref(),
-        Some("5"),
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
         "expected SQLITE_BUSY while migration owns writer lock"
     );
     drop(operation);
     tokio::time::timeout(Duration::from_secs(10), async {
-        sqlx::query("CREATE TABLE writer_after_cancel(x)")
-            .execute(&writer)
-            .await
+        writer
+            .execute("CREATE TABLE writer_after_cancel(x)", [])
             .unwrap();
         let fast = definitions(vec![m(1, "fast", "fast")]);
         SqliteBackend::new("migration_log", 5_000)
@@ -1001,11 +981,7 @@ async fn cancellation_interrupt_reproduction() {
     })
     .await
     .expect("cancelled migration failed to release writer or pool");
-    let slow_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name='slow'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let slow_count = pool.scalar_i64("SELECT count(*) FROM sqlite_master WHERE name='slow'");
     assert_eq!(slow_count, 0);
 }
 
@@ -1087,10 +1063,7 @@ async fn nul_sql_is_rejected_before_any_script_executes() {
         .unwrap(),
         Err(Error::Core)
     ));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name='first'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let count = pool.scalar_i64("SELECT count(*) FROM sqlite_master WHERE name='first'");
     assert_eq!(count, 0);
 }
 
@@ -1103,8 +1076,7 @@ async fn orphan_rows_are_rejected_before_new_module_execution() {
         .up_with_pool(&provider, "first", &ms, "fp", &[])
         .await
         .unwrap();
-    sqlx::query("INSERT INTO migration_log SELECT 'orphan', version, checksum, fingerprint, barrier, barrier_checksum FROM migration_log WHERE module='first'")
-        .execute(&pool).await.unwrap();
+    pool.execute("INSERT INTO migration_log SELECT 'orphan', version, checksum, fingerprint, barrier, barrier_checksum FROM migration_log WHERE module='first'");
     let other = definitions(vec![m(1, "two", "two")]);
     assert!(matches!(
         backend
@@ -1113,11 +1085,7 @@ async fn orphan_rows_are_rejected_before_new_module_execution() {
         Err(Error::History)
     ));
     assert_eq!(
-        sqlx::query("SELECT count(*) FROM sqlite_master WHERE name='two'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get::<i64, _>(0),
+        pool.scalar_i64("SELECT count(*) FROM sqlite_master WHERE name='two'"),
         0
     );
 }
@@ -1146,20 +1114,14 @@ async fn deleted_tail_is_detected_before_reexecution() {
         .up_with_pool(&provider, "events", &ms, "fp", &["events"])
         .await
         .unwrap();
-    sqlx::query("DELETE FROM migration_log WHERE module='events' AND version=2")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("DELETE FROM migration_log WHERE module='events' AND version=2");
     assert!(matches!(
         backend
             .up_with_pool(&provider, "events", &ms, "fp", &["events"])
             .await,
         Err(Error::History)
     ));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let count = pool.scalar_i64("SELECT count(*) FROM events");
     assert_eq!(count, 1);
 }
 
@@ -1174,21 +1136,15 @@ async fn flatten_rejects_orphans_and_untracked_objects_with_shared_ledger() {
         .up_with_pool(&provider, "first", &definitions(vec![old]), "fp", &["old"])
         .await
         .unwrap();
-    sqlx::query("INSERT INTO migration_log SELECT 'orphan',version,checksum,fingerprint,barrier,barrier_checksum FROM migration_log WHERE module='first'").execute(&pool).await.unwrap();
+    pool.execute("INSERT INTO migration_log SELECT 'orphan',version,checksum,fingerprint,barrier,barrier_checksum FROM migration_log WHERE module='first'");
     assert!(matches!(
         backend
             .flatten_with_pool(&provider, "orphan", &manifest, "fp".into(), &[])
             .await,
         Err(Error::History)
     ));
-    sqlx::query("CREATE TABLE Existing(value TEXT)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO Existing VALUES ('preserve')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("CREATE TABLE Existing(value TEXT)");
+    pool.execute("INSERT INTO Existing VALUES ('preserve')");
     assert!(matches!(
         backend
             .flatten_with_pool(&provider, "new", &manifest, "fp".into(), &["existing"])
@@ -1201,10 +1157,7 @@ async fn flatten_rejects_orphans_and_untracked_objects_with_shared_ledger() {
             .await,
         Err(Error::Core)
     ));
-    let value: String = sqlx::query_scalar("SELECT value FROM Existing")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let value = pool.scalar_string("SELECT value FROM Existing");
     assert_eq!(value, "preserve");
 }
 
@@ -1242,10 +1195,7 @@ async fn empty_history_retains_binding_after_down_and_detects_deleted_only_row()
         .up_with_pool(&provider, "empty", &ms, "first", &[])
         .await
         .unwrap();
-    sqlx::query("DELETE FROM migration_log WHERE module='empty'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("DELETE FROM migration_log WHERE module='empty'");
     assert!(matches!(
         backend
             .up_with_pool(&provider, "empty", &ms, "first", &[])
@@ -1270,11 +1220,8 @@ async fn concurrent_distinct_modules_initialize_shared_history() {
         "concurrent migration outcomes: {left:?}, {right:?}; stages: {:?}",
         events.lock().unwrap()
     );
-    let modules: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM migration_log_modules WHERE applied_count=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let modules =
+        pool.scalar_i64("SELECT count(*) FROM migration_log_modules WHERE applied_count=1");
     assert_eq!(modules, 2);
     backend
         .up_with_pool(&provider, "a", &a, "a-fp", &["a"])
@@ -1301,11 +1248,7 @@ async fn temp_ledger_shadows_do_not_capture_main_history() {
         .up_with_pool(&provider, "app", &ms, "fp", &["one"])
         .await
         .unwrap();
-    let main: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM main.migration_log WHERE module='app'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let main = pool.scalar_i64("SELECT count(*) FROM main.migration_log WHERE module='app'");
     let temp = provider_i64(
         &provider,
         "SELECT count(*) AS value FROM temp.migration_log WHERE module='app'",
@@ -1321,11 +1264,7 @@ async fn temp_ledger_shadows_do_not_capture_main_history() {
         .flatten_with_pool(&provider, "app", &manifest, "fp".into(), &["one"])
         .await
         .unwrap();
-    let version: i64 =
-        sqlx::query_scalar("SELECT version FROM main.migration_log WHERE module='app'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let version = pool.scalar_i64("SELECT version FROM main.migration_log WHERE module='app'");
     assert_eq!(version, 10);
     let temp_rows = provider_i64(
         &provider,
@@ -1377,10 +1316,7 @@ async fn same_named_temp_table_and_trigger_are_rejected_without_discarding_conne
         .up_with_pool(&provider, "module", &migrations, "fp", &["app"])
         .await
         .unwrap();
-    sqlx::query("INSERT INTO main.app VALUES (42)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.execute("INSERT INTO main.app VALUES (42)");
 
     provider_script(
         &provider,
@@ -1438,28 +1374,19 @@ async fn same_named_temp_table_and_trigger_are_rejected_without_discarding_conne
         provider_text(&provider, "SELECT value AS value FROM temp_effect").await,
         "trigger still works"
     );
-    let main_version: i64 =
-        sqlx::query_scalar("SELECT version FROM main.migration_log WHERE module='module'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let main_app_value: i64 = sqlx::query_scalar("SELECT id FROM main.app")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let main_version =
+        pool.scalar_i64("SELECT version FROM main.migration_log WHERE module='module'");
+    let main_app_value = pool.scalar_i64("SELECT id FROM main.app");
     assert_eq!((main_version, main_app_value), (1, 42));
 }
 
 #[tokio::test]
 async fn same_named_main_table_and_trigger_are_rejected_as_untracked() {
     let (_dir, pool, provider) = make_pool(1).await;
-    sqlx::raw_sql(
+    pool.execute_batch(
         "CREATE TABLE app(value TEXT);
          CREATE TRIGGER app AFTER INSERT ON app BEGIN SELECT 1; END;",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    );
 
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let migrations = definitions(vec![m(1, "app", "app")]);
@@ -1474,12 +1401,9 @@ async fn same_named_main_table_and_trigger_are_rejected_as_untracked() {
         1,
         "main collision detection must leave the provider connection usable"
     );
-    let objects: i64 = sqlx::query_scalar(
+    let objects = pool.scalar_i64(
         "SELECT count(*) FROM main.sqlite_master WHERE name='app' AND type IN ('table','trigger')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    );
     assert_eq!(objects, 2);
 }
 
@@ -1513,11 +1437,7 @@ async fn registered_modules_reject_temp_managed_objects() {
     ));
     let value = provider_text(&provider, "SELECT value AS value FROM temp.old").await;
     assert_eq!(value, "keep");
-    let version: i64 =
-        sqlx::query_scalar("SELECT version FROM main.migration_log WHERE module='module'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let version = pool.scalar_i64("SELECT version FROM main.migration_log WHERE module='module'");
     assert_eq!(version, 1);
 }
 
@@ -1531,11 +1451,8 @@ async fn fresh_main_ledger_is_created_despite_temp_shadow() {
         .up_with_pool(&provider, "module", &ms, "fp", &["one"])
         .await
         .unwrap();
-    let main_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM main.migration_log WHERE module='module'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let main_count =
+        pool.scalar_i64("SELECT count(*) FROM main.migration_log WHERE module='module'");
     assert_eq!(main_count, 1);
     let temp_value =
         provider_text(&provider, "SELECT value AS value FROM temp.migration_log").await;
@@ -1560,10 +1477,7 @@ async fn down_rejects_temp_shadow_case_variants_and_preserves_all_data() {
             .up_with_pool(&provider, "module", &ms, "fp", &["app"])
             .await
             .unwrap();
-        sqlx::query("INSERT INTO main.app VALUES (42)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.execute("INSERT INTO main.app VALUES (42)");
         let create = match spelling {
             "app" => "CREATE TEMP TABLE app(value TEXT)",
             "App" => "CREATE TEMP TABLE App(value TEXT)",
@@ -1585,31 +1499,19 @@ async fn down_rejects_temp_shadow_case_variants_and_preserves_all_data() {
         );
         let value = provider_text(&provider, "SELECT value AS value FROM temp.app").await;
         assert_eq!(value, "preserve");
-        let main_count: i64 = sqlx::query_scalar(
+        let main_count = pool.scalar_i64(
             "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name='app'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        );
         assert_eq!(main_count, 1);
-        let main_value: i64 = sqlx::query_scalar("SELECT id FROM main.app")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let main_value = pool.scalar_i64("SELECT id FROM main.app");
         assert_eq!(main_value, 42);
-        let ledger_count: i64 = sqlx::query_scalar(
+        let ledger_count = pool.scalar_i64(
             "SELECT count(*) FROM main.migration_log WHERE module='module' AND version=1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        );
         assert_eq!(ledger_count, 1);
-        let metadata: (i64, Option<i64>) = sqlx::query_as(
+        let metadata = pool.metadata(
             "SELECT applied_count,head_version FROM main.migration_log_modules WHERE module='module'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        );
         assert_eq!(metadata, (1, Some(1)));
     }
 }

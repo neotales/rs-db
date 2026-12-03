@@ -207,6 +207,69 @@ async fn read_row(session: &mut dyn Session) -> Result<(), DbError> {
 }
 ```
 
+## ✍️ Fluent query builder
+
+For everyday CRUD, upserts, and dialect-portable SQL without hand-writing `$1`/`?` placeholders,
+import `neotales_dbapi::query::prelude::*` and chain directly on any `Pool`, `Session`, or
+`Transaction`:
+
+```rust,no_run
+use neotales_dbapi::{DbError, Pool};
+use neotales_dbapi::query::prelude::*;
+
+async fn manage_users(pool: &dyn Pool) -> Result<Vec<(i64, String, Option<String>)>, DbError> {
+    // 1. Insert a single row — omit `id` so the database generates it.
+    let ada_id: i64 = pool
+        .insert_into("users")
+        .set("name", "Ada")
+        .set("nick", "ada_l")
+        .set("active", true)
+        .returning("id")
+        .scalar_as()
+        .await?;
+
+    // 2. Bulk upsert with named rows (`row!` aligns columns by name; bare `null` works everywhere).
+    let _ = pool
+        .insert_into("users")
+        .rows([
+            row! { id: ada_id,     name: "Ada",   nick: "lovelace", active: true },
+            row! { id: ada_id + 1, name: "Grace", nick: null,       active: true },
+        ])
+        .upsert(["id"], ["nick"])
+        .execute()
+        .await?;
+
+    // 3. Partial PATCH update — `.set_opt(...)` skips `None` fields cleanly.
+    let maybe_name: Option<&str> = None;
+    let maybe_nick: Option<&str> = Some("countess");
+    pool.update("users")
+        .set_opt("name", maybe_name)
+        .set_opt("nick", maybe_nick)
+        .where_eq("id", ada_id)
+        .execute()
+        .await?;
+
+    // 4. Query with fluent WHERE / ORDER BY / LIMIT and typed `FromRow` tuple or struct decoding.
+    pool.from("users")
+        .select(["id", "name", "nick"])
+        .where_eq("active", true)
+        .where_ilike("name", "%a%")
+        .order_desc("id")
+        .limit(20)
+        .all_as()
+        .await
+}
+```
+
+- **Fail-closed safety:** `UPDATE` and `DELETE` require a `WHERE` clause (or explicit
+  `.unfiltered()`), unsupported dialect features return `Unsupported`, and all values become bound
+  parameters.
+- **Standalone AST:** build reusable `Select`, `Insert`, `Update`, or `Delete` values and run them
+  via `pool.query(&stmt)` when composing dynamic queries or inspecting rendered SQL across dialects.
+- **Runnable example:** `cargo run -p neotales-dbapi-sqlite --example query_builder`
+  ([`dbapi-sqlite/examples/query_builder.rs`](../dbapi-sqlite/examples/query_builder.rs)).
+- **Full guide & agent reference:** [`docs/query-builder.md`](../docs/query-builder.md).
+
 ## 🧭 Readers, sets, and limits
 
 `Session::fetch_async` and `Transaction::fetch_async` return a `Reader`. A pool-level `fetch_async` also returns one;

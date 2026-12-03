@@ -3,7 +3,8 @@
 use std::{fmt, sync::Arc};
 
 use neotales_dbapi::{
-    Capabilities, DbError, ErrorKind, Parameter, PoolDefaults, Row, Value, local,
+    Capabilities, DbError, Dialect, ErrorKind, Parameter, PoolDefaults, QueryOptions, Row, Value,
+    local,
     paging::{PageSize, multi::PageBudget},
 };
 use worker::{D1Database, D1PreparedStatement, Env, js_sys::Uint8Array, wasm_bindgen::JsValue};
@@ -147,6 +148,10 @@ impl D1Pool {
 }
 
 impl local::Pool for D1Pool {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::D1)
+    }
+
     fn capabilities(&self) -> Capabilities {
         crate::codec::d1_capabilities()
     }
@@ -309,6 +314,15 @@ impl D1BatchStatement {
         validate_placeholders(&sql, parameters.len())?;
         Ok(Self { sql, parameters })
     }
+
+    /// Creates an experimental batch statement after resolving portable parameters for [`Dialect::D1`].
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if parameter resolution or placeholder validation fails.
+    pub fn from_options(sql: &str, options: &QueryOptions) -> Result<Self, DbError> {
+        let (resolved_sql, resolved_params) = options.resolve_for_dialect(sql, Dialect::D1)?;
+        Self::new(resolved_sql.into_owned(), resolved_params.into_owned())
+    }
 }
 
 fn prepare(
@@ -331,6 +345,7 @@ fn prepare(
 
 #[allow(clippy::cast_precision_loss)] // Range-checked to JavaScript's exact integer range first.
 fn to_js_value(parameter: &Parameter) -> Result<JsValue, DbError> {
+    use neotales_dbapi::wire;
     match parameter.value() {
         Value::Null(_) => Ok(JsValue::NULL),
         Value::Bool(value) => Ok(JsValue::from_bool(*value)),
@@ -348,8 +363,20 @@ fn to_js_value(parameter: &Parameter) -> Result<JsValue, DbError> {
             }
             Ok(JsValue::from_f64(*value))
         }
-        Value::Text(value) => Ok(JsValue::from_str(value)),
+        Value::Text(value) | Value::Decimal(value) | Value::Json(value) => {
+            Ok(JsValue::from_str(value))
+        }
         Value::Bytes(value) => Ok(JsValue::from(Uint8Array::from(value.as_slice()))),
+        Value::Uuid(bytes) => Ok(JsValue::from_str(&wire::format_uuid_bytes(bytes))),
+        Value::Date(days) => wire::format_unix_date(*days)
+            .map(|s| JsValue::from_str(&s))
+            .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument)),
+        Value::Timestamp(micros) => wire::format_unix_timestamp(*micros)
+            .map(|s| JsValue::from_str(&s))
+            .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument)),
+        Value::TimestampTz(micros) => wire::format_unix_timestamptz(*micros)
+            .map(|s| JsValue::from_str(&s))
+            .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument)),
     }
 }
 

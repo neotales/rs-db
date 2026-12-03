@@ -1,7 +1,14 @@
 //! Typed operations on the same exclusive quiet connection. No SQL rewriting.
 use futures_util::TryStreamExt as _;
-use neotales_dbapi::{DbError, DbType, ErrorKind, Parameter, Row, RowLimit, Value};
-use pg::types::{FromSql, Type};
+use neotales_dbapi::{
+    ConstraintKind, DbError, DbType, ErrorKind, Parameter, Row, RowLimit, Value,
+    collect::BoundedRowCollector,
+    wire::{
+        PG_EPOCH_UNIX_DAYS, decode_pg_numeric_binary, format_unix_date, validate_decimal_str,
+        validate_json_str,
+    },
+};
+use pg::types::{Format, FromSql, IsNull, Type, to_sql_checked};
 
 use super::{Error, Lease, ToSql, TransactionState, operation_error, pg};
 use std::{future::Future, time::Duration};
@@ -18,13 +25,17 @@ pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
             ErrorKind::Connection
         });
     }
-    error(match cause.code().map(pg::error::SqlState::code) {
-        Some(code) if code.starts_with("23") => ErrorKind::Constraint,
-        Some("22003") => ErrorKind::Overflow,
-        Some("55P03" | "40P01" | "40001") => ErrorKind::Busy,
-        Some("57014") => ErrorKind::Cancelled,
-        _ => ErrorKind::Decode,
-    })
+    match cause.code().map(pg::error::SqlState::code) {
+        Some("23505") => DbError::constraint(ConstraintKind::Unique),
+        Some("23503") => DbError::constraint(ConstraintKind::ForeignKey),
+        Some("23502") => DbError::constraint(ConstraintKind::NotNull),
+        Some("23514") => DbError::constraint(ConstraintKind::Check),
+        Some(code) if code.starts_with("23") => error(ErrorKind::Constraint),
+        Some("22003") => error(ErrorKind::Overflow),
+        Some("55P03" | "40P01" | "40001") => error(ErrorKind::Busy),
+        Some("57014") => error(ErrorKind::Cancelled),
+        _ => error(ErrorKind::Decode),
+    }
 }
 
 fn parameter_type(parameter: &Parameter) -> Type {
@@ -34,7 +45,126 @@ fn parameter_type(parameter: &Parameter) -> Type {
         DbType::F64 => Type::FLOAT8,
         DbType::Text => Type::TEXT,
         DbType::Bytes => Type::BYTEA,
+        DbType::Uuid => Type::UUID,
+        DbType::Date => Type::DATE,
+        DbType::Timestamp => Type::TIMESTAMP,
+        DbType::TimestampTz => Type::TIMESTAMPTZ,
+        DbType::Decimal => Type::NUMERIC,
+        DbType::Json => Type::JSONB,
+        DbType::Untyped => Type::UNKNOWN,
     }
+}
+
+#[derive(Debug)]
+struct PgUuid([u8; 16]);
+
+impl ToSql for PgUuid {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut pg::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&self.0);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::UUID | Type::UNKNOWN)
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+struct PgDate(i32);
+
+impl ToSql for PgDate {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut pg::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let pg_days = i32::try_from(i64::from(self.0) - PG_EPOCH_UNIX_DAYS)?;
+        out.extend_from_slice(&pg_days.to_be_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::DATE | Type::UNKNOWN)
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+struct PgTimestamp(i64);
+
+impl ToSql for PgTimestamp {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut pg::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let pg_micros = self
+            .0
+            .checked_sub(PG_EPOCH_UNIX_DAYS * 86_400_000_000)
+            .ok_or("timestamp out of PostgreSQL range")?;
+        out.extend_from_slice(&pg_micros.to_be_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::UNKNOWN)
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+struct PgNumericText<'a>(&'a str);
+
+impl ToSql for PgNumericText<'_> {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut pg::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::NUMERIC | Type::UNKNOWN)
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+struct PgJsonBinary<'a>(&'a str);
+
+impl ToSql for PgJsonBinary<'_> {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut pg::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        if *ty == Type::JSONB {
+            out.extend_from_slice(&[1u8]);
+        }
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB | Type::UNKNOWN)
+    }
+
+    to_sql_checked!();
 }
 
 fn bind(parameters: &[Parameter]) -> Vec<Box<dyn ToSql + Sync + Send + '_>> {
@@ -47,11 +177,25 @@ fn bind(parameters: &[Parameter]) -> Vec<Box<dyn ToSql + Sync + Send + '_>> {
                 Value::F64(value) => Box::new(*value),
                 Value::Text(value) => Box::new(value.as_str()),
                 Value::Bytes(value) => Box::new(value.as_slice()),
+                Value::Uuid(value) => Box::new(PgUuid(*value)),
+                Value::Date(value) => Box::new(PgDate(*value)),
+                Value::Timestamp(value) | Value::TimestampTz(value) => {
+                    Box::new(PgTimestamp(*value))
+                }
+                Value::Decimal(value) => Box::new(PgNumericText(value.as_str())),
+                Value::Json(value) => Box::new(PgJsonBinary(value.as_str())),
                 Value::Null(DbType::Bool) => Box::new(Option::<bool>::None),
                 Value::Null(DbType::I64) => Box::new(Option::<i64>::None),
                 Value::Null(DbType::F64) => Box::new(Option::<f64>::None),
-                Value::Null(DbType::Text) => Box::new(Option::<&str>::None),
+                Value::Null(DbType::Text | DbType::Untyped) => Box::new(Option::<&str>::None),
                 Value::Null(DbType::Bytes) => Box::new(Option::<&[u8]>::None),
+                Value::Null(DbType::Uuid) => Box::new(Option::<PgUuid>::None),
+                Value::Null(DbType::Date) => Box::new(Option::<PgDate>::None),
+                Value::Null(DbType::Timestamp | DbType::TimestampTz) => {
+                    Box::new(Option::<PgTimestamp>::None)
+                }
+                Value::Null(DbType::Decimal) => Box::new(Option::<PgNumericText<'_>>::None),
+                Value::Null(DbType::Json) => Box::new(Option::<PgJsonBinary<'_>>::None),
             }
         })
         .collect()
@@ -168,7 +312,13 @@ async fn prepare_inner(
         .prepare_typed(sql, &types)
         .await
         .map_err(|cause| driver_error(&cause, false))?;
-    if statement.params() != types {
+    if statement.params().len() != types.len()
+        || !statement
+            .params()
+            .iter()
+            .zip(&types)
+            .all(|(actual, expected)| *expected == Type::UNKNOWN || actual == expected)
+    {
         return Err(error(ErrorKind::InvalidArgument));
     }
     if !types.is_empty() {
@@ -410,17 +560,14 @@ impl Lease {
                 .await
                 .map_err(|cause| driver_error(&cause, true))?;
             tokio::pin!(stream);
-            let mut rows = Vec::new();
-            let mut bytes = 0usize;
+            let mut collector = BoundedRowCollector::new(limit);
             while let Some(row) = stream
                 .try_next()
                 .await
                 .map_err(|cause| driver_error(&cause, true))?
             {
-                if rows.len() == limit.rows() {
-                    return Err(error(ErrorKind::WriteOutcomeUnknown));
-                }
-                rows.push(detach(&row, &mut bytes, limit.bytes())?);
+                let detached = detach(&row, &collector, limit.bytes())?;
+                collector.push_row(detached)?;
             }
             completed(
                 stream.command_tag(),
@@ -430,7 +577,7 @@ impl Lease {
             if stream.rows_affected().is_none() {
                 return Err(error(ErrorKind::WriteOutcomeUnknown));
             }
-            Ok(rows)
+            Ok(collector.into_rows())
         };
         let result = within(budget, operation)
             .await
@@ -537,7 +684,27 @@ async fn within<T>(
 fn supported(kind: &Type) -> bool {
     matches!(
         *kind,
-        Type::BOOL | Type::INT8 | Type::FLOAT8 | Type::TEXT | Type::VARCHAR | Type::BYTEA
+        Type::BOOL
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::OID
+            | Type::FLOAT4
+            | Type::FLOAT8
+            | Type::TEXT
+            | Type::VARCHAR
+            | Type::CHAR
+            | Type::BPCHAR
+            | Type::NAME
+            | Type::UNKNOWN
+            | Type::JSON
+            | Type::JSONB
+            | Type::UUID
+            | Type::NUMERIC
+            | Type::DATE
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::BYTEA
     )
 }
 
@@ -554,41 +721,238 @@ impl<'a> FromSql<'a> for WireBytes<'a> {
     }
 }
 
-fn detach(row: &pg::Row, bytes: &mut usize, limit: usize) -> Result<Row, DbError> {
+fn detach(row: &pg::Row, collector: &BoundedRowCollector, limit: usize) -> Result<Row, DbError> {
     let unknown = || error(ErrorKind::WriteOutcomeUnknown);
-    let mut cells = Vec::new();
+    let mut cells = Vec::with_capacity(row.columns().len());
+    let mut pending_bytes = 0usize;
     for (index, column) in row.columns().iter().enumerate() {
         let raw: Option<WireBytes<'_>> = row.try_get(index).map_err(|_| unknown())?;
-        *bytes = bytes
+        let cell_raw_len = raw.as_ref().map_or(0, |raw| raw.0.len());
+        pending_bytes = pending_bytes
             .checked_add(column.name().len())
-            .and_then(|bytes| bytes.checked_add(raw.as_ref().map_or(0, |raw| raw.0.len())))
-            .filter(|bytes| *bytes <= limit)
-            .ok_or_else(unknown)?;
-        let value = match *column.type_() {
-            Type::BOOL => row
-                .try_get::<_, Option<bool>>(index)
-                .map(|value| value.map_or(Value::Null(DbType::Bool), Value::Bool)),
-            Type::INT8 => row
-                .try_get::<_, Option<i64>>(index)
-                .map(|value| value.map_or(Value::Null(DbType::I64), Value::I64)),
-            Type::FLOAT8 => row
-                .try_get::<_, Option<f64>>(index)
-                .map(|value| value.map_or(Value::Null(DbType::F64), Value::F64)),
-            Type::TEXT | Type::VARCHAR => row.try_get::<_, Option<&str>>(index).map(|value| {
-                value.map_or(Value::Null(DbType::Text), |value| {
-                    Value::Text(value.to_owned())
-                })
-            }),
-            Type::BYTEA => row.try_get::<_, Option<&[u8]>>(index).map(|value| {
-                value.map_or(Value::Null(DbType::Bytes), |value| {
-                    Value::Bytes(value.to_vec())
-                })
-            }),
-            _ => return Err(unknown()),
+            .and_then(|total| total.checked_add(cell_raw_len))
+            .ok_or_else(|| error(ErrorKind::Overflow))?;
+        if collector.byte_count().saturating_add(pending_bytes) > limit && raw.is_some() {
+            // Check raw payload upper bound only for variable-length payloads exceeding limit;
+            // final exact encoded_bytes check happens in BoundedRowCollector::push_row.
+            if matches!(
+                *column.type_(),
+                Type::TEXT
+                    | Type::VARCHAR
+                    | Type::CHAR
+                    | Type::BPCHAR
+                    | Type::NAME
+                    | Type::UNKNOWN
+                    | Type::JSON
+                    | Type::JSONB
+                    | Type::BYTEA
+                    | Type::NUMERIC
+            ) {
+                return Err(error(ErrorKind::Overflow));
+            }
         }
-        .map_err(|_| unknown())?;
+        let value = decode_pg_cell(column.type_(), raw.map(|w| w.0))?;
         value.validate().map_err(|_| unknown())?;
         cells.push((column.name().to_owned(), value));
     }
     Row::new(cells).map_err(|_| unknown())
+}
+
+fn null_db_type(kind: &Type) -> DbType {
+    match *kind {
+        Type::BOOL => DbType::Bool,
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => DbType::I64,
+        Type::FLOAT4 | Type::FLOAT8 => DbType::F64,
+        Type::BYTEA => DbType::Bytes,
+        Type::UUID => DbType::Uuid,
+        Type::DATE => DbType::Date,
+        Type::TIMESTAMP => DbType::Timestamp,
+        Type::TIMESTAMPTZ => DbType::TimestampTz,
+        Type::NUMERIC => DbType::Decimal,
+        Type::JSON | Type::JSONB => DbType::Json,
+        _ => DbType::Text,
+    }
+}
+
+fn decode_pg_cell(kind: &Type, raw: Option<&[u8]>) -> Result<Value, DbError> {
+    let Some(bytes) = raw else {
+        return Ok(Value::Null(null_db_type(kind)));
+    };
+    let unknown = || error(ErrorKind::WriteOutcomeUnknown);
+    match *kind {
+        Type::BOOL => {
+            if bytes.len() != 1 {
+                return Err(unknown());
+            }
+            Ok(Value::Bool(bytes[0] != 0))
+        }
+        Type::INT2 => {
+            let octets: [u8; 2] = bytes.try_into().map_err(|_| unknown())?;
+            Ok(Value::I64(i64::from(i16::from_be_bytes(octets))))
+        }
+        Type::INT4 => {
+            let octets: [u8; 4] = bytes.try_into().map_err(|_| unknown())?;
+            Ok(Value::I64(i64::from(i32::from_be_bytes(octets))))
+        }
+        Type::INT8 => {
+            let octets: [u8; 8] = bytes.try_into().map_err(|_| unknown())?;
+            Ok(Value::I64(i64::from_be_bytes(octets)))
+        }
+        Type::OID => {
+            let octets: [u8; 4] = bytes.try_into().map_err(|_| unknown())?;
+            Ok(Value::I64(i64::from(u32::from_be_bytes(octets))))
+        }
+        Type::FLOAT4 => {
+            let octets: [u8; 4] = bytes.try_into().map_err(|_| unknown())?;
+            let val = f64::from(f32::from_be_bytes(octets));
+            if !val.is_finite() {
+                return Err(unknown());
+            }
+            Ok(Value::F64(val))
+        }
+        Type::FLOAT8 => {
+            let octets: [u8; 8] = bytes.try_into().map_err(|_| unknown())?;
+            let val = f64::from_be_bytes(octets);
+            if !val.is_finite() {
+                return Err(unknown());
+            }
+            Ok(Value::F64(val))
+        }
+        Type::BYTEA => Ok(Value::Bytes(bytes.to_vec())),
+        Type::TEXT | Type::VARCHAR | Type::CHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+            let text = std::str::from_utf8(bytes).map_err(|_| unknown())?;
+            Ok(Value::Text(text.to_owned()))
+        }
+        Type::JSON => {
+            let text = std::str::from_utf8(bytes).map_err(|_| unknown())?;
+            if validate_json_str(text) {
+                Ok(Value::Json(text.to_owned()))
+            } else {
+                Err(unknown())
+            }
+        }
+        Type::JSONB => {
+            if bytes.first() != Some(&1) {
+                return Err(unknown());
+            }
+            let text = std::str::from_utf8(&bytes[1..]).map_err(|_| unknown())?;
+            if validate_json_str(text) {
+                Ok(Value::Json(text.to_owned()))
+            } else {
+                Err(unknown())
+            }
+        }
+        Type::UUID | Type::NUMERIC | Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ => {
+            decode_pg_rich_cell(kind, bytes)
+        }
+        _ => Err(unknown()),
+    }
+}
+
+fn decode_pg_rich_cell(kind: &Type, bytes: &[u8]) -> Result<Value, DbError> {
+    let unknown = || error(ErrorKind::WriteOutcomeUnknown);
+    match *kind {
+        Type::UUID => {
+            let octets: [u8; 16] = bytes.try_into().map_err(|_| unknown())?;
+            Ok(Value::Uuid(octets))
+        }
+        Type::NUMERIC => {
+            let text = decode_pg_numeric_binary(bytes).map_err(|_| unknown())?;
+            if validate_decimal_str(&text) {
+                Ok(Value::Decimal(text))
+            } else {
+                Ok(Value::Text(text))
+            }
+        }
+        Type::DATE => {
+            let octets: [u8; 4] = bytes.try_into().map_err(|_| unknown())?;
+            let pg_days = i32::from_be_bytes(octets);
+            let unix_days =
+                i32::try_from(i64::from(pg_days) + PG_EPOCH_UNIX_DAYS).map_err(|_| unknown())?;
+            if format_unix_date(unix_days).is_none() {
+                return Err(unknown());
+            }
+            Ok(Value::Date(unix_days))
+        }
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => {
+            let octets: [u8; 8] = bytes.try_into().map_err(|_| unknown())?;
+            let pg_micros = i64::from_be_bytes(octets);
+            let unix_micros = pg_micros
+                .checked_add(PG_EPOCH_UNIX_DAYS * 86_400_000_000)
+                .ok_or_else(unknown)?;
+            if *kind == Type::TIMESTAMPTZ {
+                Ok(Value::TimestampTz(unix_micros))
+            } else {
+                Ok(Value::Timestamp(unix_micros))
+            }
+        }
+        _ => Err(unknown()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pg::types::Type;
+    use super::{PG_EPOCH_UNIX_DAYS, bind, decode_pg_cell, parameter_type};
+    use neotales_dbapi::wire::{format_unix_date, parse_iso_date};
+    use neotales_dbapi::{DbType, Parameter, Value};
+
+    #[test]
+    fn rich_types_bind_and_decode_offline() {
+        let uuid_bytes = [0x11u8; 16];
+        let date_days = parse_iso_date("2024-02-29").unwrap();
+        let ts_micros = 1_709_210_096_125_000_i64;
+        let params = [
+            Parameter::uuid(uuid_bytes),
+            Parameter::date(date_days).unwrap(),
+            Parameter::timestamp(ts_micros).unwrap(),
+            Parameter::timestamp_tz(ts_micros).unwrap(),
+            Parameter::decimal("12.34").unwrap(),
+            Parameter::json(r#"{"ok":true}"#).unwrap(),
+            Parameter::null(DbType::Uuid),
+        ];
+        let types: Vec<_> = params.iter().map(parameter_type).collect();
+        assert_eq!(
+            types,
+            vec![
+                Type::UUID,
+                Type::DATE,
+                Type::TIMESTAMP,
+                Type::TIMESTAMPTZ,
+                Type::NUMERIC,
+                Type::JSONB,
+                Type::UUID,
+            ]
+        );
+        let bound = bind(&params);
+        assert_eq!(bound.len(), 7);
+
+        assert_eq!(
+            decode_pg_cell(&Type::UUID, Some(&uuid_bytes)).unwrap(),
+            Value::Uuid(uuid_bytes)
+        );
+        let pg_days = i32::try_from(i64::from(date_days) - PG_EPOCH_UNIX_DAYS).unwrap();
+        assert_eq!(
+            decode_pg_cell(&Type::DATE, Some(&pg_days.to_be_bytes())).unwrap(),
+            Value::Date(date_days)
+        );
+        assert_eq!(format_unix_date(date_days).as_deref(), Some("2024-02-29"));
+        let pg_micros = ts_micros - PG_EPOCH_UNIX_DAYS * 86_400_000_000;
+        assert_eq!(
+            decode_pg_cell(&Type::TIMESTAMP, Some(&pg_micros.to_be_bytes())).unwrap(),
+            Value::Timestamp(ts_micros)
+        );
+        assert_eq!(
+            decode_pg_cell(&Type::TIMESTAMPTZ, Some(&pg_micros.to_be_bytes())).unwrap(),
+            Value::TimestampTz(ts_micros)
+        );
+        assert_eq!(
+            decode_pg_cell(&Type::JSONB, Some(b"\x01{\"a\":1}")).unwrap(),
+            Value::Json(r#"{"a":1}"#.to_owned())
+        );
+        assert_eq!(
+            decode_pg_cell(&Type::UUID, None).unwrap(),
+            Value::Null(DbType::Uuid)
+        );
+    }
 }

@@ -12,10 +12,10 @@ exclude = ["PUBLISHING.md"]
 
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.0" }
+neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.0" }
 futures-util.workspace = true
 tokio.workspace = true
 neotales-tokio-postgres = { path = "../tokio-postgres", version = "=0.0.0-alpha.0" }
-neotales-dbapi-postgres-tls = { path = "../dbapi-postgres-tls", version = "=0.0.0-alpha.0" }
 
 [dev-dependencies]
 bytes.workspace = true
