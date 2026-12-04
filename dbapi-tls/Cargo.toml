@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-tls"
 description = "Pure-Rust verified TLS transport and RFC 5929 channel binding for neotales-dbapi providers"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.1" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"

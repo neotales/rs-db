@@ -172,12 +172,14 @@ mod origin_tests {
         // Force a genuinely ambiguous feature graph, not a single-provider
         // test that succeeds only because rustls installs a process default.
         let _ = rustls::crypto::aws_lc_rs::default_provider();
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         for (trusted, matching_name) in [(true, true), (false, true), (true, false)] {
             let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let cert = generated.cert.der().clone();
             let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+            #[allow(deprecated)]
             let server_config =
                 ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
                 .with_safe_default_protocol_versions()
@@ -199,6 +201,7 @@ mod origin_tests {
                     )
                     .unwrap();
             }
+            #[allow(deprecated)]
             let client_config =
                 ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
                 .with_safe_default_protocol_versions()

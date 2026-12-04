@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration-clickhouse"
 description = "Explicit-recovery ClickHouse migrations over neotales-dbapi"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,9 +13,9 @@ readme = "README.md"
 experimental-native-migrations = []
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.1" }
-neotales-dbapi-clickhouse = { path = "../dbapi-clickhouse", version = "=0.0.0-alpha.1" }
-neotales-migration = { path = "../migration", version = "=0.0.0-alpha.1" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
+neotales-dbapi-clickhouse = { path = "../dbapi-clickhouse", version = "=0.0.0-alpha.2" }
+neotales-migration = { path = "../migration", version = "=0.0.0-alpha.2" }
 thiserror.workspace = true
 tokio.workspace = true
 

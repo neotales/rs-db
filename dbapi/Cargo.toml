@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi"
 description = "Driver-neutral SQL execution with asynchronous and synchronous row access"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -30,7 +30,7 @@ serde_json = ["dep:serde_json"]
 [dependencies]
 futures-core.workspace = true
 neotales-resilience.workspace = true
-neotales-dbapi-macros = { path = "../dbapi-macros", version = "=0.0.0-alpha.1", optional = true }
+neotales-dbapi-macros = { path = "../dbapi-macros", version = "=0.0.0-alpha.2", optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
 time = { version = "0.3", default-features = false, features = ["alloc"], optional = true }

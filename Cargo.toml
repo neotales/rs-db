@@ -44,19 +44,16 @@ authors = ["x0craft"]
 bytes = "1"
 futures-core = "0.3"
 futures-util = "0.3"
-getrandom = "0.3"
-neotales-resilience = "=0.0.0-alpha.0"
-rcgen = { version = "0.14.7", features = ["zeroize", "x509-parser"] }
+getrandom = "0.4"
+neotales-resilience = "=0.0.0-alpha.1"
+rcgen = { version = "0.14.10", features = ["zeroize", "x509-parser"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3.24"
 thiserror = "2.0"
 tokio = { version = "1.47", features = ["macros", "rt", "sync", "time"] }
 url = "2.5.9"
-# 1.9.1 redacts `Zeroizing`'s Debug output. neotales-keepass was tested against
-# 1.9.0, and its hand-written Debug impl exists because that version prints the
-# wrapped secret. Keep this pinned until that impl is revisited.
-zeroize = { version = "=1.9.0", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

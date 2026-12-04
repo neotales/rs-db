@@ -759,14 +759,16 @@ fn connector(
     http.enforce_http(false);
     http.set_nodelay(true);
 
-    Ok(hyper_rustls::HttpsConnectorBuilder::new()
+    #[allow(deprecated)]
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
         // Feature unification may enable aws-lc as well as ring. Select per
         // configuration, without consulting or mutating the process default.
         .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
         .map_err(crate::Error::InvalidTlsConfiguration)?
         .https_or_http()
         .enable_http1()
-        .wrap_connector(http))
+        .wrap_connector(http);
+    Ok(connector)
 }
 
 #[cfg(any(
@@ -826,6 +828,7 @@ mod native_root_tests {
         // Both modules must compile even in an isolated `cargo test -p libsql`.
         // Otherwise implicit provider selection could hide this regression.
         let _ = rustls::crypto::aws_lc_rs::default_provider();
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         const CHILD: &str = "LIBSQL_NATIVE_ROOT_TEST_CASE";
@@ -901,6 +904,7 @@ mod native_root_tests {
         let connector = connector.unwrap();
         let cert = std::fs::read(std::env::var_os("LIBSQL_TEST_CERT").unwrap()).unwrap();
         let key = std::fs::read(std::env::var_os("LIBSQL_TEST_KEY").unwrap()).unwrap();
+        #[allow(deprecated)]
         let server_config =
             ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
                 .with_safe_default_protocol_versions()

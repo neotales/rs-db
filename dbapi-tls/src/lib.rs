@@ -123,6 +123,7 @@ impl TlsConnector {
     /// Returns [`TlsErrorKind::InvalidRoots`] if roots are empty, unreadable, or invalid.
     pub fn new(roots: &TrustRoots) -> Result<Self, TlsError> {
         let store = load_root_store(roots)?;
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -167,6 +168,7 @@ impl TlsConnector {
     /// # Errors
     /// Returns [`TlsErrorKind::Connection`] if TLS protocol initialization fails.
     pub fn insecure() -> Result<Self, TlsError> {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(InsecureCertVerifier {
             provider: Arc::clone(&provider),

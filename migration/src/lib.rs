@@ -21,7 +21,11 @@ fn hash(domain: &[u8], parts: &[&[u8]]) -> Checksum {
         h.update((p.len() as u64).to_be_bytes());
         h.update(p);
     }
-    format!("{:x}", h.finalize())
+    let mut hex = String::with_capacity(64);
+    for byte in h.finalize() {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    hex
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Migration {

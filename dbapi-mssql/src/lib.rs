@@ -423,6 +423,7 @@ impl ConnectionManager for MssqlManager {
 
     fn connect(&self) -> DbFuture<'_, Self::Conn> {
         Box::pin(async move {
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
             let host = self
                 .host

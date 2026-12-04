@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-libsql"
 description = "Remote libSQL/Turso provider for neotales-dbapi"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.1" }
-libsql = { package = "neotales-libsql", path = "../libsql", version = "=0.0.0-alpha.1", default-features = false, features = ["remote", "tls"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
+libsql = { package = "neotales-libsql", path = "../libsql", version = "=0.0.0-alpha.2", default-features = false, features = ["remote", "tls"] }
 tokio.workspace = true
 tracing = "0.1"
 url.workspace = true
