@@ -456,6 +456,62 @@ impl MariaDbBackend {
             .map(|state| Ledger::snapshot(module, &state)))
     }
 
+    /// Inspects applied ledger history for `module` under the backend advisory lock.
+    ///
+    /// Returns `Ok(None)` when ledger tables or `module` do not exist yet, or `Err(Error::Dirty)`
+    /// if a dirty marker is present.
+    ///
+    /// # Errors
+    /// Returns configuration/history/dirty/lock/database errors.
+    pub async fn inspect(
+        &self,
+        pool: &MariaDbPoolProvider,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        validate_module(module)?;
+        let mut session = pool
+            .acquire_mariadb_session()
+            .await
+            .map_err(Error::Acquire)?;
+        let mut guard = DiscardOnDrop::new(&mut session);
+        let lock = self.lock_name();
+        acquire_lock(guard.session_mut(), &lock, self.lock_timeout).await?;
+        let result = self.inspect_locked(guard.session_mut(), module).await;
+        let release = release_lock(guard.session_mut(), &lock).await;
+        match result {
+            Ok(history) => {
+                release?;
+                guard.disarm();
+                Ok(history)
+            }
+            Err(error) => {
+                if release.is_ok() {
+                    guard.disarm();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn inspect_locked(
+        &self,
+        session: &mut (dyn Session + '_),
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        ensure_database(session, &self.database).await?;
+        let ledger = Ledger::new(&self.database, &self.table);
+        if !ledger.verify_present(session).await? {
+            return Ok(None);
+        }
+        let Some(state) = ledger.read_module(session, module, None).await? else {
+            return Ok(None);
+        };
+        if let Some(dirty) = state.dirty {
+            return Err(Error::Dirty(dirty));
+        }
+        Ok(Some(state.persisted))
+    }
+
     /// Clears a dirty marker after an operator has inspected the schema.
     ///
     /// `Applied` records an apply or removes a reverted down migration. `NotApplied`
