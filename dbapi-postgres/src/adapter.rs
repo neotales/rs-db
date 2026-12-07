@@ -218,6 +218,14 @@ impl PostgresPool {
         Ok(Self::wrap(pool, policy))
     }
 
+    /// Creates a lazy pool using plaintext TCP strictly targeting a numeric loopback IP address.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for nonloopback/ambiguous hosts or invalid configuration.
+    pub fn plaintext_loopback(config: Config, policy: PoolOptions) -> Result<Self, DbError> {
+        Self::loopback_plaintext_for_tests(config, policy)
+    }
+
     /// Creates a lazy pool using the specified [`TlsMode`].
     ///
     /// # Errors

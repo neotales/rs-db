@@ -1162,6 +1162,26 @@ impl NamedRow {
     }
 }
 
+/// Converts a struct or row payload into a [`NamedRow`] for column-named inserts and upserts.
+///
+/// Derive automatically via `#[derive(neotales_dbapi::ToRow)]`.
+pub trait ToRow {
+    /// Builds a [`NamedRow`] preserving column names and omitting any skipped fields.
+    fn to_named_row(&self) -> NamedRow;
+}
+
+impl ToRow for NamedRow {
+    fn to_named_row(&self) -> NamedRow {
+        self.clone()
+    }
+}
+
+impl<T: ToRow + ?Sized> ToRow for &T {
+    fn to_named_row(&self) -> NamedRow {
+        (*self).to_named_row()
+    }
+}
+
 macro_rules! impl_into_expr_list_tuple {
     ($($name:ident : $idx:tt),+ $(,)?) => {
         impl<$($name: IntoExpr),+> IntoExprList for ($($name,)+) {

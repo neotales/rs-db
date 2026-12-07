@@ -17,6 +17,24 @@ pub(super) fn error(kind: ErrorKind) -> DbError {
     DbError::new(kind)
 }
 
+pub(super) fn sqlstate_error(code: Option<&str>) -> DbError {
+    match code {
+        Some("23505") => DbError::constraint(ConstraintKind::Unique),
+        Some("23503") => DbError::constraint(ConstraintKind::ForeignKey),
+        Some("23502") => DbError::constraint(ConstraintKind::NotNull),
+        Some("23514") => DbError::constraint(ConstraintKind::Check),
+        Some(code) if code.starts_with("23") => error(ErrorKind::Constraint),
+        Some("22003") => error(ErrorKind::Overflow),
+        Some("22P02" | "42804") => error(ErrorKind::WrongType),
+        Some("42P01" | "42703" | "42883") => error(ErrorKind::Missing),
+        Some("42501") => error(ErrorKind::Unsupported),
+        Some(code) if code.starts_with("42") => error(ErrorKind::InvalidArgument),
+        Some("55P03" | "40P01" | "40001") => error(ErrorKind::Busy),
+        Some("57014") => error(ErrorKind::Cancelled),
+        _ => error(ErrorKind::Decode),
+    }
+}
+
 pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
     if operation_error(cause) == Error::OutcomeUnknown {
         return error(if dispatched {
@@ -25,17 +43,7 @@ pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
             ErrorKind::Connection
         });
     }
-    match cause.code().map(pg::error::SqlState::code) {
-        Some("23505") => DbError::constraint(ConstraintKind::Unique),
-        Some("23503") => DbError::constraint(ConstraintKind::ForeignKey),
-        Some("23502") => DbError::constraint(ConstraintKind::NotNull),
-        Some("23514") => DbError::constraint(ConstraintKind::Check),
-        Some(code) if code.starts_with("23") => error(ErrorKind::Constraint),
-        Some("22003") => error(ErrorKind::Overflow),
-        Some("55P03" | "40P01" | "40001") => error(ErrorKind::Busy),
-        Some("57014") => error(ErrorKind::Cancelled),
-        _ => error(ErrorKind::Decode),
-    }
+    sqlstate_error(cause.code().map(pg::error::SqlState::code))
 }
 
 fn parameter_type(parameter: &Parameter) -> Type {
@@ -1182,5 +1190,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sqlstate_classification_distinguishes_missing_unsupported_and_type_errors() {
+        use super::sqlstate_error;
+        use neotales_dbapi::ErrorKind;
+
+        assert_eq!(sqlstate_error(Some("42P01")).kind(), ErrorKind::Missing);
+        assert_eq!(sqlstate_error(Some("42703")).kind(), ErrorKind::Missing);
+        assert_eq!(sqlstate_error(Some("42501")).kind(), ErrorKind::Unsupported);
+        assert_eq!(sqlstate_error(Some("42804")).kind(), ErrorKind::WrongType);
+        assert_eq!(sqlstate_error(Some("22P02")).kind(), ErrorKind::WrongType);
+        assert_eq!(
+            sqlstate_error(Some("42601")).kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(sqlstate_error(Some("23505")).kind(), ErrorKind::Constraint);
+        assert_eq!(sqlstate_error(None).kind(), ErrorKind::Decode);
     }
 }

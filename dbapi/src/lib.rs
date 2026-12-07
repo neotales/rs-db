@@ -86,10 +86,11 @@ pub mod sync;
 pub mod types;
 pub mod wire;
 
+pub use query::ToRow;
 pub use types::{DbDate, DbDecimal, DbJson, DbTimestamp, DbTimestampTz, DbUuid};
 
 #[cfg(feature = "macros")]
-pub use neotales_dbapi_macros::{FromRow, Table, sql};
+pub use neotales_dbapi_macros::{FromRow, Table, ToRow, sql};
 
 pub use neotales_resilience::{Cancellation, Delay};
 use neotales_resilience::{
@@ -3718,6 +3719,271 @@ where
             let _ = tx.rollback_async().await;
             Err(err)
         }
+    }
+}
+
+/// Object-safe asynchronous execution handle shared across pools, sessions, and active transactions.
+///
+/// This lets generic repositories and query builders operate inside a [`Transaction`] or against a
+/// standalone [`Pool`] without duplicating query logic.
+pub trait Executor: Send {
+    /// Returns the provider's SQL dialect, if known.
+    fn dialect(&self) -> Option<Dialect>;
+
+    /// Executes one parameterized statement, returning the affected row count.
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64>;
+
+    /// Fetches all bounded rows across result sets for one statement.
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>>;
+
+    /// Fetches at most the first row of the first result set, draining the full batch.
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>>;
+
+    /// Fetches a statement whose first result set must contain exactly one row.
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row>;
+
+    /// Renders `query` for [`Self::dialect`] and executes it.
+    fn execute_query_async<'a>(&'a mut self, query: &'a dyn query::Query) -> DbFuture<'a, u64> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.execute_async(&sql, options).await
+        })
+    }
+
+    /// Renders `query` for [`Self::dialect`] and fetches all bounded rows.
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_all_async(&sql, options.limit(limit)).await
+        })
+    }
+
+    /// Renders `query` for [`Self::dialect`] and fetches at most the first row.
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_first_async(&sql, options.limit(limit)).await
+        })
+    }
+
+    /// Renders `query` for [`Self::dialect`] and fetches a single required row.
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        Box::pin(async move {
+            let dialect = self
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            let (sql, options) = query.render(dialect)?.into_sql_and_options();
+            self.fetch_one_async(&sql, options.limit(limit)).await
+        })
+    }
+}
+
+impl<P: Pool + ?Sized> Executor for &P {
+    fn dialect(&self) -> Option<Dialect> {
+        Pool::dialect(*self)
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Pool::execute_async(*self, sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Pool::fetch_all_async(*self, sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Pool::fetch_first_async(*self, sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Pool::fetch_one_async(*self, sql, options)
+    }
+}
+
+impl<P: Pool + ?Sized> Executor for Arc<P> {
+    fn dialect(&self) -> Option<Dialect> {
+        Pool::dialect(&**self)
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Pool::execute_async(&**self, sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Pool::fetch_all_async(&**self, sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Pool::fetch_first_async(&**self, sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Pool::fetch_one_async(&**self, sql, options)
+    }
+}
+
+impl Executor for dyn Session + '_ {
+    fn dialect(&self) -> Option<Dialect> {
+        Session::dialect(self)
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Session::execute_async(self, sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Session::fetch_all_async(self, sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Session::fetch_first_async(self, sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Session::fetch_one_async(self, sql, options)
+    }
+}
+
+impl Executor for Box<dyn Session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Session::dialect(self.as_ref())
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Session::execute_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Session::fetch_all_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Session::fetch_first_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Session::fetch_one_async(self.as_mut(), sql, options)
+    }
+}
+
+impl Executor for dyn Transaction<'_> + '_ {
+    fn dialect(&self) -> Option<Dialect> {
+        Transaction::dialect(self)
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Transaction::execute_async(self, sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Transaction::fetch_all_async(self, sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Transaction::fetch_first_async(self, sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Transaction::fetch_one_async(self, sql, options)
+    }
+}
+
+impl Executor for Box<dyn Transaction<'_> + '_> {
+    fn dialect(&self) -> Option<Dialect> {
+        Transaction::dialect(self.as_ref())
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        Transaction::execute_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Transaction::fetch_all_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        Transaction::fetch_first_async(self.as_mut(), sql, options)
+    }
+
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        Transaction::fetch_one_async(self.as_mut(), sql, options)
     }
 }
 

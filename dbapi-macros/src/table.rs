@@ -124,7 +124,10 @@ fn parse_field_args(attrs: &[syn::Attribute]) -> syn::Result<FieldArgs> {
             } else if meta.path.is_ident("skip") {
                 args.skip = true;
                 Ok(())
-            } else if meta.path.is_ident("default") || meta.path.is_ident("flatten") {
+            } else if meta.path.is_ident("default")
+                || meta.path.is_ident("flatten")
+                || meta.path.is_ident("skip_if_none")
+            {
                 // Shared `#[db(...)]` attribute namespace with `#[derive(FromRow)]`.
                 Ok(())
             } else if meta.path.is_ident("try_from") {
