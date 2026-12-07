@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration"
 description = "Driver-free validated SQL migration planning and orchestration"
-version = "0.0.0-alpha.2"
+version = "0.0.0-alpha.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

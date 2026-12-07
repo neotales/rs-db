@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-d1"
 description = "Experimental uncertain writes and requery paging over Cloudflare D1; DBAPI operations fail closed"
-version = "0.0.0-alpha.2"
+version = "0.0.0-alpha.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ categories = ["database"]
 exclude = ["emulator/**"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.3" }
 futures-core.workspace = true
 
 [dev-dependencies]
