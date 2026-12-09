@@ -41,6 +41,41 @@ async fn migrate(
 }
 ```
 
+**Define schemas with Rust blueprints.** Compile `SchemaMigrations` with `SchemaDialect::MariaDb`
+to use MariaDB 11.4 syntax and rollback support.
+
+```rust,no_run
+use std::time::Duration;
+use neotales_migration::schema::{SchemaDialect, SchemaMigrations};
+use neotales_migration_mariadb::MariaDbBackend;
+
+async fn migrate_blueprints(
+    pool: &neotales_dbapi_mariadb::MariaDbPoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+                t.timestamps();
+            })
+        })
+        .migration(2, "add_posts_slug", |b| {
+            b.table("posts", |t| {
+                t.string("slug").nullable();
+                t.index(["slug"]);
+            })
+        });
+
+    let migrations = suite.compile(SchemaDialect::MariaDb)?;
+    let backend = MariaDbBackend::new("app", "schema_history", Duration::from_secs(5))?;
+    backend
+        .up(pool, "app", &migrations, "binding-fingerprint-v1", &["posts"])
+        .await?;
+    Ok(())
+}
+```
+
 **Reconcile before retrying.** Inspect the real schema and ledger with `state`, then call
 `reconcile`. A dirty marker blocks further automated operations until it is resolved.
 

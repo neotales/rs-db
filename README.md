@@ -105,12 +105,14 @@ See [`docs/query-builder.md`](docs/query-builder.md) for CRUD, `row!` + `null`, 
 `PATCH` updates, joins, transactions, and the full 8-dialect reference.
 
 **Define schemas, tables, indexes, and Rust migrations across dialects** with `.schema()` on
-any `Pool`, `Session`, or `Transaction` (including automatic SQLite table rebuilds and live
-introspection), or compile portable `SchemaMigrations` into checksum-pinned SQL via
-`neotales-migration`:
+any `Pool`, `Session`, or `Transaction` (both `Send` and `!Send` `local::schema`, including
+automatic SQLite table rebuilds and live introspection), or compile Laravel-style
+`SchemaMigrations` into checksum-pinned SQL via `neotales-migration`:
 
 ```rust
 use neotales_dbapi::schema::prelude::*;
+use neotales_migration::Dialect;
+use neotales_migration::schema::SchemaMigrations;
 
 pool.schema()
     .create_if_not_exists("posts", |t| {
@@ -122,6 +124,22 @@ pool.schema()
         t.index(["author_id", "created_at"]);
     })
     .await?;
+
+let suite = SchemaMigrations::new()
+    .migration(1, "create_posts", |b| {
+        b.create("posts", |t| {
+            t.id();
+            t.string("title");
+            t.timestamps();
+        })
+    })
+    .migration(2, "add_posts_slug", |b| {
+        b.table("posts", |t| {
+            t.string("slug").nullable();
+            t.index(["slug"]);
+        })
+    });
+let compiled = suite.compile(Dialect::PostgreSql)?;
 ```
 
 Run the live SQLite schema example or driver-free multi-dialect migration planner, or read the full guide:

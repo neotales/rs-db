@@ -46,6 +46,45 @@ async fn migrate() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**Define schemas with Rust blueprints.** Compile `SchemaMigrations` with `SchemaDialect::LibSql`
+and supply `.with_down_sql(...)` when rolling back `DROP COLUMN` statically.
+
+```rust,no_run
+use neotales_dbapi_libsql::LibsqlPoolProvider;
+use neotales_migration::schema::{SchemaDialect, SchemaMigration, SchemaMigrations};
+use neotales_migration_libsql::LibsqlBackend;
+
+async fn migrate_blueprints(
+    provider: &LibsqlPoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+            })
+        })
+        .push(
+            SchemaMigration::new(2, "add_posts_slug", |b| {
+                b.table("posts", |t| {
+                    t.string("slug").nullable();
+                    t.index(["slug"]);
+                })
+            })
+            .with_down_sql(
+                "DROP INDEX IF EXISTS \"posts_slug_index\"; ALTER TABLE \"posts\" DROP COLUMN \"slug\";",
+            ),
+        );
+
+    let migrations = suite.compile(SchemaDialect::LibSql)?;
+    let backend = LibsqlBackend::new("migration_log")?;
+    backend
+        .up(provider, "blog", &migrations, "application-v1", &["posts"])
+        .await?;
+    Ok(())
+}
+```
+
 **Treat an interrupted commit as unknown.** Remote rollback is best effort. Use `inspect` under
 external coordination; do not retry blindly.
 

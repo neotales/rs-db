@@ -20,6 +20,26 @@ and paging helpers so shared code stays testable, but `D1Pool` exists only under
 
 ## What you can do 🔧
 
+**Compile Cloudflare D1 blueprint schemas offline.** `D1Pool::acquire_async` fails closed with
+`Unsupported`, so `D1Pool` does not execute DBAPI schema sessions directly. Use `SchemaBuilder`
+with `Dialect::D1` to generate SQLite-compatible DDL scripts for Wrangler or `execute_uncertain_async`:
+
+```rust
+use neotales_dbapi::{DbError, Dialect};
+use neotales_dbapi::schema::SchemaBuilder;
+
+fn d1_ddl() -> Result<String, DbError> {
+    SchemaBuilder::new()
+        .create_if_not_exists("events", |t| {
+            t.id();
+            t.string("kind");
+            t.timestamps();
+        })
+        .build()
+        .to_script(Dialect::D1)
+}
+```
+
 **Wrap a Worker binding.** `D1Pool::from_env` reads the named binding from the
 Workers environment. The pool is `Clone`, and every clone shares the same
 binding.

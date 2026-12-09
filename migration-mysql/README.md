@@ -41,6 +41,43 @@ async fn migrate(
 }
 ```
 
+**Define schemas with Rust blueprints.** `SchemaMigrations` compiles `b.create(...)` and `b.table(...)`
+for MySQL 8.4. Place `t.index(...)` inside `b.table(...)` so automatic rollback emits `DROP INDEX`
+without `IF EXISTS`.
+
+```rust,no_run
+use std::time::Duration;
+use neotales_migration::Dialect;
+use neotales_migration::schema::SchemaMigrations;
+use neotales_migration_mysql::MySqlBackend;
+
+async fn migrate_blueprints(
+    pool: &neotales_dbapi_mysql::MySqlPoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+                t.timestamps();
+            })
+        })
+        .migration(2, "add_posts_slug", |b| {
+            b.table("posts", |t| {
+                t.string("slug").nullable();
+                t.index(["slug"]);
+            })
+        });
+
+    let migrations = suite.compile(Dialect::MySql)?;
+    let backend = MySqlBackend::new("app", "schema_history", Duration::from_secs(5))?;
+    backend
+        .up(pool, "app", &migrations, "binding-fingerprint-v1", &["posts"])
+        .await?;
+    Ok(())
+}
+```
+
 **Reconcile before retrying.** Inspect the real schema and ledger with `state`, then call
 `reconcile`. A dirty marker blocks further automated operations until it is resolved.
 

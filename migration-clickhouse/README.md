@@ -42,6 +42,34 @@ async fn migrate(
 }
 ```
 
+**Define schemas with Rust blueprints.** Compile `SchemaMigrations` with `SchemaDialect::ClickHouse`
+using one `CREATE` or `DROP` statement per migration (`execute_no_count` rejects `ALTER` and
+multi-statement scripts before dispatch).
+
+```rust,no_run
+use std::time::Duration;
+use neotales_migration::schema::{SchemaDialect, SchemaMigrations};
+use neotales_migration_clickhouse::ClickHouseBackend;
+
+async fn migrate_blueprints(
+    pool: &neotales_dbapi_clickhouse::ClickHousePoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new().migration(1, "create_events", |b| {
+        b.create("events", |t| {
+            t.id();
+            t.string("kind");
+        })
+    });
+
+    let migrations = suite.compile(SchemaDialect::ClickHouse)?;
+    let backend = ClickHouseBackend::new("app", "schema_history", Duration::from_secs(5))?;
+    backend
+        .up(pool, "app", &migrations, "binding-fingerprint-v1", &["events"])
+        .await?;
+    Ok(())
+}
+```
+
 **Read the recovery contract first.** ClickHouse has no interactive transactions, so schema and
 ledger writes are not atomic. A dirty marker is persisted before each script and recovery is
 manual and exclusive.

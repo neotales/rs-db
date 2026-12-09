@@ -44,6 +44,43 @@ async fn migrate(
 }
 ```
 
+**Define schemas with Rust blueprints.** Compile `SchemaMigrations` with `Dialect::Mssql`. Keep
+`ADD COLUMN`, `CREATE INDEX`, and `CREATE VIEW` in separate migrations so each T-SQL batch binds
+against the updated column list.
+
+```rust,no_run
+use std::time::Duration;
+use neotales_dbapi_mssql::MssqlPoolProvider;
+use neotales_migration::Dialect;
+use neotales_migration::schema::SchemaMigrations;
+use neotales_migration_mssql::SqlServerBackend;
+
+async fn migrate_blueprints(
+    provider: &MssqlPoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+            })
+        })
+        .migration(2, "add_posts_slug", |b| {
+            b.table("posts", |t| {
+                t.string("slug").length(120).nullable();
+            })
+        })
+        .migration(3, "index_posts_slug", |b| b.create_index("posts", ["slug"]));
+
+    let migrations = suite.compile(Dialect::Mssql)?;
+    let backend = SqlServerBackend::new("dbo", "migration_history", Duration::from_secs(5))?;
+    backend
+        .up(provider, "blog", &migrations, "application-binding-v1", &[("dbo", "posts")])
+        .await?;
+    Ok(())
+}
+```
+
 **Reconcile a commit error.** A commit error is not proof of rollback. Repeat `up` or
 `initialise_module` with identical definitions; `down(count)` is not idempotent.
 

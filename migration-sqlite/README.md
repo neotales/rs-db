@@ -47,6 +47,48 @@ async fn migrate() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**Define schemas with Rust blueprints.** Compile `SchemaMigrations` with `Dialect::Sqlite`. Supply
+`.with_down_sql(...)` when rolling back `DROP COLUMN` statically because SQLite column drops need
+live table inspection on active connections.
+
+```rust,no_run
+use std::time::Duration;
+use neotales_dbapi_sqlite::SqlitePoolProvider;
+use neotales_migration::Dialect;
+use neotales_migration::schema::{SchemaMigration, SchemaMigrations};
+use neotales_migration_sqlite::SqliteBackend;
+
+async fn migrate_blueprints(
+    provider: &SqlitePoolProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+            })
+        })
+        .push(
+            SchemaMigration::new(2, "add_posts_slug", |b| {
+                b.table("posts", |t| {
+                    t.string("slug").nullable();
+                    t.index(["slug"]);
+                })
+            })
+            .with_down_sql(
+                "DROP INDEX IF EXISTS \"posts_slug_index\"; ALTER TABLE \"posts\" DROP COLUMN \"slug\";",
+            ),
+        );
+
+    let migrations = suite.compile(Dialect::Sqlite)?;
+    let backend = SqliteBackend::new("migration_log", 500)?;
+    backend
+        .up_with_pool(provider, "blog", &migrations, "application-v1", &["posts"])
+        .await?;
+    Ok(())
+}
+```
+
 **Choose the provider explicitly.** `up`, `down`, and `flatten` each acquire one exclusive session
 and begin `BEGIN IMMEDIATE` on that same connection.
 

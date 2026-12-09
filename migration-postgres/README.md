@@ -41,6 +41,43 @@ async fn migrate(
 }
 ```
 
+**Define schemas with Rust blueprints.** `SchemaMigrations` compiles `b.create(...)` and `b.table(...)`
+definitions with automatic rollback scripts. `PostgresBackend` sets `SET LOCAL search_path = pg_catalog`,
+so qualify tables and views with their schema name (`"app.orders"`).
+
+```rust,no_run
+use std::time::Duration;
+use neotales_migration::Dialect;
+use neotales_migration::schema::SchemaMigrations;
+use neotales_migration_postgres::PostgresBackend;
+
+async fn migrate_blueprints(
+    pool: &dyn neotales_dbapi::Pool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_orders", |b| {
+            b.create("app.orders", |t| {
+                t.id();
+                t.string("email").unique();
+                t.timestamps_tz();
+            })
+        })
+        .migration(2, "add_order_reference", |b| {
+            b.table("app.orders", |t| {
+                t.string("reference").nullable();
+                t.index(["reference"]);
+            })
+        });
+
+    let migrations = suite.compile(Dialect::PostgreSql)?;
+    let backend = PostgresBackend::new("app", "migration_history", Duration::from_secs(2))?;
+    backend
+        .up(pool, "orders", &migrations, "binding-fingerprint-v1", &[("app", "orders")])
+        .await?;
+    Ok(())
+}
+```
+
 **Flatten is ledger-only.** It replaces the exact complete legacy history with the marked
 baseline; it never executes the baseline SQL.
 

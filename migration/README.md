@@ -124,15 +124,16 @@ use neotales_migration::schema::*;
 fn build_portable() -> Result<(), Box<dyn std::error::Error>> {
     let suite = SchemaMigrations::new()
         .migration(1, "create_accounts", |b| {
-            b.create_table("accounts", |t| {
+            b.create("accounts", |t| {
                 t.id();
                 t.string("email").unique();
                 t.timestamps();
             })
         })
-        .migration(2, "rename_email", |b| {
-            b.alter_table("accounts", |t| {
-                t.rename_column("email", "contact_email");
+        .migration(2, "add_account_handle", |b| {
+            b.table("accounts", |t| {
+                t.string("handle").nullable();
+                t.index(["handle"]);
             })
         });
 

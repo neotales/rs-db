@@ -272,13 +272,13 @@ async fn manage_users(pool: &dyn Pool) -> Result<Vec<(i64, String, Option<String
 
 ## 🧱 Schema & DDL builder
 
-Import `neotales_dbapi::schema::prelude::*` and `PoolQueryExt` to create, alter, drop, rename,
-truncate, or introspect tables, indexes, views, and schemas across all 8 dialects (including
-automatic transactional table rebuilds on SQLite / libSQL / D1), or build driver-free scripts
-with `SchemaBuilder` / `SchemaPlan`:
+Import `neotales_dbapi::schema::prelude::*` and `PoolQueryExt` (or `neotales_dbapi::local::PoolQueryExt`
+for `!Send` `local::schema`) to create, alter, drop, rename, truncate, or introspect tables, indexes,
+views, and schemas across all 8 dialects (including automatic transactional table rebuilds on
+SQLite, libSQL, and D1), or build driver-free scripts with `SchemaBuilder` and `SchemaPlan`:
 
 ```rust,no_run
-use neotales_dbapi::{DbError, Pool, PoolQueryExt};
+use neotales_dbapi::{DbError, Dialect, Pool, PoolQueryExt};
 use neotales_dbapi::schema::prelude::*;
 
 async fn migrate(pool: &dyn Pool) -> Result<(), DbError> {
@@ -294,11 +294,22 @@ async fn migrate(pool: &dyn Pool) -> Result<(), DbError> {
         .await?;
 
     pool.schema()
-        .alter("posts", |t| {
+        .table("posts", |t| {
             t.string("summary").nullable();
+            t.index(["summary"]);
             t.rename_column("title", "headline");
         })
         .await
+}
+
+fn preview_sql() -> Result<String, DbError> {
+    SchemaBuilder::new()
+        .create("tags", |t| {
+            t.id();
+            t.string("name").unique();
+        })
+        .build()
+        .to_script(Dialect::Postgres)
 }
 ```
 
