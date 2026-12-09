@@ -8,7 +8,7 @@ By [x0craft](https://github.com/x0craft).
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate is published. -->
 
-## Install
+## Install 📦
 
 ```sh
 cargo add neotales-dbapi-resilience neotales-dbapi

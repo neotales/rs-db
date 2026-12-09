@@ -1,206 +1,111 @@
 # rs-db
 
-Driver-neutral SQL execution, providers for several database families, and validated
-migration backends.
-
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
+Driver-neutral Rust database traits, fluent SQL query and Laravel-style schema builders, verified TLS providers, and migration backends without `SQLx`.
 
 By [x0craft](https://github.com/x0craft).
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crates have a first version. -->
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-This repository is a virtual Cargo workspace. Every shippable crate has its own
-top-level directory and shares version `0.0.0-alpha.0`.
+<!-- badges: crates.io, docs.rs, CI. Add once the crate names and first versions exist. -->
 
-## What you can do 🔧
-
-**Use one SQL contract across database families.** A provider owns the connection, types, and
-cleanup; application code uses the same traits. Add the contract and one provider:
+## Install 📦
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-sqlite
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-**Open a real SQLite session and read a typed row.** This is a complete program, compiled and run
-by CI as `dbapi-sqlite/examples/connect_and_query.rs`:
+Swap `neotales-dbapi-sqlite` for `neotales-dbapi-postgres`, `neotales-dbapi-mysql`, `neotales-dbapi-mariadb`, `neotales-dbapi-mssql`, `neotales-dbapi-clickhouse`, `neotales-dbapi-libsql`, or `neotales-dbapi-d1`.
 
-```rust
-use neotales_dbapi::{DbType, Parameter, Pool, QueryOptions, RowLimit, Value};
+## What you can do 🔧
+
+**Write typed SQL queries across all 8 dialects.** Query methods execute directly against any `Pool`, `Session`, or `Transaction` with `RowLimit` bounds and zero raw SQL concatenation.
+
+```rust,no_run
+use neotales_dbapi::query::prelude::*;
+use neotales_dbapi::DbError;
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
-#[tokio::main]
-async fn main() -> Result<(), neotales_dbapi::DbError> {
-    let provider = SqlitePoolProvider::connect(SqliteConfig::new("app.sqlite")).await?;
-    let mut session = provider.acquire_sqlite().await?;
-    session
-        .execute_async(
-            "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            QueryOptions::new(),
-        )
+async fn run() -> Result<(), DbError> {
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new("app.sqlite")).await?;
+
+    let created = pool
+        .insert_into("users")
+        .row(row! { email: "ada@example.org", active: true })
+        .execute()
         .await?;
-    let insert = [
-        Parameter::new(DbType::I64, Value::I64(7))?,
-        Parameter::new(DbType::Text, Value::Text("Ada".to_owned()))?,
-    ];
-    session
-        .execute_async(
-            "INSERT INTO users (id, name) VALUES (?, ?)",
-            QueryOptions::new().bind_all(&insert),
-        )
+    assert_eq!(created, 1);
+
+    let active_emails: Vec<(String,)> = pool
+        .from("users")
+        .select(["email"])
+        .where_eq("active", true)
+        .limit(50)
+        .all_as()
         .await?;
-    let lookup = [Parameter::new(DbType::I64, Value::I64(7))?];
-    let row = session
-        .fetch_one_async(
-            "SELECT name FROM users WHERE id = ?",
-            QueryOptions::new().bind_all(&lookup).limit(RowLimit::new(1, 256)?),
-        )
-        .await?;
-    let name: String = row.read("name")?;
-    assert_eq!(name, "Ada");
+    assert_eq!(active_emails, vec![("ada@example.org".to_owned(),)]);
     Ok(())
 }
 ```
 
-Run it:
+**Define tables and run migrations in Rust.** `.schema()` executes blueprints live (including transactional SQLite table rebuilds), and `SchemaMigrations` compiles checksummed scripts for any migration backend.
 
-```sh
-cargo run -p neotales-dbapi-sqlite --example connect_and_query
-```
-
-**Or use the fluent, dialect-portable query builder** directly on any `Pool`, `Session`, or
-`Transaction` (no manual `?`/`$1` placeholders, named inserts with `row!`, `where_eq` / `order_desc`
-shortcuts, typed `all_as` / `one_as` / `scalar_as` decoding, and fail-closed `UPDATE`/`DELETE`
-guards):
-
-```rust
-use neotales_dbapi::query::prelude::*;
-
-let ada_id: i64 = pool
-    .insert_into("users")
-    .set("name", "Ada")
-    .set("nick", "ada_l")
-    .set("active", true)
-    .returning("id")
-    .scalar_as()
-    .await?;
-
-let users: Vec<(i64, String, Option<String>)> = pool
-    .from("users")
-    .select(["id", "name", "nick"])
-    .where_eq("active", true)
-    .order_desc("id")
-    .limit(20)
-    .all_as()
-    .await?;
-```
-
-Run the complete SQLite query builder example or read the full guide & agent reference:
-
-```sh
-cargo run -p neotales-dbapi-sqlite --example query_builder
-```
-
-See [`docs/query-builder.md`](docs/query-builder.md) for CRUD, `row!` + `null`, upserts, partial
-`PATCH` updates, joins, transactions, and the full 8-dialect reference.
-
-**Define schemas, tables, indexes, and Rust migrations across dialects** with `.schema()` on
-any `Pool`, `Session`, or `Transaction` (both `Send` and `!Send` `local::schema`, including
-automatic SQLite table rebuilds and live introspection), or compile Laravel-style
-`SchemaMigrations` into checksum-pinned SQL via `neotales-migration`:
-
-```rust
+```rust,no_run
 use neotales_dbapi::schema::prelude::*;
+use neotales_dbapi::{DbError, Pool};
 use neotales_migration::Dialect;
 use neotales_migration::schema::SchemaMigrations;
 
-pool.schema()
-    .create_if_not_exists("posts", |t| {
-        t.id();
-        t.foreign_id("author_id").constrained().cascade_on_delete();
-        t.string("title").length(160);
-        t.text("body").nullable();
-        t.timestamps_tz();
-        t.index(["author_id", "created_at"]);
-    })
-    .await?;
-
-let suite = SchemaMigrations::new()
-    .migration(1, "create_posts", |b| {
-        b.create("posts", |t| {
+async fn setup(pool: &dyn Pool) -> Result<(), Box<dyn std::error::Error>> {
+    pool.schema()
+        .create_if_not_exists("posts", |t| {
             t.id();
-            t.string("title");
-            t.timestamps();
+            t.foreign_id("author_id").constrained().cascade_on_delete();
+            t.string("title").length(160);
+            t.timestamps_tz();
+            t.index(["author_id", "created_at"]);
         })
-    })
-    .migration(2, "add_posts_slug", |b| {
-        b.table("posts", |t| {
-            t.string("slug").nullable();
-            t.index(["slug"]);
+        .await?;
+
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_posts", |b| {
+            b.create("posts", |t| {
+                t.id();
+                t.string("title");
+            })
         })
-    });
-let compiled = suite.compile(Dialect::PostgreSql)?;
+        .migration(2, "add_posts_slug", |b| {
+            b.table("posts", |t| {
+                t.string("slug").nullable();
+                t.index(["slug"]);
+            })
+        });
+    let compiled = suite.compile(Dialect::PostgreSql)?;
+    assert_eq!(compiled.as_slice().len(), 2);
+    Ok(())
+}
 ```
 
-Run the live SQLite schema example or driver-free multi-dialect migration planner, or read the full guide:
+**Wrap any pool with retries and circuit breaking.** `PolicyPool` adds redaction-safe telemetry, and `ResilientPool` adds Azure SQL Serverless classification, bulkheads, and transaction replay.
+
+See [`docs/query-builder.md`](docs/query-builder.md) and [`docs/schema-builder.md`](docs/schema-builder.md) for the full 8-dialect references, or run the live SQLite examples:
 
 ```sh
+cargo run -p neotales-dbapi-sqlite --example query_builder
 cargo run -p neotales-dbapi-sqlite --example schema_builder
 cargo run -p neotales-migration --example schema_migrations
 ```
 
-See [`docs/schema-builder.md`](docs/schema-builder.md) for all column types, modifiers, SQLite
-rebuilds, introspection APIs, `SchemaMigrations`, and the 8-dialect matrix.
-
-**Wrap policy or driver-aware resilience around any pool.** `neotales_dbapi::PolicyPool` adds opt-in
-telemetry, SQL capture, and replay-safe retries without changing the provider. SQL capture is off
-by default because literals and comments can contain secrets. Every provider attaches sanitized
-`driver()`, `driver_code()`, and `sqlstate()` metadata on `DbError`, which
-[`neotales-dbapi-resilience`](dbapi-resilience/README.md) uses for `ResilientPool`, circuit
-breakers, bulkheads, Azure SQL presets, and whole-transaction retries (`ResilientPoolExt`).
-
 ## Crates
 
-| Crate | Directory | What it does |
-| --- | --- | --- |
-| `neotales-dbapi` | `dbapi/` | Driver-neutral SQL execution, query builder, and bounded async/sync row access |
-| `neotales-dbapi-resilience` | `dbapi-resilience/` | Driver-aware retry policies, circuit breakers, bulkheads, Azure SQL presets, and transaction replay |
-| `neotales-dbapi-macros` | `dbapi-macros/` | Procedural macros (`FromRow`, `Table`, and `sql!`) enabled via `neotales-dbapi/macros` |
-| `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | Native-protocol ClickHouse provider |
-| `neotales-dbapi-d1` | `dbapi-d1/` | Experimental fail-closed Cloudflare D1 operations |
-| `neotales-dbapi-libsql` | `dbapi-libsql/` | Remote libSQL/Turso provider |
-| `neotales-dbapi-mariadb` | `dbapi-mariadb/` | MariaDB provider (backed by `neotales-mysql-wire`) |
-| `neotales-dbapi-mssql` | `dbapi-mssql/` | Pure-Rust SQL Server provider over `tiberius` and `rustls` |
-| `neotales-dbapi-mysql` | `dbapi-mysql/` | Pure-Rust MySQL 8.4 provider over `neotales-mysql-wire` and `neotales-dbapi-tls` |
-| `neotales-dbapi-postgres` | `dbapi-postgres/` | PostgreSQL provider with `rustls` verified TLS (`neotales-dbapi-tls`) |
-| `neotales-dbapi-sqlite` | `dbapi-sqlite/` | SQLite provider built directly on `rusqlite` |
-| `neotales-dbapi-tls` | `dbapi-tls/` | Shared pure-Rust `rustls` verified TLS connector and loopback policy |
-| `neotales-migration` | `migration/` | Driver-free validated migration planning |
-| `neotales-migration-clickhouse` | `migration-clickhouse/` | Explicit-recovery ClickHouse migrations |
-| `neotales-migration-libsql` | `migration-libsql/` | Transactional remote libSQL/Turso migrations |
-| `neotales-migration-mariadb` | `migration-mariadb/` | Explicit-recovery MariaDB migrations |
-| `neotales-migration-mssql` | `migration-mssql/` | Transactional SQL Server migrations |
-| `neotales-migration-mysql` | `migration-mysql/` | Explicit-recovery MySQL migrations |
-| `neotales-migration-postgres` | `migration-postgres/` | Locked transactional PostgreSQL migrations |
-| `neotales-migration-sqlite` | `migration-sqlite/` | Transactional SQLite migrations |
-| `neotales-mysql-wire` | `mysql-wire/` | Clean-room pure-Rust MySQL protocol v10 wire driver |
-
-Transport forks ship from their own top-level directories so the
-providers can be packaged:
-
-| Crate | Directory | Origin |
-| --- | --- | --- |
-| `neotales-klickhouse` | `klickhouse/` | Fork of `klickhouse` 0.16.0 |
-| `neotales-libsql` | `libsql/` | Remote-only fork of `libsql` 0.10.0 |
-| `neotales-tokio-postgres` | `tokio-postgres/` | Fork of `tokio-postgres` 0.7.18 |
-
-The fork READMEs and `PROVENANCE.md`/`FORK.md` files name the exact upstream
-release, the local delta and the retained licence text.
+| Group | Crates |
+| --- | --- |
+| Core | [`neotales-dbapi`](dbapi/README.md), [`neotales-dbapi-macros`](dbapi-macros/README.md), [`neotales-dbapi-resilience`](dbapi-resilience/README.md), [`neotales-dbapi-tls`](dbapi-tls/README.md) |
+| Providers | [`neotales-dbapi-sqlite`](dbapi-sqlite/README.md), [`neotales-dbapi-postgres`](dbapi-postgres/README.md), [`neotales-dbapi-mysql`](dbapi-mysql/README.md), [`neotales-dbapi-mariadb`](dbapi-mariadb/README.md), [`neotales-dbapi-mssql`](dbapi-mssql/README.md), [`neotales-dbapi-clickhouse`](dbapi-clickhouse/README.md), [`neotales-dbapi-libsql`](dbapi-libsql/README.md), [`neotales-dbapi-d1`](dbapi-d1/README.md) |
+| Migrations | [`neotales-migration`](migration/README.md), [`neotales-migration-sqlite`](migration-sqlite/README.md), [`neotales-migration-postgres`](migration-postgres/README.md), [`neotales-migration-mysql`](migration-mysql/README.md), [`neotales-migration-mariadb`](migration-mariadb/README.md), [`neotales-migration-mssql`](migration-mssql/README.md), [`neotales-migration-clickhouse`](migration-clickhouse/README.md), [`neotales-migration-libsql`](migration-libsql/README.md) |
+| Transports | [`neotales-mysql-wire`](mysql-wire/README.md), [`neotales-tokio-postgres`](tokio-postgres/README.md), [`neotales-klickhouse`](klickhouse/README.md), [`neotales-libsql`](libsql/README.md) |
 
 ## Build and test
-
-The `check` job in `.github/workflows/ci.yml` is the source of truth for the
-package list. Each gate takes one or more `-p` flags:
 
 ```sh
 cargo fmt -p neotales-dbapi -p neotales-migration -- --check
@@ -210,39 +115,6 @@ eng/test-doctests.sh all
 cargo doc -p neotales-dbapi --no-deps
 ```
 
-CI names every fixture-free package explicitly instead of passing
-`--workspace`. A workspace-wide test would also run the PostgreSQL server tests
-without their fixture, and would compile the vendored quiet roots' own test
-targets. The live lanes start their own pinned containers.
-
-## Backend integration tests
-
-Live tests are opt-in and `#[ignore]`d. Each live lane runs the exact ignored
-test through a script, so an empty or renamed selection cannot be reported as a
-pass. The scripts start digest-pinned containers through `testcontainers` or
-Docker, generate disposable passwords with the OS CSPRNG, publish no host ports
-where the client can reach the container network, and remove only the container
-they created.
-
-No credential is stored in this repository. A live lane either generates its
-own password or reads a documented `NEOTALES_*_LIVE` opt-in. The fixtures are
-not part of any published package: `dbapi-d1/emulator` and
-`tokio-postgres/conformance` are detached workspaces, and the D1 emulator is
-excluded from the `neotales-dbapi-d1` package.
-
-The local D1 binding diagnostic needs an unprivileged user namespace for its
-loopback-only network guard. It passes on a host that allows one and is blocked
-on GitHub-hosted runners, which deny the UID mapping. CI warns and skips that
-fixture rather than reporting a pass; the host and wasm D1 tests still run.
-
-## Publish order
-
-All publishable crates share one version and one tag. Publish in dependency
-order: the transport forks first, then `neotales-dbapi` and
-`neotales-migration`, then the providers, then the migration backends.
-`RELEASE.md` has the exact list and the first-publish procedure.
-
 ## Licence 📜
 
-[MIT](LICENSE.md). See [LICENSE.md](LICENSE.md). The forks retain their upstream licences:
-`klickhouse` and `tokio-postgres` are MIT OR Apache-2.0, and `neotales-libsql` is MIT.
+[MIT](LICENSE.md). Retained fork licences: `neotales-klickhouse` and `neotales-tokio-postgres` are MIT OR Apache-2.0, and `neotales-libsql` is MIT.
