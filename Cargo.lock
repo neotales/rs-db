@@ -2145,6 +2145,7 @@ name = "neotales-migration"
 version = "0.0.0-alpha.2"
 dependencies = [
  "futures-util",
+ "neotales-dbapi",
  "sha2",
  "tokio",
 ]

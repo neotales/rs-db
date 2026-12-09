@@ -11,7 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
 };
+pub mod schema;
 mod sql_server_batches;
+pub use neotales_dbapi::Dialect as SchemaDialect;
+pub use schema::{SchemaMigration, SchemaMigrations};
 pub use sql_server_batches::{BatchError, split_sql_server_batches};
 pub type Checksum = String;
 fn hash(domain: &[u8], parts: &[&[u8]]) -> Checksum {
@@ -365,6 +368,16 @@ pub enum Dialect {
     MySql,
     Mssql,
 }
+impl From<Dialect> for neotales_dbapi::Dialect {
+    fn from(dialect: Dialect) -> Self {
+        match dialect {
+            Dialect::PostgreSql => Self::Postgres,
+            Dialect::Sqlite => Self::Sqlite,
+            Dialect::MySql => Self::MySql,
+            Dialect::Mssql => Self::Mssql,
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Identifier(String);
 impl Identifier {
@@ -642,6 +655,8 @@ pub enum Error {
     FlattenDrift,
     BindingDrift,
     IdentifierCollision,
+    InvalidSchema,
+    UnsupportedSchema,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

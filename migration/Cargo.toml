@@ -12,6 +12,7 @@ keywords = ["sql", "migration", "checksum"]
 categories = ["database"]
 
 [dependencies]
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
 sha2 = "0.11"
 futures-util = "0.3"
 

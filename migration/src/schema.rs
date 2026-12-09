@@ -1,0 +1,270 @@
+//! Integration between [`neotales_dbapi::schema`] builders and [`crate::Migrations`].
+//!
+//! Write portable Laravel-style Rust migrations using [`SchemaMigration`], [`SchemaMigrations`],
+//! or [`Migration::from_schema`], then compile them cleanly into checksum-pinned [`Migration`]
+//! definitions for any [`SchemaDialect`].
+
+use neotales_dbapi::{DbError, ErrorKind};
+
+pub use neotales_dbapi::Dialect as SchemaDialect;
+pub use neotales_dbapi::schema::prelude::*;
+
+use crate::{Error, Migration, Migrations};
+
+fn map_schema_err(err: &DbError) -> Error {
+    match err.kind() {
+        ErrorKind::Unsupported => Error::UnsupportedSchema,
+        _ => Error::InvalidSchema,
+    }
+}
+
+impl Migration {
+    /// Compiles a driver-free [`SchemaPlan`] into a checksum-pinned [`Migration`], automatically
+    /// synthesizing a `down` script when every operation in `plan` is reversible.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedSchema`] if `plan` uses features unsupported on `dialect` or
+    /// requiring live SQLite introspection, [`Error::InvalidSchema`] on invalid DDL definitions, or
+    /// [`Error::InvalidDefinition`] when the compiled SQL or name is empty.
+    pub fn from_schema_plan(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<neotales_dbapi::Dialect>,
+        plan: &SchemaPlan,
+    ) -> Result<Self, Error> {
+        let dialect = dialect.into();
+        let (up, down) = plan
+            .to_migration_scripts(dialect)
+            .map_err(|err| map_schema_err(&err))?;
+        Self::new(version, name, up, down)
+    }
+
+    /// Compiles explicit `up` and optional `down` [`SchemaPlan`]s into a [`Migration`].
+    ///
+    /// # Errors
+    /// Returns schema compilation errors ([`Error::UnsupportedSchema`] / [`Error::InvalidSchema`])
+    /// or [`Error::InvalidDefinition`] if any script is empty.
+    pub fn from_schema_plan_with_down(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<neotales_dbapi::Dialect>,
+        up: &SchemaPlan,
+        down: Option<&SchemaPlan>,
+    ) -> Result<Self, Error> {
+        let dialect = dialect.into();
+        let up_sql = up.to_script(dialect).map_err(|err| map_schema_err(&err))?;
+        let down_sql = match down {
+            Some(down_plan) => Some(
+                down_plan
+                    .to_script(dialect)
+                    .map_err(|err| map_schema_err(&err))?,
+            ),
+            None => None,
+        };
+        Self::new(version, name, up_sql, down_sql)
+    }
+
+    /// Builds a [`SchemaPlan`] from a closure and compiles it (with automatic reversible `down`
+    /// SQL when possible) into a [`Migration`].
+    ///
+    /// # Errors
+    /// Propagates validation and dialect errors from [`Self::from_schema_plan`].
+    pub fn from_schema(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<neotales_dbapi::Dialect>,
+        build: impl FnOnce(SchemaBuilder) -> SchemaBuilder,
+    ) -> Result<Self, Error> {
+        let plan = build(SchemaBuilder::new()).build();
+        Self::from_schema_plan(version, name, dialect, &plan)
+    }
+
+    /// Builds an irreversible [`Migration`] (with `down = None`) from a [`SchemaBuilder`] closure.
+    ///
+    /// # Errors
+    /// Propagates schema compilation errors or [`Error::InvalidDefinition`] if `up` is empty.
+    pub fn from_schema_irreversible(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<neotales_dbapi::Dialect>,
+        build: impl FnOnce(SchemaBuilder) -> SchemaBuilder,
+    ) -> Result<Self, Error> {
+        let plan = build(SchemaBuilder::new()).build();
+        Self::from_schema_plan_with_down(version, name, dialect, &plan, None)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DownMode {
+    Auto,
+    Explicit(SchemaPlan),
+    ExplicitSql(String),
+    Irreversible,
+}
+
+/// A dialect-independent Rust schema migration that compiles into a checksum-pinned [`Migration`].
+#[derive(Clone, Debug)]
+pub struct SchemaMigration {
+    version: u64,
+    name: String,
+    up: SchemaPlan,
+    down: DownMode,
+    baseline: bool,
+}
+
+impl SchemaMigration {
+    /// Defines a schema migration using a [`SchemaBuilder`] closure with automatic reversible `down`.
+    #[must_use]
+    pub fn new(
+        version: u64,
+        name: impl Into<String>,
+        build: impl FnOnce(SchemaBuilder) -> SchemaBuilder,
+    ) -> Self {
+        Self {
+            version,
+            name: name.into(),
+            up: build(SchemaBuilder::new()).build(),
+            down: DownMode::Auto,
+            baseline: false,
+        }
+    }
+
+    /// Wraps an already-constructed [`SchemaPlan`] with automatic reversible `down`.
+    #[must_use]
+    pub fn from_plan(version: u64, name: impl Into<String>, up: SchemaPlan) -> Self {
+        Self {
+            version,
+            name: name.into(),
+            up,
+            down: DownMode::Auto,
+            baseline: false,
+        }
+    }
+
+    /// Supplies an explicit [`SchemaBuilder`] closure for rolling back this migration.
+    #[must_use]
+    pub fn with_down(mut self, build: impl FnOnce(SchemaBuilder) -> SchemaBuilder) -> Self {
+        self.down = DownMode::Explicit(build(SchemaBuilder::new()).build());
+        self
+    }
+
+    /// Supplies an explicit [`SchemaPlan`] for rolling back this migration.
+    #[must_use]
+    pub fn with_down_plan(mut self, down: SchemaPlan) -> Self {
+        self.down = DownMode::Explicit(down);
+        self
+    }
+
+    /// Supplies an explicit raw SQL rollback script for this migration.
+    #[must_use]
+    pub fn with_down_sql(mut self, down_sql: impl Into<String>) -> Self {
+        self.down = DownMode::ExplicitSql(down_sql.into());
+        self
+    }
+
+    /// Marks this migration as irreversible (`down = None`).
+    #[must_use]
+    pub fn irreversible(mut self) -> Self {
+        self.down = DownMode::Irreversible;
+        self
+    }
+
+    /// Marks this migration as an irreversible flatten baseline.
+    #[must_use]
+    pub fn into_baseline(mut self) -> Self {
+        self.baseline = true;
+        self.down = DownMode::Irreversible;
+        self
+    }
+
+    /// Compiles this portable definition into a checksum-pinned [`Migration`] for `dialect`.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnsupportedSchema`], [`Error::InvalidSchema`], or
+    /// [`Error::InvalidDefinition`] when compilation or validation fails.
+    pub fn compile(&self, dialect: impl Into<neotales_dbapi::Dialect>) -> Result<Migration, Error> {
+        let dialect = dialect.into();
+        let migration = match &self.down {
+            DownMode::Auto => {
+                Migration::from_schema_plan(self.version, &self.name, dialect, &self.up)?
+            }
+            DownMode::Explicit(down_plan) => Migration::from_schema_plan_with_down(
+                self.version,
+                &self.name,
+                dialect,
+                &self.up,
+                Some(down_plan),
+            )?,
+            DownMode::ExplicitSql(down_sql) => {
+                let up_sql = self
+                    .up
+                    .to_script(dialect)
+                    .map_err(|err| map_schema_err(&err))?;
+                Migration::new(self.version, &self.name, up_sql, Some(down_sql.clone()))?
+            }
+            DownMode::Irreversible => Migration::from_schema_plan_with_down(
+                self.version,
+                &self.name,
+                dialect,
+                &self.up,
+                None,
+            )?,
+        };
+        Ok(if self.baseline {
+            migration.into_baseline()
+        } else {
+            migration
+        })
+    }
+}
+
+/// Ordered collection of dialect-independent [`SchemaMigration`] definitions.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaMigrations {
+    items: Vec<SchemaMigration>,
+}
+
+impl SchemaMigrations {
+    /// Creates an empty [`SchemaMigrations`] builder.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Appends a [`SchemaMigration`] definition.
+    #[must_use]
+    pub fn push(mut self, migration: SchemaMigration) -> Self {
+        self.items.push(migration);
+        self
+    }
+
+    /// Appends a reversible schema migration built from a [`SchemaBuilder`] closure.
+    #[must_use]
+    pub fn migration(
+        mut self,
+        version: u64,
+        name: impl Into<String>,
+        build: impl FnOnce(SchemaBuilder) -> SchemaBuilder,
+    ) -> Self {
+        self.items.push(SchemaMigration::new(version, name, build));
+        self
+    }
+
+    /// Compiles every definition for `dialect` and validates ordering and uniqueness via [`Migrations::new`].
+    ///
+    /// # Errors
+    /// Propagates compilation errors from [`SchemaMigration::compile`] or uniqueness/baseline errors
+    /// from [`Migrations::new`].
+    pub fn compile(
+        &self,
+        dialect: impl Into<neotales_dbapi::Dialect>,
+    ) -> Result<Migrations, Error> {
+        let dialect = dialect.into();
+        let compiled = self
+            .items
+            .iter()
+            .map(|item| item.compile(dialect))
+            .collect::<Result<Vec<_>, _>>()?;
+        Migrations::new(compiled)
+    }
+}
