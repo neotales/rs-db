@@ -4,6 +4,7 @@
 mod from_row;
 mod sql_macro;
 mod table;
+mod to_row;
 
 use proc_macro::TokenStream;
 
@@ -49,6 +50,19 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 pub fn derive_table(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
     table::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derives `neotales_dbapi::ToRow` (`to_named_row`) for named-field structs.
+///
+/// Supported attributes under `#[db(...)]`:
+/// - Struct level: `crate = "path::to::neotales_dbapi"`
+/// - Field level: `rename = "column"`, `skip`, `skip_if_none`
+#[proc_macro_derive(ToRow, attributes(db))]
+pub fn derive_to_row(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    to_row::expand(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

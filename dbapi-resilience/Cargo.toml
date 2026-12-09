@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-resilience"
 description = "Driver-aware resilience policies, circuit breakers, bulkheads, and transaction retries for neotales-dbapi"
-version = "0.0.0-alpha.2"
+version = "0.0.0-alpha.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ default = ["tokio"]
 tokio = ["dep:tokio", "dep:getrandom"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.3" }
 neotales-resilience.workspace = true
 neotales-retry.workspace = true
 getrandom = { workspace = true, optional = true }

@@ -2188,7 +2188,14 @@ fn check_single_update(sql: &str) -> Result<(), DbError> {
     loop {
         parser.identifier()?;
         parser.expect(RestrictedToken::Equal)?;
+        let parenthesized = parser.take(RestrictedToken::Open);
         parser.value()?;
+        if parser.take(RestrictedToken::Plus) || parser.take(RestrictedToken::Minus) {
+            parser.value()?;
+        }
+        if parenthesized {
+            parser.expect(RestrictedToken::Close)?;
+        }
         if !parser.take(RestrictedToken::Comma) {
             break;
         }
@@ -3145,6 +3152,8 @@ mod tests {
             "UPDATE [dbo].[t] SET [a] = N'it''s', [b] = NULL WHERE [id] = -2",
             "/* lead */ UPDATE t SET a = b WHERE (x = 1 OR y <> 2) AND z IS NOT NULL -- trail",
             "update T set A=+1 where ID>=10",
+            "UPDATE [dbo].[t] SET [cnt] = ([cnt] + @P1) WHERE [id] = @P2",
+            "UPDATE dbo.t SET cnt = cnt - 1 WHERE id = @P1",
         ] {
             assert!(super::check_single_update(sql).is_ok(), "{sql}");
         }
@@ -3152,6 +3161,7 @@ mod tests {
             "SET a = 1",
             "UPDATE dbo.t SET @x = 1",
             "UPDATE dbo.t SET a = (SELECT 1)",
+            "UPDATE dbo.t SET a = @P1 + @P2 + @P3",
             "UPDATE dbo.t SET a = fn(1)",
             "UPDATE dbo.t SET a = 1 OUTPUT inserted.a",
             "UPDATE dbo.t SET a = 1 FROM dbo.u WHERE u.id = t.id",

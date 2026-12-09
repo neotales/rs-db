@@ -345,3 +345,65 @@ fn decode_all_uses_schema_cached_ordinals_and_handles_schema_switches() {
         ]
     );
 }
+
+#[test]
+fn derive_to_row_supports_rename_skip_skip_if_none_and_combined_derives() {
+    use neotales_dbapi::query::Insert;
+    use neotales_dbapi::{FromRow, Table, ToRow};
+
+    #[derive(Debug, Clone, PartialEq, FromRow, Table, ToRow)]
+    #[db(table = "articles")]
+    struct Article {
+        #[db(primary_key, skip_if_none)]
+        id: Option<i64>,
+        #[db(rename = "headline")]
+        title: String,
+        #[db(skip_if_none)]
+        subtitle: Option<String>,
+        summary: Option<String>,
+        #[db(skip, default)]
+        cached_len: i64,
+    }
+
+    let draft = Article {
+        id: None,
+        title: "Obsidian".to_owned(),
+        subtitle: None,
+        summary: None,
+        cached_len: 99,
+    };
+    let rendered_draft = Insert::into(Article::TABLE)
+        .row(draft.to_named_row())
+        .render(Dialect::Postgres)
+        .unwrap();
+    assert_eq!(
+        rendered_draft.sql(),
+        "INSERT INTO \"articles\" (\"headline\", \"summary\") VALUES ($1, $2)"
+    );
+    assert_eq!(
+        rendered_draft.parameters()[1],
+        Parameter::new(
+            neotales_dbapi::DbType::Text,
+            Value::Null(neotales_dbapi::DbType::Text)
+        )
+        .unwrap()
+    );
+
+    let full = Article {
+        id: Some(7),
+        title: "Obsidian".to_owned(),
+        subtitle: Some("Forge".to_owned()),
+        summary: Some("Note".to_owned()),
+        cached_len: 42,
+    };
+    let rendered_full = Insert::into(Article::TABLE)
+        .row(full.to_named_row())
+        .returning_all()
+        .render(Dialect::Mssql)
+        .unwrap();
+    assert_eq!(
+        rendered_full.sql(),
+        "INSERT INTO [articles] ([id], [headline], [subtitle], [summary]) OUTPUT INSERTED.* VALUES (@P1, @P2, @P3, @P4)"
+    );
+    assert_eq!(Article::primary_key(), Some("id"));
+}

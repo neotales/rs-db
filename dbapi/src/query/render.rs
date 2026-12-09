@@ -786,7 +786,10 @@ impl<'d> RenderCtx<'d> {
         {
             return Err(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
         }
-        if !insert.returning.is_empty() && !self.dialect.supports_returning() {
+        let is_mssql_output = !insert.returning.is_empty()
+            && self.dialect.dialect() == Dialect::Mssql
+            && insert.on_conflict.is_none();
+        if !insert.returning.is_empty() && !self.dialect.supports_returning() && !is_mssql_output {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
 
@@ -820,6 +823,11 @@ impl<'d> RenderCtx<'d> {
             self.sql.push(')');
         }
 
+        if is_mssql_output {
+            self.sql.push_str(" OUTPUT ");
+            self.render_mssql_output_inserted(&insert.returning)?;
+        }
+
         self.sql.push_str(" VALUES ");
         for (row_idx, row) in insert.rows.iter().enumerate() {
             if row_idx > 0 {
@@ -839,9 +847,34 @@ impl<'d> RenderCtx<'d> {
             self.render_insert_conflict(conflict)?;
         }
 
-        if !insert.returning.is_empty() {
+        if !insert.returning.is_empty() && !is_mssql_output {
             self.sql.push_str(" RETURNING ");
             self.render_select_items(&insert.returning)?;
+        }
+        Ok(())
+    }
+
+    fn render_mssql_output_inserted(&mut self, items: &[SelectItem]) -> Result<(), DbError> {
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                self.sql.push_str(", ");
+            }
+            match item {
+                SelectItem::Star => self.sql.push_str("INSERTED.*"),
+                SelectItem::Expr {
+                    expr: Expr::Column(col_ref),
+                    alias,
+                } if col_ref.table.is_none() => {
+                    self.sql.push_str("INSERTED.");
+                    self.write_ident(&col_ref.column)?;
+                    if let Some(alias) = alias {
+                        self.sql.push_str(" AS ");
+                        self.write_ident(alias)?;
+                    }
+                }
+                SelectItem::Invalid(err) => return Err(*err),
+                _ => return Err(DbError::new(ErrorKind::Unsupported)),
+            }
         }
         Ok(())
     }

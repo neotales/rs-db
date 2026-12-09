@@ -51,7 +51,7 @@ pub use ast::{
     Insert, IntoColumnExpr, IntoExpr, IntoExprList, IntoFunctionName, IntoIdent, IntoOrderBy,
     IntoQueryValue, IntoRow, IntoSelectItem, IntoSelectList, IntoTableRef, JoinClause, JoinKind,
     LockMode, NamedRow, NullsOrder, OnConflict, OrderBy, OrderDir, Select, SelectItem, SetOp,
-    TableRef, UnaryOp, Update,
+    TableRef, ToRow, UnaryOp, Update,
 };
 pub use dialect::{
     ClickHouseDialect, D1Dialect, LibSqlDialect, MariaDbDialect, MssqlDialect, MySqlDialect,
@@ -1394,5 +1394,36 @@ mod tests {
             bad_proj.reason(),
             Some(InvalidArgumentReason::InvalidIdentifier)
         );
+    }
+
+    #[test]
+    fn mssql_insert_renders_output_inserted_when_no_conflict() {
+        let star = Insert::into("users")
+            .row(NamedRow::new().set("email", "ada@example.com"))
+            .returning_all();
+        let rendered_star = star.render(Dialect::Mssql).unwrap();
+        assert_eq!(
+            rendered_star.sql(),
+            "INSERT INTO [users] ([email]) OUTPUT INSERTED.* VALUES (@P1)"
+        );
+
+        let cols = Insert::into("users")
+            .row(NamedRow::new().set("email", "ada@example.com"))
+            .returning([
+                SelectItem::from(col("id")),
+                col("email").alias("addr").unwrap(),
+            ]);
+        let rendered_cols = cols.render(Dialect::Mssql).unwrap();
+        assert_eq!(
+            rendered_cols.sql(),
+            "INSERT INTO [users] ([email]) OUTPUT INSERTED.[id], INSERTED.[email] AS [addr] VALUES (@P1)"
+        );
+
+        let expr_err = Insert::into("users")
+            .row(NamedRow::new().set("email", "ada@example.com"))
+            .returning(Expr::count_all())
+            .render(Dialect::Mssql)
+            .unwrap_err();
+        assert_eq!(expr_err.kind(), ErrorKind::Unsupported);
     }
 }

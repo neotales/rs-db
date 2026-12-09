@@ -83,7 +83,10 @@ fn parse_field_args(attrs: &[syn::Attribute]) -> syn::Result<FieldArgs> {
                         "expected string literal for `#[db(try_from = \"...\")]`",
                     ))
                 }
-            } else if meta.path.is_ident("primary_key") || meta.path.is_ident("skip") {
+            } else if meta.path.is_ident("primary_key")
+                || meta.path.is_ident("skip")
+                || meta.path.is_ident("skip_if_none")
+            {
                 // Shared `#[db(...)]` attribute namespace with `#[derive(Table)]`.
                 Ok(())
             } else {

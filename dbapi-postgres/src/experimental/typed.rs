@@ -26,6 +26,11 @@ pub(super) fn classify_sqlstate(code: Option<&str>, dispatched: bool) -> DbError
         Some("23514") => DbError::constraint(ConstraintKind::Check),
         Some(c) if c.starts_with("23") => DbError::new(ErrorKind::Constraint),
         Some("22003") => DbError::new(ErrorKind::Overflow),
+        Some("22P02" | "42804") => DbError::new(ErrorKind::WrongType),
+        Some("42P01" | "42703" | "42883") => DbError::new(ErrorKind::Missing),
+        Some("42501") => DbError::new(ErrorKind::Unsupported),
+        Some(c) if c.starts_with("28") => DbError::new(ErrorKind::Authentication),
+        Some(c) if c.starts_with("42") => DbError::new(ErrorKind::InvalidArgument),
         Some("55P03" | "40P01" | "40001") => DbError::new(ErrorKind::Busy),
         Some("57P01" | "57P02" | "57P03" | "53000" | "53100" | "53200" | "53300" | "53400") => {
             DbError::new(ErrorKind::Unavailable)
@@ -36,9 +41,6 @@ pub(super) fn classify_sqlstate(code: Option<&str>, dispatched: bool) -> DbError
         } else {
             ErrorKind::Connection
         }),
-        Some("42501") => DbError::new(ErrorKind::Authentication),
-        Some(c) if c.starts_with("28") => DbError::new(ErrorKind::Authentication),
-        Some(c) if c.starts_with("42") => DbError::new(ErrorKind::InvalidArgument),
         Some(c) if c.starts_with("P0") || c.starts_with("XX") => DbError::new(ErrorKind::Server),
         _ => DbError::new(ErrorKind::Decode),
     }
@@ -47,6 +49,11 @@ pub(super) fn classify_sqlstate(code: Option<&str>, dispatched: bool) -> DbError
         err = err.with_sqlstate(state);
     }
     err
+}
+
+#[cfg(test)]
+pub(super) fn sqlstate_error(code: Option<&str>) -> DbError {
+    classify_sqlstate(code, false)
 }
 
 pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
@@ -1235,5 +1242,23 @@ mod tests {
         let conn_dispatched = classify_sqlstate(Some("08006"), true);
         assert_eq!(conn_dispatched.kind(), ErrorKind::WriteOutcomeUnknown);
         assert_eq!(conn_dispatched.sqlstate(), SqlState::from_ascii("08006"));
+    }
+
+    #[test]
+    fn sqlstate_classification_distinguishes_missing_unsupported_and_type_errors() {
+        use super::sqlstate_error;
+        use neotales_dbapi::ErrorKind;
+
+        assert_eq!(sqlstate_error(Some("42P01")).kind(), ErrorKind::Missing);
+        assert_eq!(sqlstate_error(Some("42703")).kind(), ErrorKind::Missing);
+        assert_eq!(sqlstate_error(Some("42501")).kind(), ErrorKind::Unsupported);
+        assert_eq!(sqlstate_error(Some("42804")).kind(), ErrorKind::WrongType);
+        assert_eq!(sqlstate_error(Some("22P02")).kind(), ErrorKind::WrongType);
+        assert_eq!(
+            sqlstate_error(Some("42601")).kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(sqlstate_error(Some("23505")).kind(), ErrorKind::Constraint);
+        assert_eq!(sqlstate_error(None).kind(), ErrorKind::Decode);
     }
 }
