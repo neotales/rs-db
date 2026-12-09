@@ -518,10 +518,23 @@ mod tests {
 
     #[test]
     fn channel_binding_handles_ecdsa_sha256_and_ed25519() {
-        let ecdsa = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
-        let der = ecdsa.cert.der().as_ref();
-        let expected = Sha256::digest(der).to_vec();
-        assert_eq!(certificate_channel_binding(der), Some(expected));
+        let p256_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let p256_cert = rcgen::CertificateParams::new(["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&p256_key)
+            .unwrap();
+        let p256_der = p256_cert.der().as_ref();
+        let expected_256 = Sha256::digest(p256_der).to_vec();
+        assert_eq!(certificate_channel_binding(p256_der), Some(expected_256));
+
+        let p384_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let p384_cert = rcgen::CertificateParams::new(["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&p384_key)
+            .unwrap();
+        let p384_der = p384_cert.der().as_ref();
+        let expected_384 = Sha384::digest(p384_der).to_vec();
+        assert_eq!(certificate_channel_binding(p384_der), Some(expected_384));
 
         let ed_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let ed_cert = rcgen::CertificateParams::new(["localhost".to_owned()])
