@@ -1,0 +1,182 @@
+# Schema Builder & Rust Migrations Guide (`neotales_dbapi::schema`)
+
+`neotales-dbapi` provides a dialect-aware, fail-closed DDL & schema builder modeled on Laravel's
+Schema/Blueprint API, alongside live schema introspection, transactional SQLite table rebuilds, and
+driver-free `SchemaPlan` / `neotales-migration` integration across all 8 supported dialects:
+`Postgres`, `MySql`, `MariaDb`, `Sqlite`, `LibSql`, `D1`, `Mssql`, and `ClickHouse`.
+
+Import everything with:
+
+```rust
+use neotales_dbapi::schema::prelude::*;
+```
+
+Run the live SQLite walkthrough or driver-free migration example:
+
+```sh
+cargo run -p neotales-dbapi-sqlite --example schema_builder
+cargo run -p neotales-migration --example schema_migrations
+```
+
+---
+
+## Part 1 — Direct Execution via `.schema()`
+
+Call `.schema()` directly on any `Pool`, `Session`, or `Transaction`:
+
+```rust,no_run
+use neotales_dbapi::{DbError, Pool, PoolQueryExt};
+use neotales_dbapi::schema::prelude::*;
+
+async fn migrate(pool: &dyn Pool) -> Result<(), DbError> {
+    pool.schema()
+        .create_if_not_exists("authors", |t| {
+            t.id();
+            t.uuid("external_id").unique();
+            t.string("email").unique();
+            t.timestamps_tz();
+        })
+        .await?;
+
+    pool.schema()
+        .create("posts", |t| {
+            t.id();
+            t.foreign_id("author_id").constrained().cascade_on_delete();
+            t.string("title").length(160);
+            t.text("body").nullable();
+            t.integer("votes").default(0).check("posts_votes_nonneg", col("votes").ge(0));
+            t.timestamps_tz();
+            t.soft_deletes_tz();
+            t.index(["author_id", "created_at"]);
+        })
+        .await
+}
+```
+
+Other table-level and namespace helpers on `.schema()`:
+- `create(table, define)` / `create_if_not_exists(table, define)`
+- `alter(table, define)`
+- `drop(table)` / `drop_if_exists(table)` / `drop_cascade(table)`
+- `rename(from, to)`
+- `truncate(table)` / `truncate_restart_identity(table)`
+- `create_index(table, columns)` / `drop_index(table, index)` / `rename_index(table, from, to)`
+- `create_view(view, select_ast)` / `drop_view(view)` / `drop_view_if_exists(view)`
+- `create_schema(name)` / `create_schema_if_not_exists(name)` / `drop_schema(name)` / `drop_schema_if_exists(name)`
+- `ensure_extension(name)` / `ensure_vector_extension()` (PostgreSQL)
+- `without_foreign_key_constraints(async |tx| { ... })` — disables/defers FK enforcement inside a transaction and validates integrity on commit.
+
+---
+
+## Part 2 — Blueprint Columns, Indexes, Foreign Keys, and Options
+
+### Common Column Constructors
+
+| Blueprint method | Description |
+| --- | --- |
+| `id()` / `big_increments(col)` / `increments(col)` / `small_increments(col)` | Auto-increment primary key (`BIGINT`/`BIGSERIAL`/`INTEGER PRIMARY KEY AUTOINCREMENT`/`IDENTITY`) |
+| `foreign_id(col)` / `foreign_uuid(col)` / `foreign_ulid(col)` | Typed foreign key column paired with `.constrained()` / `.constrained_on(table)` |
+| `string(col)` / `char(col)` / `text(col)` / `tiny_text` / `medium_text` / `long_text` | Fixed and variable character/text types (`string` defaults to 255) |
+| `integer` / `tiny_integer` / `small_integer` / `medium_integer` / `big_integer` / `unsigned_*` | Signed & unsigned integers |
+| `float(col)` / `double(col)` / `decimal(col, total, places)` | Floating-point and exact decimals |
+| `boolean(col)` / `enumeration(col, values)` / `set(col, values)` | Booleans and enum/set types (`CHECK` fallback on PG/SQLite/MSSQL) |
+| `json(col)` / `jsonb(col)` / `binary(col)` / `uuid(col)` / `ulid(col)` | Structured, binary, UUID, and ULID columns |
+| `ip_address(col)` / `mac_address(col)` / `geometry(col)` / `geography(col)` / `vector(col, dim)` | Networking, spatial, and vector (`pgvector` / MariaDB / ClickHouse) columns |
+| `date` / `date_time` / `date_time_tz` / `time` / `time_tz` / `timestamp` / `timestamp_tz` / `year` | Temporal columns (`timestamps()`, `timestamps_tz()`, `soft_deletes()`, `soft_deletes_tz()`) |
+| `morphs(name)` / `nullable_morphs` / `uuid_morphs` / `ulid_morphs` / `remember_token()` | Polymorphic relation & auth helpers |
+| `custom_type(col, default_sql)` / `.dialect_type(dialect, sql)` | Raw SQL type with per-dialect overrides |
+
+### Column Modifiers
+
+- Nullability & Defaults: `.nullable()`, `.default(val)` (accepts `Value` or query `Expr`), `.use_current()`, `.use_current_on_update()`
+- Generated columns: `.stored_as(expr)` / `.virtual_as(expr)` / `.generated_as(sql_identity_expr)`
+- Alter & Positioning: `.change()`, `.using(expr)` (PostgreSQL `USING`), `.after(col)`, `.first()`, `.invisible()` (MySQL/MariaDB), `.starting_value(n)`
+- Metadata & Inline Constraints: `.primary()`, `.unique()`, `.index()`, `.full_text()`, `.spatial_index()`, `.check(name, expr)`, `.comment(text)`, `.charset(cs)`, `.collation(col)`
+- Foreign Keys: `.constrained()`, `.constrained_on("users")`, `.on_delete(...)`, `.on_update(...)`, `.cascade_on_delete()`, `.null_on_delete()`, `.restrict_on_delete()`, `.cascade_on_update()`, `.deferrable()`, `.initially_deferred()`
+
+### Table Options
+
+Inside `Blueprint` closures:
+- MySQL / MariaDB: `t.engine("InnoDB")`, `t.charset("utf8mb4")`, `t.collation("utf8mb4_unicode_ci")`, `t.comment("...")`
+- SQLite / libSQL / D1: `t.strict()`, `t.without_rowid()`
+- ClickHouse: `t.clickhouse_engine("ReplacingMergeTree()")`, `t.clickhouse_order_by(["tenant_id", "id"])`, `t.clickhouse_partition_by("toYYYYMM(created_at)")`
+- General: `t.temporary()`, `t.if_not_exists()`
+
+---
+
+## Part 3 — SQLite Automatic Table Rebuilds
+
+Because SQLite / libSQL / D1 cannot execute `ALTER COLUMN`, `ADD PRIMARY KEY`, `DROP CONSTRAINT`,
+or dropping a column covered by an index/foreign key/check in place, `pool.schema().alter(...)`
+automatically plans and runs a transactional rebuild inside `sqlite.rs`:
+
+1. Inspects `sqlite_master` and `pragma_table_xinfo` (preserving rows and skipping generated columns).
+2. Refuses destructive rebuilds if another table references a dropped column with active cascades unless explicitly handled.
+3. Rewrites the `CREATE TABLE` DDL into a temporary table, copies surviving rows, preserves `sqlite_sequence` autoincrement high-water marks, swaps tables, and recreates non-dropped dependent indexes and triggers.
+4. Drops covering secondary/unique indexes cleanly when a column is dropped with `drop_column`.
+
+*Note:* Static `alter.to_sql(Dialect::Sqlite)` fails closed with `ErrorKind::Unsupported` for alterations requiring live `sqlite_master` inspection; execute those via `.schema().alter(...)` or `SchemaPlan::execute_on_*`.
+
+---
+
+## Part 4 — Live Introspection
+
+Every non-destructive schema query returns strongly-typed structs:
+
+- `pool.schema().tables().await?` -> `Vec<TableInfo>`
+- `pool.schema().has_table("posts").await?` -> `bool`
+- `pool.schema().columns("posts").await?` -> `Vec<ColumnInfo>`
+- `pool.schema().has_column("posts", "title").await?` / `has_columns("posts", ["id", "title"])` -> `bool`
+- `pool.schema().indexes("posts").await?` -> `Vec<IndexInfo>`
+- `pool.schema().has_index("posts", "posts_author_id_index").await?` / `has_unique("authors", ["email"])` -> `bool`
+- `pool.schema().foreign_keys("posts").await?` -> `Vec<ForeignKeyInfo>`
+- `pool.schema().views(None).await?` / `has_view("post_summaries").await?` -> `Vec<ViewInfo>` / `bool`
+- `pool.schema().types().await?` -> `Vec<UserTypeInfo>` (PostgreSQL)
+
+---
+
+## Part 5 — Driver-Free `SchemaBuilder` & `neotales-migration` Integration
+
+Build plans without a database connection via [`SchemaBuilder`] -> [`SchemaPlan`]:
+- Render individual SQL strings: `plan.to_sql(Dialect::Postgres)`
+- Render semicolon-separated scripts: `plan.to_script(Dialect::Postgres)`
+- Automatically synthesize reversible rollback plans: `plan.to_down_plan()` / `plan.to_migration_scripts(dialect)`
+
+Or write portable Rust migrations directly in `neotales-migration`:
+
+```rust
+use neotales_migration::Dialect;
+use neotales_migration::schema::*;
+
+let suite = SchemaMigrations::new()
+    .migration(1, "create_users", |b| {
+        b.create_table("users", |t| {
+            t.id();
+            t.string("email").unique();
+            t.timestamps();
+        })
+    })
+    .push(
+        SchemaMigration::new(2, "add_bio", |b| {
+            b.alter_table("users", |t| {
+                t.string("bio").nullable();
+            })
+        })
+        .with_down_sql("ALTER TABLE \"users\" DROP COLUMN \"bio\";"),
+    );
+
+let pg_migrations = suite.compile(Dialect::PostgreSql)?;
+```
+
+---
+
+## Part 6 — 8-Dialect Support Matrix & Provider Notes
+
+| Feature | Postgres | MySQL | MariaDB | SQLite / LibSQL / D1 | MSSQL | ClickHouse |
+| --- | --- | --- | --- | --- | --- | --- |
+| `CreateTable` / `DropTable` / `DropTableIfExists` | Full | Full | Full | Full | Full (`object_id` guard for `IF NOT EXISTS`) | Full (`MergeTree` default) |
+| `AlterTable` (add/drop/rename/modify column) | Full | Full | Full | In-place add/rename + live rebuild | Add/drop/change column (live `sp_rename` blocked by provider gate) | Add/modify/drop/rename column |
+| `RenameTable` / `RenameIndex` | Full | Full | Full | Full (`RenameIndex` live) | Compiles `sp_rename` statically; rejected live by `dbapi-mssql` `check_no_indirect` | `RenameTable` supported |
+| `CreateIndex` (B-tree / Unique / Partial / Include) | Full + `CONCURRENTLY` | Index / Unique / FullText / Spatial | Index / Unique / FullText / Spatial / Vector | Index / Unique / Partial | Index / Unique / Include / Filtered / Spatial | `Unsupported` |
+| `CreateView` / `MaterializedView` | View + Materialized View | View (`OR REPLACE`) | View (`OR REPLACE`) | View (no `OR REPLACE`) | View (`CREATE OR ALTER`) | View + Materialized View |
+| `without_foreign_key_constraints` | Deferred constraints | `foreign_key_checks=0` | `foreign_key_checks=0` | Transactional `PRAGMA foreign_keys=OFF` + `PRAGMA foreign_key_check` | `Unsupported` | `Unsupported` |
+| Introspection (`tables`, `columns`, `indexes`, `fks`, `views`) | Full + `types()` | Full | Full | Full | Full | `tables`, `columns`, `views` |

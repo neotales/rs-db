@@ -270,6 +270,42 @@ async fn manage_users(pool: &dyn Pool) -> Result<Vec<(i64, String, Option<String
   ([`dbapi-sqlite/examples/query_builder.rs`](../dbapi-sqlite/examples/query_builder.rs)).
 - **Full guide & agent reference:** [`docs/query-builder.md`](../docs/query-builder.md).
 
+## 🧱 Schema & DDL builder
+
+Import `neotales_dbapi::schema::prelude::*` and `PoolQueryExt` to create, alter, drop, rename,
+truncate, or introspect tables, indexes, views, and schemas across all 8 dialects (including
+automatic transactional table rebuilds on SQLite / libSQL / D1), or build driver-free scripts
+with `SchemaBuilder` / `SchemaPlan`:
+
+```rust,no_run
+use neotales_dbapi::{DbError, Pool, PoolQueryExt};
+use neotales_dbapi::schema::prelude::*;
+
+async fn migrate(pool: &dyn Pool) -> Result<(), DbError> {
+    pool.schema()
+        .create_if_not_exists("posts", |t| {
+            t.id();
+            t.foreign_id("author_id").constrained().cascade_on_delete();
+            t.string("title").length(160);
+            t.integer("votes").default(0).check("posts_votes_nonneg", col("votes").ge(0));
+            t.timestamps_tz();
+            t.index(["author_id", "created_at"]);
+        })
+        .await?;
+
+    pool.schema()
+        .alter("posts", |t| {
+            t.string("summary").nullable();
+            t.rename_column("title", "headline");
+        })
+        .await
+}
+```
+
+- **Runnable example:** `cargo run -p neotales-dbapi-sqlite --example schema_builder`
+  ([`dbapi-sqlite/examples/schema_builder.rs`](../dbapi-sqlite/examples/schema_builder.rs)).
+- **Full guide & 8-dialect matrix:** [`docs/schema-builder.md`](../docs/schema-builder.md).
+
 ## 🧭 Readers, sets, and limits
 
 `Session::fetch_async` and `Transaction::fetch_async` return a `Reader`. A pool-level `fetch_async` also returns one;

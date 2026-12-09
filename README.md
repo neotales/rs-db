@@ -104,6 +104,36 @@ cargo run -p neotales-dbapi-sqlite --example query_builder
 See [`docs/query-builder.md`](docs/query-builder.md) for CRUD, `row!` + `null`, upserts, partial
 `PATCH` updates, joins, transactions, and the full 8-dialect reference.
 
+**Define schemas, tables, indexes, and Rust migrations across dialects** with `.schema()` on
+any `Pool`, `Session`, or `Transaction` (including automatic SQLite table rebuilds and live
+introspection), or compile portable `SchemaMigrations` into checksum-pinned SQL via
+`neotales-migration`:
+
+```rust
+use neotales_dbapi::schema::prelude::*;
+
+pool.schema()
+    .create_if_not_exists("posts", |t| {
+        t.id();
+        t.foreign_id("author_id").constrained().cascade_on_delete();
+        t.string("title").length(160);
+        t.text("body").nullable();
+        t.timestamps_tz();
+        t.index(["author_id", "created_at"]);
+    })
+    .await?;
+```
+
+Run the live SQLite schema example or driver-free multi-dialect migration planner, or read the full guide:
+
+```sh
+cargo run -p neotales-dbapi-sqlite --example schema_builder
+cargo run -p neotales-migration --example schema_migrations
+```
+
+See [`docs/schema-builder.md`](docs/schema-builder.md) for all column types, modifiers, SQLite
+rebuilds, introspection APIs, `SchemaMigrations`, and the 8-dialect matrix.
+
 **Wrap policy or driver-aware resilience around any pool.** `neotales_dbapi::PolicyPool` adds opt-in
 telemetry, SQL capture, and replay-safe retries without changing the provider. SQL capture is off
 by default because literals and comments can contain secrets. Every provider attaches sanitized

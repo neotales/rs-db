@@ -112,6 +112,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Portable Rust schema migrations (`schema`)
+
+Use [`SchemaMigrations`] and [`SchemaMigration`] (powered by [`neotales_dbapi::schema`]) to write
+Laravel-style Rust migrations once and compile them into checksum-pinned SQL for any dialect:
+
+```rust
+use neotales_migration::Dialect;
+use neotales_migration::schema::*;
+
+fn build_portable() -> Result<(), Box<dyn std::error::Error>> {
+    let suite = SchemaMigrations::new()
+        .migration(1, "create_accounts", |b| {
+            b.create_table("accounts", |t| {
+                t.id();
+                t.string("email").unique();
+                t.timestamps();
+            })
+        })
+        .migration(2, "rename_email", |b| {
+            b.alter_table("accounts", |t| {
+                t.rename_column("email", "contact_email");
+            })
+        });
+
+    let compiled = suite.compile(Dialect::PostgreSql)?;
+    let state = compiled.validate_state(Vec::new(), "fp".into(), None)?;
+    let up = compiled.plan_up(&state, "fp")?;
+    assert_eq!(up.len(), 2);
+    Ok(())
+}
+```
+
+Run `cargo run -p neotales-migration --example schema_migrations` to preview compiled scripts across dialects.
+
 `Migrations::plan_up` and `Migrations::plan_down` return SQL only after validating the complete history.
 Rollback preflights count, baseline, and every down script before returning any
 plan. The caller must execute the returned plan in its own transaction if its
