@@ -10,7 +10,6 @@ use neotales_dbapi::ErrorKind;
 use neotales_dbapi::Pool;
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
-use neotales_dbapi::schema::CreateView;
 #[cfg(feature = "experimental-native-migrations")]
 use neotales_dbapi::{QueryOptions, RowLimit};
 use neotales_dbapi_clickhouse::{ClickHouseConfig, ClickHousePoolProvider};
@@ -38,33 +37,33 @@ fn build_events_suite() -> (SchemaMigrations, SchemaMigration) {
     // ClickHouseBackend executes one CREATE/DROP/INSERT statement per migration via execute_no_count.
     let suite = SchemaMigrations::new()
         .migration(1, "create_events", |b| {
-            b.create_table("events", |t| {
+            b.create("events", |t| {
                 t.id();
                 t.string("kind");
                 t.string("payload").nullable();
             })
         })
         .migration(2, "create_event_tags", |b| {
-            b.create_table("event_tags", |t| {
+            b.create("event_tags", |t| {
                 t.id();
                 t.string("tag");
             })
         })
         .migration(3, "create_event_kinds_view", |b| {
-            b.create_view(CreateView::new("event_kinds", view_select.clone()))
+            b.create_view("event_kinds", view_select.clone())
         });
 
     let baseline = SchemaMigration::new(10, "baseline_events", |b| {
-        b.create_table("events", |t| {
+        b.create("events", |t| {
             t.id();
             t.string("kind");
             t.string("payload").nullable();
         })
-        .create_table("event_tags", |t| {
+        .create("event_tags", |t| {
             t.id();
             t.string("tag");
         })
-        .create_view(CreateView::new("event_kinds", view_select))
+        .create_view("event_kinds", view_select)
     })
     .into_baseline();
 

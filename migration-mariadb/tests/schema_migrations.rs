@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
-use neotales_dbapi::schema::{CreateIndex, CreateView};
 use neotales_dbapi::{Pool, QueryOptions, RowLimit};
 use neotales_dbapi_mariadb::{MariaDbConfig, MariaDbPoolProvider};
 use neotales_migration::FlattenManifest;
@@ -37,11 +36,11 @@ fn build_blog_suite() -> (SchemaMigrations, SchemaMigration) {
 
     let suite = SchemaMigrations::new()
         .migration(1, "create_authors_and_posts", |b| {
-            b.create_table("authors", |t| {
+            b.create("authors", |t| {
                 t.id();
                 t.string("email").unique();
             })
-            .create_table("posts", |t| {
+            .create("posts", |t| {
                 t.id();
                 t.foreign_id("author_id").constrained().cascade_on_delete();
                 t.string("title");
@@ -49,29 +48,29 @@ fn build_blog_suite() -> (SchemaMigrations, SchemaMigration) {
             })
         })
         .migration(2, "add_posts_slug", |b| {
-            b.alter_table("posts", |t| {
+            b.table("posts", |t| {
                 t.string("slug").nullable();
+                t.index(["slug"]);
             })
-            .create_index(CreateIndex::new("posts", ["slug"]))
         })
         .migration(3, "create_published_view", |b| {
-            b.create_view(CreateView::new("published_posts", published_select.clone()))
+            b.create_view("published_posts", published_select.clone())
         });
 
     let baseline = SchemaMigration::new(10, "baseline_blog", |b| {
-        b.create_table("authors", |t| {
+        b.create("authors", |t| {
             t.id();
             t.string("email").unique();
         })
-        .create_table("posts", |t| {
+        .create("posts", |t| {
             t.id();
             t.foreign_id("author_id").constrained().cascade_on_delete();
             t.string("title");
             t.boolean("published").default(false);
             t.string("slug").nullable();
+            t.index(["slug"]);
         })
-        .create_index(CreateIndex::new("posts", ["slug"]))
-        .create_view(CreateView::new("published_posts", published_select))
+        .create_view("published_posts", published_select)
     })
     .into_baseline();
 
@@ -90,7 +89,7 @@ fn mariadb_blueprint_migrations_compile_deterministically() {
         compiled.as_slice()[1]
             .down()
             .expect("auto down")
-            .contains("alter table `posts` drop index if exists `posts_slug_index`")
+            .contains("alter table `posts` drop index `posts_slug_index`")
     );
     let base = baseline
         .compile(SchemaDialect::MariaDb)

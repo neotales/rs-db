@@ -127,6 +127,15 @@ where
         ))])
     }
 
+    /// Alters an existing table (Laravel-style alias for [`Self::alter`]).
+    pub fn table(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> LocalSchemaChange<'a, 'session> {
+        self.alter(table, define)
+    }
+
     /// Alters an existing table according to column, constraint, and index changes in `define`.
     ///
     /// On SQLite/LibSQL/D1, complex edits (`change`, `drop_foreign`, `drop_primary`, `drop_unique`,
@@ -202,6 +211,17 @@ where
         self.change(vec![SchemaOp::DropIndex(DropIndex::new(table, index))])
     }
 
+    /// Drops an index with `IF EXISTS` on `table` by index name or column list.
+    pub fn drop_index_if_exists(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> LocalSchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropIndex(
+            DropIndex::new(table, index).if_exists(),
+        )])
+    }
+
     /// Renames an index on `table` from `from` to `to`.
     pub fn rename_index(
         self,
@@ -223,6 +243,28 @@ where
         self.change(vec![SchemaOp::CreateView(Box::new(CreateView::new(
             view, query,
         )))])
+    }
+
+    /// Creates or replaces a view from a compiled [`Select`] query where supported.
+    pub fn create_or_replace_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: Select,
+    ) -> LocalSchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateView(Box::new(
+            CreateView::new(view, query).or_replace(),
+        ))])
+    }
+
+    /// Creates a materialized view from a compiled [`Select`] query where supported.
+    pub fn create_materialized_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: Select,
+    ) -> LocalSchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateView(Box::new(
+            CreateView::new(view, query).materialized(),
+        ))])
     }
 
     /// Drops a view (`DROP VIEW <view>`).
@@ -275,9 +317,9 @@ where
         self.change(vec![SchemaOp::EnsureExtension(EnsureExtension::vector())])
     }
 
-    /// Executes a standalone [`SchemaOp`].
-    pub fn op(self, op: SchemaOp) -> LocalSchemaChange<'a, 'session> {
-        self.change(vec![op])
+    /// Executes a standalone [`SchemaOp`] or configured DDL builder (`CreateIndex`, `DropIndex`, `CreateView`, etc.).
+    pub fn op(self, op: impl Into<SchemaOp>) -> LocalSchemaChange<'a, 'session> {
+        self.change(vec![op.into()])
     }
 
     /// Executes all operations in an existing [`SchemaPlan`].

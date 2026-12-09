@@ -13,7 +13,7 @@ use neotales_migration::schema::SchemaMigrations;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let portable = SchemaMigrations::new()
         .migration(1, "create_users", |b| {
-            b.create_table("users", |t| {
+            b.create("users", |t| {
                 t.id();
                 t.string("email").unique();
                 t.integer("credits")
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .migration(2, "add_user_handle_index", |b| {
-            b.alter_table("users", |t| {
+            b.table("users", |t| {
                 t.rename_column("email", "contact_email");
             })
         });

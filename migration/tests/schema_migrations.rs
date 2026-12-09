@@ -1,7 +1,6 @@
 //! Unit tests for `neotales_migration::schema` integration.
 
 use neotales_dbapi::query::prelude::col;
-use neotales_dbapi::schema::EnsureExtension;
 use neotales_migration::schema::*;
 use neotales_migration::{Dialect, Error, FlattenManifest, Migration};
 
@@ -194,10 +193,8 @@ fn rejects_empty_unsupported_and_invalid_schema_definitions() {
     assert_eq!(sqlite_drop, Err(Error::UnsupportedSchema));
 
     // PostgreSQL-only extension fails closed on MySQL
-    let mysql_ext = SchemaMigration::new(1, "vector_ext", |b| {
-        b.ensure_extension(EnsureExtension::vector())
-    })
-    .compile(Dialect::MySql);
+    let mysql_ext = SchemaMigration::new(1, "vector_ext", SchemaBuilder::ensure_vector_extension)
+        .compile(Dialect::MySql);
     assert_eq!(mysql_ext, Err(Error::UnsupportedSchema));
 
     // Invalid identifier rejects as InvalidSchema

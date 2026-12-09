@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
-use neotales_dbapi::schema::{CreateIndex, CreateView, DropIndex};
+use neotales_dbapi::schema::SchemaBuilder;
 use neotales_dbapi::{Pool, QueryOptions, RowLimit};
 use neotales_dbapi_mysql::{MySqlConfig, MySqlPoolProvider};
 use neotales_migration::schema::{SchemaMigration, SchemaMigrations};
@@ -37,50 +37,42 @@ fn build_blog_suite() -> (SchemaMigrations, SchemaMigration) {
 
     let suite = SchemaMigrations::new()
         .migration(1, "create_authors_and_posts", |b| {
-            b.create_table("authors", |t| {
+            b.create("authors", |t| {
                 t.id();
                 t.string("email").unique();
             })
-            .create_table("posts", |t| {
+            .create("posts", |t| {
                 t.id();
                 t.foreign_id("author_id").constrained().cascade_on_delete();
                 t.string("title");
                 t.boolean("published").default(false);
             })
         })
-        .push(
-            SchemaMigration::new(2, "add_posts_slug", |b| {
-                b.alter_table("posts", |t| {
-                    t.string("slug").nullable();
-                })
-                .create_index(CreateIndex::new("posts", ["slug"]))
+        // Defining the index inside `b.table` lets MySQL auto-reverse via `DROP INDEX` (no IF EXISTS).
+        .migration(2, "add_posts_slug", |b| {
+            b.table("posts", |t| {
+                t.string("slug").nullable();
+                t.index(["slug"]);
             })
-            // MySQL 8.4 does not support DROP INDEX IF EXISTS.
-            .with_down(|b| {
-                b.drop_index(DropIndex::new("posts", "posts_slug_index"))
-                    .alter_table("posts", |t| {
-                        t.drop_column("slug");
-                    })
-            }),
-        )
+        })
         .migration(3, "create_published_view", |b| {
-            b.create_view(CreateView::new("published_posts", published_select.clone()))
+            b.create_view("published_posts", published_select.clone())
         });
 
     let baseline = SchemaMigration::new(10, "baseline_blog", |b| {
-        b.create_table("authors", |t| {
+        b.create("authors", |t| {
             t.id();
             t.string("email").unique();
         })
-        .create_table("posts", |t| {
+        .create("posts", |t| {
             t.id();
             t.foreign_id("author_id").constrained().cascade_on_delete();
             t.string("title");
             t.boolean("published").default(false);
             t.string("slug").nullable();
+            t.index(["slug"]);
         })
-        .create_index(CreateIndex::new("posts", ["slug"]))
-        .create_view(CreateView::new("published_posts", published_select))
+        .create_view("published_posts", published_select)
     })
     .into_baseline();
 
@@ -96,9 +88,15 @@ fn mysql_blueprint_migrations_compile_deterministically() {
     assert!(
         compiled.as_slice()[1]
             .down()
-            .expect("explicit mysql down")
+            .expect("auto down")
             .contains("alter table `posts` drop index `posts_slug_index`")
     );
+    let drop_idx = SchemaBuilder::new()
+        .drop_index("posts", ["slug"])
+        .build()
+        .to_script(Dialect::MySql.into())
+        .expect("standalone drop_index");
+    assert!(drop_idx.contains("alter table `posts` drop index `posts_slug_index`;"));
     let base = baseline.compile(Dialect::MySql).expect("compile baseline");
     let manifest =
         FlattenManifest::new(compiled.as_slice().to_vec(), base).expect("flatten manifest");

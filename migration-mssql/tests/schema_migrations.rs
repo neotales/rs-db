@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
-use neotales_dbapi::schema::{CreateIndex, CreateView};
 use neotales_dbapi::{Pool, QueryOptions, RowLimit};
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 use neotales_migration::Dialect;
@@ -38,11 +37,11 @@ fn build_blog_suite() -> SchemaMigrations {
 
     SchemaMigrations::new()
         .migration(1, "create_authors_and_posts", |b| {
-            b.create_table("authors", |t| {
+            b.create("authors", |t| {
                 t.id();
                 t.string("email").unique();
             })
-            .create_table("posts", |t| {
+            .create("posts", |t| {
                 t.id();
                 t.foreign_id("author_id").constrained().cascade_on_delete();
                 t.string("title");
@@ -51,16 +50,14 @@ fn build_blog_suite() -> SchemaMigrations {
         })
         // Separate ALTER ADD COLUMN and CREATE INDEX batches so T-SQL sees [slug] at compile time.
         .migration(2, "add_posts_slug", |b| {
-            b.alter_table("posts", |t| {
+            b.table("posts", |t| {
                 t.string("slug").length(120).nullable();
             })
         })
-        .migration(3, "index_posts_slug", |b| {
-            b.create_index(CreateIndex::new("posts", ["slug"]))
-        })
+        .migration(3, "index_posts_slug", |b| b.create_index("posts", ["slug"]))
         // CREATE VIEW must be the first/only statement in its T-SQL batch.
         .migration(4, "create_published_view", |b| {
-            b.create_view(CreateView::new("published_posts", published_select))
+            b.create_view("published_posts", published_select)
         })
 }
 

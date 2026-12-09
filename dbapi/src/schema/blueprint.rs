@@ -2535,6 +2535,84 @@ impl SchemaOp {
     }
 }
 
+impl From<CreateTable> for SchemaOp {
+    fn from(value: CreateTable) -> Self {
+        Self::CreateTable(Box::new(value))
+    }
+}
+
+impl From<AlterTable> for SchemaOp {
+    fn from(value: AlterTable) -> Self {
+        Self::AlterTable(Box::new(value))
+    }
+}
+
+impl From<DropTable> for SchemaOp {
+    fn from(value: DropTable) -> Self {
+        Self::DropTable(value)
+    }
+}
+
+impl From<RenameTable> for SchemaOp {
+    fn from(value: RenameTable) -> Self {
+        Self::RenameTable(value)
+    }
+}
+
+impl From<TruncateTable> for SchemaOp {
+    fn from(value: TruncateTable) -> Self {
+        Self::TruncateTable(value)
+    }
+}
+
+impl From<CreateIndex> for SchemaOp {
+    fn from(value: CreateIndex) -> Self {
+        Self::CreateIndex(Box::new(value))
+    }
+}
+
+impl From<DropIndex> for SchemaOp {
+    fn from(value: DropIndex) -> Self {
+        Self::DropIndex(value)
+    }
+}
+
+impl From<RenameIndex> for SchemaOp {
+    fn from(value: RenameIndex) -> Self {
+        Self::RenameIndex(value)
+    }
+}
+
+impl From<CreateView> for SchemaOp {
+    fn from(value: CreateView) -> Self {
+        Self::CreateView(Box::new(value))
+    }
+}
+
+impl From<DropView> for SchemaOp {
+    fn from(value: DropView) -> Self {
+        Self::DropView(value)
+    }
+}
+
+impl From<CreateSchema> for SchemaOp {
+    fn from(value: CreateSchema) -> Self {
+        Self::CreateSchema(value)
+    }
+}
+
+impl From<DropSchema> for SchemaOp {
+    fn from(value: DropSchema) -> Self {
+        Self::DropSchema(value)
+    }
+}
+
+impl From<EnsureExtension> for SchemaOp {
+    fn from(value: EnsureExtension) -> Self {
+        Self::EnsureExtension(value)
+    }
+}
+
 fn reverse_alter(blueprint: &Blueprint) -> Option<AlterTable> {
     if blueprint.columns.iter().any(|c| c.change) {
         return None;

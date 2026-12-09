@@ -135,9 +135,7 @@ async fn verify_create_and_introspect(pool: &MariaDbPoolProvider) {
 
     // MariaDB-specific IF NOT EXISTS on index creation
     pool.schema()
-        .op(SchemaOp::CreateIndex(Box::new(
-            CreateIndex::new("items", ["sku", "qty"]).if_not_exists(),
-        )))
+        .op(CreateIndex::new("items", ["sku", "qty"]).if_not_exists())
         .await
         .expect("create index if not exists");
 
@@ -206,9 +204,7 @@ async fn verify_alter_and_drop(pool: &MariaDbPoolProvider) {
 
     // MariaDB supports DROP INDEX IF EXISTS
     pool.schema()
-        .op(SchemaOp::DropIndex(
-            DropIndex::new("items", "idx_items_sku_qty").if_exists(),
-        ))
+        .drop_index_if_exists("items", "idx_items_sku_qty")
         .await
         .expect("drop index if exists");
     assert!(
@@ -310,12 +306,12 @@ async fn mariadb_schema_builder_live_contract() {
     verify_views_and_truncate(&pool).await;
 
     let plan = SchemaBuilder::new()
-        .create_table("plan_items", |t| {
+        .create("plan_items", |t| {
             t.id();
             t.string("label");
         })
-        .create_index(CreateIndex::new("plan_items", ["label"]))
-        .rename_table("plan_items", "plan_entries")
+        .create_index("plan_items", ["label"])
+        .rename("plan_items", "plan_entries")
         .build();
     plan.execute_on_pool(&pool).await.expect("apply plan");
     assert!(

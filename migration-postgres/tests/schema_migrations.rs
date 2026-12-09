@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
-use neotales_dbapi::schema::{CreateIndex, CreateView};
 use neotales_dbapi::{Pool, QueryOptions, RowLimit};
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile};
 use neotales_migration::schema::{SchemaMigration, SchemaMigrations};
@@ -36,11 +35,11 @@ fn build_blog_suite(schema: &str) -> (SchemaMigrations, SchemaMigration) {
 
     let suite = SchemaMigrations::new()
         .migration(1, "create_authors_and_posts", |b| {
-            b.create_table(authors.as_str(), |t| {
+            b.create(authors.as_str(), |t| {
                 t.id();
                 t.string("email").unique();
             })
-            .create_table(posts.as_str(), |t| {
+            .create(posts.as_str(), |t| {
                 t.id();
                 t.foreign_id("author_id")
                     .constrained_on(authors.as_str())
@@ -50,24 +49,21 @@ fn build_blog_suite(schema: &str) -> (SchemaMigrations, SchemaMigration) {
             })
         })
         .migration(2, "add_posts_slug", |b| {
-            b.alter_table(posts.as_str(), |t| {
+            b.table(posts.as_str(), |t| {
                 t.string("slug").nullable();
+                t.index(["slug"]);
             })
-            .create_index(CreateIndex::new(posts.as_str(), ["slug"]))
         })
         .migration(3, "create_published_view", |b| {
-            b.create_view(CreateView::new(
-                published.as_str(),
-                published_select.clone(),
-            ))
+            b.create_view(published.as_str(), published_select.clone())
         });
 
     let baseline = SchemaMigration::new(10, "baseline_blog", |b| {
-        b.create_table(authors.as_str(), |t| {
+        b.create(authors.as_str(), |t| {
             t.id();
             t.string("email").unique();
         })
-        .create_table(posts.as_str(), |t| {
+        .create(posts.as_str(), |t| {
             t.id();
             t.foreign_id("author_id")
                 .constrained_on(authors.as_str())
@@ -75,9 +71,9 @@ fn build_blog_suite(schema: &str) -> (SchemaMigrations, SchemaMigration) {
             t.string("title");
             t.boolean("published").default(false);
             t.string("slug").nullable();
+            t.index(["slug"]);
         })
-        .create_index(CreateIndex::new(posts.as_str(), ["slug"]))
-        .create_view(CreateView::new(published.as_str(), published_select))
+        .create_view(published.as_str(), published_select)
     })
     .into_baseline();
 

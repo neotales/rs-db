@@ -1,19 +1,19 @@
 //! Cloudflare D1 schema compilation tests for [`neotales_dbapi::schema`].
 
-use neotales_dbapi::schema::{CreateIndex, SchemaBuilder};
+use neotales_dbapi::schema::SchemaBuilder;
 use neotales_dbapi::{Dialect, ErrorKind};
 
 #[test]
 fn d1_schema_plan_renders_sqlite_compatible_ddl_and_rejects_live_rebuild() {
     let plan = SchemaBuilder::new()
-        .create_table_if_not_exists("d1_posts", |t| {
+        .create_if_not_exists("d1_posts", |t| {
             t.id();
             t.string("slug").unique();
             t.text("body").nullable();
             t.timestamps();
         })
-        .create_index(CreateIndex::new("d1_posts", ["body"]))
-        .rename_table("d1_posts", "d1_articles")
+        .create_index("d1_posts", ["body"])
+        .rename("d1_posts", "d1_articles")
         .build();
 
     let script = plan.to_script(Dialect::D1).expect("D1 DDL script compiles");
@@ -32,7 +32,7 @@ fn d1_schema_plan_renders_sqlite_compatible_ddl_and_rejects_live_rebuild() {
     assert!(down.contains("drop table if exists \"d1_posts\""));
 
     let add_col = SchemaBuilder::new()
-        .alter_table("d1_articles", |t| {
+        .table("d1_articles", |t| {
             t.integer("views").default(0);
         })
         .build();
@@ -41,7 +41,7 @@ fn d1_schema_plan_renders_sqlite_compatible_ddl_and_rejects_live_rebuild() {
     assert!(add_sql[0].contains("alter table \"d1_articles\" add column \"views\""));
 
     let live_only = SchemaBuilder::new()
-        .alter_table("d1_articles", |t| {
+        .table("d1_articles", |t| {
             t.string("slug").length(120).change();
         })
         .build();

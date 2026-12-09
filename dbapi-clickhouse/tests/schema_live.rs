@@ -163,8 +163,8 @@ async fn verify_fail_closed_contracts(pool: &ClickHousePoolProvider) {
 
 async fn verify_create_and_alter(pool: &ClickHousePoolProvider, client: &Client) {
     let up = SchemaBuilder::new()
-        .create_schema(CreateSchema::new("analytics").if_not_exists())
-        .create_table("analytics.events", |t| {
+        .create_schema_if_not_exists("analytics")
+        .create("analytics.events", |t| {
             t.big_integer("id");
             t.uuid("trace_id");
             t.string("kind").length(64).comment("event kind");
@@ -290,9 +290,9 @@ async fn verify_views_truncate_rename_and_drop(pool: &ClickHousePoolProvider, cl
 
     // Rollback view + renamed table + database using Drop* statements via execute_no_count
     let cleanup = SchemaBuilder::new()
-        .drop_view(DropView::new("analytics.event_kinds").if_exists())
-        .drop_table_if_exists("analytics.event_log")
-        .drop_schema(DropSchema::new("analytics").if_exists())
+        .drop_view_if_exists("analytics.event_kinds")
+        .drop_if_exists("analytics.event_log")
+        .drop_schema_if_exists("analytics")
         .build();
     for stmt in cleanup.to_sql(Dialect::ClickHouse).expect("cleanup sql") {
         ch.execute_no_count(&stmt, QueryOptions::new())

@@ -137,6 +137,7 @@ Every non-destructive schema query returns strongly-typed structs:
 ## Part 5 — Driver-Free `SchemaBuilder` & `neotales-migration` Integration
 
 Build plans without a database connection via [`SchemaBuilder`] -> [`SchemaPlan`]:
+- Laravel-style builder methods match live `pool.schema()` directly: `.create(table, |t| ...)`, `.table(table, |t| ...)`, `.drop_if_exists(table)`, `.create_index(table, cols)`, `.drop_index(table, index_or_cols)`, `.create_view(name, select)`, `.drop_view_if_exists(name)`, `.create_schema(name)`, `.ensure_vector_extension()`, and `.op(...)` for custom flags (such as `CreateIndex::new("users", ["email"]).online()`).
 - Render individual SQL strings: `plan.to_sql(Dialect::Postgres)`
 - Render semicolon-separated scripts: `plan.to_script(Dialect::Postgres)`
 - Automatically synthesize reversible rollback plans: `plan.to_down_plan()` / `plan.to_migration_scripts(dialect)`
@@ -149,7 +150,7 @@ use neotales_migration::schema::*;
 
 let suite = SchemaMigrations::new()
     .migration(1, "create_users", |b| {
-        b.create_table("users", |t| {
+        b.create("users", |t| {
             t.id();
             t.string("email").unique();
             t.timestamps();
@@ -157,11 +158,13 @@ let suite = SchemaMigrations::new()
     })
     .push(
         SchemaMigration::new(2, "add_bio", |b| {
-            b.alter_table("users", |t| {
+            b.table("users", |t| {
                 t.string("bio").nullable();
+                t.index(["bio"]);
             })
         })
-        .with_down_sql("ALTER TABLE \"users\" DROP COLUMN \"bio\";"),
+        // Supply `.with_down(...)` or `.with_down_sql(...)` when SQLite `DROP COLUMN` is needed:
+        .with_down_sql("DROP INDEX IF EXISTS \"users_bio_index\"; ALTER TABLE \"users\" DROP COLUMN \"bio\";"),
     );
 
 let pg_migrations = suite.compile(Dialect::PostgreSql)?;

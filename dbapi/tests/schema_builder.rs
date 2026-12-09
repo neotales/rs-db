@@ -283,9 +283,7 @@ fn views_schemas_truncate_extensions_and_vector_indexes() {
 
 #[test]
 fn schema_builder_plan_and_automatic_down_scripts() {
-    let ext_plan = SchemaBuilder::new()
-        .ensure_extension(EnsureExtension::new("pgcrypto"))
-        .build();
+    let ext_plan = SchemaBuilder::new().ensure_extension("pgcrypto").build();
     assert!(ext_plan.to_down_plan().is_none());
     assert!(
         ext_plan
@@ -295,23 +293,23 @@ fn schema_builder_plan_and_automatic_down_scripts() {
     );
 
     let plan = SchemaBuilder::new()
-        .create_schema(CreateSchema::new("app").if_not_exists())
-        .create_table("app.users", |t| {
+        .create_schema_if_not_exists("app")
+        .create("app.users", |t| {
             t.id();
             t.string("email").unique();
             t.timestamps();
         })
-        .alter_table("app.users", |t| {
+        .table("app.users", |t| {
             t.string("display_name").nullable();
             t.rename_column("display_name", "name");
         })
-        .create_index(CreateIndex::new("app.users", ["created_at"]))
-        .rename_index(RenameIndex::new(
+        .create_index("app.users", ["created_at"])
+        .rename_index(
             "app.users",
             "app_users_created_at_index",
             "idx_users_created",
-        ))
-        .create_view(CreateView::new(
+        )
+        .create_view(
             "app.user_emails",
             Select::new()
                 .select_item(SelectItem::Expr {
@@ -319,8 +317,8 @@ fn schema_builder_plan_and_automatic_down_scripts() {
                     alias: None,
                 })
                 .from(TableRef::with_schema("app", "users").expect("app.users")),
-        ))
-        .rename_table("app.users", "app.accounts")
+        )
+        .rename("app.users", "app.accounts")
         .build();
 
     let (up, down) = plan

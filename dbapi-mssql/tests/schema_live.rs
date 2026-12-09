@@ -281,11 +281,11 @@ async fn mssql_schema_builder_live_contract() {
     verify_alter_views_and_truncate(&pool).await;
 
     let plan = SchemaBuilder::new()
-        .create_table("plan_items", |t| {
+        .create("plan_items", |t| {
             t.id();
             t.string("label");
         })
-        .create_index(CreateIndex::new("plan_items", ["label"]))
+        .create_index("plan_items", ["label"])
         .build();
     plan.execute_on_pool(&pool).await.expect("apply plan");
     assert!(

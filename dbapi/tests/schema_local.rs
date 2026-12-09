@@ -9,7 +9,7 @@ use neotales_dbapi::local::{
     self, DbFuture, PoolQueryExt as _, SessionQueryExt as _, TransactionQueryExt as _,
 };
 use neotales_dbapi::query::{Select, SelectItem, TableRef, prelude::col};
-use neotales_dbapi::schema::{CreateView, SchemaBuilder};
+use neotales_dbapi::schema::SchemaBuilder;
 use neotales_dbapi::{
     Capabilities, DbError, DbType, Dialect, ErrorKind, PoolDefaults, QueryOptions, Row, TxOptions,
     Value,
@@ -349,8 +349,8 @@ fn local_pool_session_tx_and_plan_execution() {
             })
             .from(TableRef::new("gadgets").expect("gadgets"));
         let plan = SchemaBuilder::new()
-            .rename_table("widgets", "gadgets")
-            .create_view(CreateView::new("active_gadgets", view_select))
+            .rename("widgets", "gadgets")
+            .create_view("active_gadgets", view_select)
             .build();
         let dyn_pool: &dyn local::Pool = &pool;
         plan.execute_on_local_pool(dyn_pool)

@@ -234,131 +234,215 @@ impl SchemaBuilder {
         Self { ops: Vec::new() }
     }
 
+    /// Laravel-style alias for [`Self::create_table`].
+    #[must_use]
+    pub fn create(self, table: impl IntoSchemaTable, define: impl FnOnce(&mut Blueprint)) -> Self {
+        self.create_table(table, define)
+    }
+
     /// Appends a `CREATE TABLE` operation.
     #[must_use]
     pub fn create_table(
-        mut self,
+        self,
         table: impl IntoSchemaTable,
         define: impl FnOnce(&mut Blueprint),
     ) -> Self {
-        self.ops
-            .push(SchemaOp::CreateTable(Box::new(CreateTable::new(
-                table, define,
-            ))));
-        self
+        self.op(CreateTable::new(table, define))
+    }
+
+    /// Laravel-style alias for [`Self::create_table_if_not_exists`].
+    #[must_use]
+    pub fn create_if_not_exists(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> Self {
+        self.create_table_if_not_exists(table, define)
     }
 
     /// Appends a `CREATE TABLE IF NOT EXISTS` operation.
     #[must_use]
     pub fn create_table_if_not_exists(
-        mut self,
+        self,
         table: impl IntoSchemaTable,
         define: impl FnOnce(&mut Blueprint),
     ) -> Self {
-        self.ops.push(SchemaOp::CreateTable(Box::new(
-            CreateTable::new(table, define).if_not_exists(),
-        )));
-        self
+        self.op(CreateTable::new(table, define).if_not_exists())
+    }
+
+    /// Laravel-style alias for [`Self::alter_table`].
+    #[must_use]
+    pub fn table(self, table: impl IntoSchemaTable, define: impl FnOnce(&mut Blueprint)) -> Self {
+        self.alter_table(table, define)
     }
 
     /// Appends an `ALTER TABLE` operation.
     #[must_use]
     pub fn alter_table(
-        mut self,
+        self,
         table: impl IntoSchemaTable,
         define: impl FnOnce(&mut Blueprint),
     ) -> Self {
-        self.ops.push(SchemaOp::AlterTable(Box::new(AlterTable::new(
-            table, define,
-        ))));
-        self
+        self.op(AlterTable::new(table, define))
+    }
+
+    /// Laravel-style alias for [`Self::drop_table`].
+    #[must_use]
+    pub fn drop(self, table: impl IntoSchemaTable) -> Self {
+        self.drop_table(table)
     }
 
     /// Appends a `DROP TABLE` operation.
     #[must_use]
-    pub fn drop_table(mut self, table: impl IntoSchemaTable) -> Self {
-        self.ops.push(SchemaOp::DropTable(DropTable::new(table)));
-        self
+    pub fn drop_table(self, table: impl IntoSchemaTable) -> Self {
+        self.op(DropTable::new(table))
+    }
+
+    /// Laravel-style alias for [`Self::drop_table_if_exists`].
+    #[must_use]
+    pub fn drop_if_exists(self, table: impl IntoSchemaTable) -> Self {
+        self.drop_table_if_exists(table)
     }
 
     /// Appends a `DROP TABLE IF EXISTS` operation.
     #[must_use]
-    pub fn drop_table_if_exists(mut self, table: impl IntoSchemaTable) -> Self {
-        self.ops
-            .push(SchemaOp::DropTable(DropTable::new(table).if_exists()));
-        self
+    pub fn drop_table_if_exists(self, table: impl IntoSchemaTable) -> Self {
+        self.op(DropTable::new(table).if_exists())
+    }
+
+    /// Appends a `DROP TABLE IF EXISTS ... CASCADE` operation where supported (PostgreSQL).
+    #[must_use]
+    pub fn drop_cascade(self, table: impl IntoSchemaTable) -> Self {
+        self.op(DropTable::new(table).if_exists().cascade())
+    }
+
+    /// Laravel-style alias for [`Self::rename_table`].
+    #[must_use]
+    pub fn rename(self, from: impl IntoSchemaTable, to: impl IntoSchemaTable) -> Self {
+        self.rename_table(from, to)
     }
 
     /// Appends a table rename operation.
     #[must_use]
-    pub fn rename_table(mut self, from: impl IntoSchemaTable, to: impl IntoSchemaTable) -> Self {
-        self.ops
-            .push(SchemaOp::RenameTable(RenameTable::new(from, to)));
-        self
+    pub fn rename_table(self, from: impl IntoSchemaTable, to: impl IntoSchemaTable) -> Self {
+        self.op(RenameTable::new(from, to))
+    }
+
+    /// Laravel-style alias for [`Self::truncate_table`].
+    #[must_use]
+    pub fn truncate(self, table: impl IntoSchemaTable) -> Self {
+        self.truncate_table(table)
     }
 
     /// Appends a `TRUNCATE TABLE` operation.
     #[must_use]
-    pub fn truncate_table(mut self, table: impl IntoSchemaTable) -> Self {
-        self.ops
-            .push(SchemaOp::TruncateTable(TruncateTable::new(table)));
-        self
+    pub fn truncate_table(self, table: impl IntoSchemaTable) -> Self {
+        self.op(TruncateTable::new(table))
     }
 
-    /// Appends a [`CreateIndex`] operation.
+    /// Appends a `TRUNCATE TABLE` operation that resets auto-increment/identity sequences where supported.
     #[must_use]
-    pub fn create_index(mut self, index: CreateIndex) -> Self {
-        self.ops.push(SchemaOp::CreateIndex(Box::new(index)));
-        self
+    pub fn truncate_restart_identity(self, table: impl IntoSchemaTable) -> Self {
+        self.op(TruncateTable::new(table).restart_identity())
     }
 
-    /// Appends a [`DropIndex`] operation.
+    /// Appends a standalone index creation on `table(columns...)`.
     #[must_use]
-    pub fn drop_index(mut self, drop: DropIndex) -> Self {
-        self.ops.push(SchemaOp::DropIndex(drop));
-        self
+    pub fn create_index(self, table: impl IntoSchemaTable, columns: impl IntoColumns) -> Self {
+        self.op(CreateIndex::new(table, columns))
     }
 
-    /// Appends a [`RenameIndex`] operation.
+    /// Appends a standalone index drop on `table` by index name or column list.
     #[must_use]
-    pub fn rename_index(mut self, rename: RenameIndex) -> Self {
-        self.ops.push(SchemaOp::RenameIndex(rename));
-        self
+    pub fn drop_index(self, table: impl IntoSchemaTable, index: impl IntoIndexName) -> Self {
+        self.op(DropIndex::new(table, index))
     }
 
-    /// Appends a [`CreateView`] operation.
+    /// Appends a standalone `DROP INDEX IF EXISTS` on `table` by index name or column list.
     #[must_use]
-    pub fn create_view(mut self, view: CreateView) -> Self {
-        self.ops.push(SchemaOp::CreateView(Box::new(view)));
-        self
+    pub fn drop_index_if_exists(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> Self {
+        self.op(DropIndex::new(table, index).if_exists())
     }
 
-    /// Appends a [`DropView`] operation.
+    /// Appends an index rename on `table` from `from` to `to`.
     #[must_use]
-    pub fn drop_view(mut self, drop: DropView) -> Self {
-        self.ops.push(SchemaOp::DropView(drop));
-        self
+    pub fn rename_index(
+        self,
+        table: impl IntoSchemaTable,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Self {
+        self.op(RenameIndex::new(table, from, to))
     }
 
-    /// Appends a [`CreateSchema`] operation.
+    /// Appends a view backed by a typed [`Select`] query.
     #[must_use]
-    pub fn create_schema(mut self, schema: CreateSchema) -> Self {
-        self.ops.push(SchemaOp::CreateSchema(schema));
-        self
+    pub fn create_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+        self.op(CreateView::new(view, query))
     }
 
-    /// Appends a [`DropSchema`] operation.
+    /// Appends a `CREATE OR REPLACE VIEW` operation where supported.
     #[must_use]
-    pub fn drop_schema(mut self, drop: DropSchema) -> Self {
-        self.ops.push(SchemaOp::DropSchema(drop));
-        self
+    pub fn create_or_replace_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+        self.op(CreateView::new(view, query).or_replace())
     }
 
-    /// Appends a [`EnsureExtension`] operation.
+    /// Appends a `CREATE MATERIALIZED VIEW` operation where supported (PostgreSQL, `ClickHouse`).
     #[must_use]
-    pub fn ensure_extension(mut self, ext: EnsureExtension) -> Self {
-        self.ops.push(SchemaOp::EnsureExtension(ext));
-        self
+    pub fn create_materialized_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+        self.op(CreateView::new(view, query).materialized())
+    }
+
+    /// Appends a `DROP VIEW` operation.
+    #[must_use]
+    pub fn drop_view(self, view: impl IntoSchemaTable) -> Self {
+        self.op(DropView::new(view))
+    }
+
+    /// Appends a `DROP VIEW IF EXISTS` operation.
+    #[must_use]
+    pub fn drop_view_if_exists(self, view: impl IntoSchemaTable) -> Self {
+        self.op(DropView::new(view).if_exists())
+    }
+
+    /// Appends a schema/namespace creation operation.
+    #[must_use]
+    pub fn create_schema(self, name: impl Into<String>) -> Self {
+        self.op(CreateSchema::new(name))
+    }
+
+    /// Appends a `CREATE SCHEMA/DATABASE IF NOT EXISTS` operation.
+    #[must_use]
+    pub fn create_schema_if_not_exists(self, name: impl Into<String>) -> Self {
+        self.op(CreateSchema::new(name).if_not_exists())
+    }
+
+    /// Appends a schema/namespace drop operation.
+    #[must_use]
+    pub fn drop_schema(self, name: impl Into<String>) -> Self {
+        self.op(DropSchema::new(name))
+    }
+
+    /// Appends a `DROP SCHEMA/DATABASE IF EXISTS` operation.
+    #[must_use]
+    pub fn drop_schema_if_exists(self, name: impl Into<String>) -> Self {
+        self.op(DropSchema::new(name).if_exists())
+    }
+
+    /// Appends a PostgreSQL `CREATE EXTENSION IF NOT EXISTS` operation.
+    #[must_use]
+    pub fn ensure_extension(self, name: impl Into<String>) -> Self {
+        self.op(EnsureExtension::new(name))
+    }
+
+    /// Appends a PostgreSQL `CREATE EXTENSION IF NOT EXISTS vector` (`pgvector`) operation.
+    #[must_use]
+    pub fn ensure_vector_extension(self) -> Self {
+        self.op(EnsureExtension::vector())
     }
 
     /// Appends a raw DDL statement string.
@@ -368,10 +452,10 @@ impl SchemaBuilder {
         self
     }
 
-    /// Appends a custom [`SchemaOp`].
+    /// Appends a standalone [`SchemaOp`] or configured DDL builder (`CreateIndex`, `DropIndex`, `CreateView`, etc.).
     #[must_use]
-    pub fn op(mut self, op: SchemaOp) -> Self {
-        self.ops.push(op);
+    pub fn op(mut self, op: impl Into<SchemaOp>) -> Self {
+        self.ops.push(op.into());
         self
     }
 
@@ -437,6 +521,15 @@ where
         self.change(vec![SchemaOp::CreateTable(Box::new(
             CreateTable::new(table, define).if_not_exists(),
         ))])
+    }
+
+    /// Alters an existing table (Laravel-style alias for [`Self::alter`]).
+    pub fn table(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> SchemaChange<'a, 'session> {
+        self.alter(table, define)
     }
 
     /// Alters an existing table (adding/changing/renaming/dropping columns, indexes, keys, and checks).
@@ -515,6 +608,17 @@ where
         self.change(vec![SchemaOp::DropIndex(DropIndex::new(table, index))])
     }
 
+    /// Drops an index with `IF EXISTS` by name or column list on `table`.
+    pub fn drop_index_if_exists(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropIndex(
+            DropIndex::new(table, index).if_exists(),
+        )])
+    }
+
     /// Renames an index on `table`.
     pub fn rename_index(
         self,
@@ -536,6 +640,28 @@ where
         self.change(vec![SchemaOp::CreateView(Box::new(CreateView::new(
             view, query,
         )))])
+    }
+
+    /// Creates or replaces a view backed by a typed [`Select`] AST where supported.
+    pub fn create_or_replace_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: Select,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateView(Box::new(
+            CreateView::new(view, query).or_replace(),
+        ))])
+    }
+
+    /// Creates a materialized view backed by a typed [`Select`] AST where supported.
+    pub fn create_materialized_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: Select,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateView(Box::new(
+            CreateView::new(view, query).materialized(),
+        ))])
     }
 
     /// Drops a view (fails if absent).
@@ -585,9 +711,9 @@ where
         self.change(vec![SchemaOp::EnsureExtension(EnsureExtension::vector())])
     }
 
-    /// Executes a standalone [`SchemaOp`].
-    pub fn op(self, op: SchemaOp) -> SchemaChange<'a, 'session> {
-        self.change(vec![op])
+    /// Executes a standalone [`SchemaOp`] or configured DDL builder (`CreateIndex`, `DropIndex`, `CreateView`, etc.).
+    pub fn op(self, op: impl Into<SchemaOp>) -> SchemaChange<'a, 'session> {
+        self.change(vec![op.into()])
     }
 
     /// Executes all operations in an existing [`SchemaPlan`].
