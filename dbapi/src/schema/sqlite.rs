@@ -1,7 +1,7 @@
 //! Runtime `SQLite` (`Sqlite` / `LibSql` / `D1`) schema alterations requiring table inspection or rebuilds.
 
 use crate::query::TableRef;
-use crate::{DbError, ErrorKind, QueryOptions, RowLimit, Transaction, Value};
+use crate::{DbError, Dialect, ErrorKind, QueryOptions, RowLimit, Transaction, Value};
 
 #[derive(Clone, Debug)]
 pub(crate) enum SqliteTask {
@@ -303,9 +303,15 @@ async fn rename_unchecked<'s>(
     from_qualified: &str,
     to_unquoted: &str,
 ) -> Result<(), DbError> {
-    let legacy =
-        query_scalar_opt_i64(runner, "pragma legacy_alter_table", QueryOptions::new()).await?;
-    if legacy != Some(1) {
+    // libsql's client parser rejects `PRAGMA legacy_alter_table = ...` as unsupported,
+    // so only toggle legacy_alter_table on SQLite/D1 where dependents exist cleanly.
+    let toggle_legacy = runner.dialect() != Some(Dialect::LibSql);
+    let legacy = if toggle_legacy {
+        query_scalar_opt_i64(runner, "pragma legacy_alter_table", QueryOptions::new()).await?
+    } else {
+        Some(1)
+    };
+    if toggle_legacy && legacy != Some(1) {
         runner
             .execute_async("pragma legacy_alter_table = on", QueryOptions::new())
             .await?;
@@ -315,7 +321,7 @@ async fn rename_unchecked<'s>(
         quote_sqlite_ident(to_unquoted)
     );
     let renamed = runner.execute_async(&rename_sql, QueryOptions::new()).await;
-    if legacy != Some(1) {
+    if toggle_legacy && legacy != Some(1) {
         let _ = runner
             .execute_async("pragma legacy_alter_table = off", QueryOptions::new())
             .await;

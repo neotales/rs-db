@@ -837,55 +837,10 @@ async fn execute_ops_on_session(
     }
 
     match dialect {
-        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
-            let has_rebuild = steps.iter().any(|s| {
-                matches!(
-                    s,
-                    Step::Sqlite(task) if matches!(&**task, SqliteTask::Rebuild(_))
-                )
-            });
-            let prev_fk = if has_rebuild {
-                read_sqlite_fk_pragma(session).await?
-            } else {
-                false
-            };
-            if prev_fk {
-                session
-                    .execute_async("pragma foreign_keys = off", QueryOptions::new())
-                    .await?;
-            }
-
-            let mut tx = session.begin_async(TxOptions::default()).await?;
-            let tx_res: Result<(), DbError> = async {
-                run_steps_in_tx(&mut *tx, dialect, &steps).await?;
-                if prev_fk {
-                    sqlite::check_foreign_keys(&mut *tx).await?;
-                }
-                Ok(())
-            }
-            .await;
-
-            match tx_res {
-                Ok(()) => {
-                    let commit_res = tx.commit_async().await;
-                    if prev_fk {
-                        let _ = session
-                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                            .await;
-                    }
-                    commit_res
-                }
-                Err(err) => {
-                    let _ = tx.rollback_async().await;
-                    if prev_fk {
-                        let _ = session
-                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                            .await;
-                    }
-                    Err(err)
-                }
-            }
+        Dialect::Sqlite | Dialect::D1 => {
+            execute_sqlite_ops_on_session(session, dialect, &steps, false).await
         }
+        Dialect::LibSql => execute_sqlite_ops_on_session(session, dialect, &steps, true).await,
         Dialect::Postgres => {
             if ops.iter().any(requires_non_transactional_postgres) {
                 execute_steps_on_session_sequential(session, dialect, &steps).await
@@ -903,6 +858,65 @@ async fn execute_ops_on_session(
         }
         Dialect::Mssql | Dialect::MySql | Dialect::MariaDb | Dialect::ClickHouse => {
             execute_steps_on_session_sequential(session, dialect, &steps).await
+        }
+    }
+}
+
+async fn execute_sqlite_ops_on_session(
+    session: &mut dyn Session,
+    dialect: Dialect,
+    steps: &[Step],
+    defer_in_tx: bool,
+) -> Result<(), DbError> {
+    let has_rebuild = steps.iter().any(|s| {
+        matches!(
+            s,
+            Step::Sqlite(task) if matches!(&**task, SqliteTask::Rebuild(_))
+        )
+    });
+    let prev_fk = if !defer_in_tx && has_rebuild {
+        read_sqlite_fk_pragma(session).await?
+    } else {
+        false
+    };
+    if prev_fk {
+        session
+            .execute_async("pragma foreign_keys = off", QueryOptions::new())
+            .await?;
+    }
+
+    let mut tx = session.begin_async(TxOptions::default()).await?;
+    let tx_res: Result<(), DbError> = async {
+        if defer_in_tx && has_rebuild {
+            tx.execute_async("pragma defer_foreign_keys = on", QueryOptions::new())
+                .await?;
+        }
+        run_steps_in_tx(&mut *tx, dialect, steps).await?;
+        if (defer_in_tx && has_rebuild) || prev_fk {
+            sqlite::check_foreign_keys(&mut *tx).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    match tx_res {
+        Ok(()) => {
+            let commit_res = tx.commit_async().await;
+            if prev_fk {
+                let _ = session
+                    .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                    .await;
+            }
+            commit_res
+        }
+        Err(err) => {
+            let _ = tx.rollback_async().await;
+            if prev_fk {
+                let _ = session
+                    .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                    .await;
+            }
+            Err(err)
         }
     }
 }
@@ -1001,7 +1015,7 @@ where
         .dialect()
         .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
     match dialect {
-        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+        Dialect::Sqlite | Dialect::D1 => {
             let prev_fk = read_sqlite_fk_pragma(session).await?;
             if prev_fk {
                 session
@@ -1039,12 +1053,20 @@ where
                 }
             }
         }
-        Dialect::Postgres => {
+        Dialect::LibSql | Dialect::Postgres => {
+            let defer_sql = if dialect == Dialect::LibSql {
+                "pragma defer_foreign_keys = on"
+            } else {
+                "set constraints all deferred"
+            };
             let mut tx = session.begin_async(TxOptions::default()).await?;
             let res: Result<T, DbError> = async {
-                tx.execute_async("set constraints all deferred", QueryOptions::new())
-                    .await?;
-                work(&mut *tx).await
+                tx.execute_async(defer_sql, QueryOptions::new()).await?;
+                let value = work(&mut *tx).await?;
+                if dialect == Dialect::LibSql {
+                    sqlite::check_foreign_keys(&mut *tx).await?;
+                }
+                Ok(value)
             }
             .await;
             match res {
