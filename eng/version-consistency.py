@@ -27,6 +27,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # workspaces are excluded and are not rewritten.
 MANIFESTS = [
     "dbapi/Cargo.toml",
+    "dbapi-resilience/Cargo.toml",
     "dbapi-macros/Cargo.toml",
     "dbapi-tls/Cargo.toml",
     "mysql-wire/Cargo.toml",

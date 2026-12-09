@@ -3,7 +3,7 @@
 use std::io;
 
 use bytes::{BufMut, BytesMut};
-use neotales_dbapi::{ConstraintKind, DbError, ErrorKind};
+use neotales_dbapi::{ConstraintKind, DbError, ErrorKind, SqlState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const MAX_PACKET_LEN: usize = 0xFF_FF_FF;
@@ -36,6 +36,7 @@ impl ErrPacket {
     /// Classifies a MySQL/MariaDB server error packet into a sanitized [`DbError`].
     #[must_use]
     pub(crate) fn into_db_error(self) -> DbError {
+        let state = self.sql_state.and_then(SqlState::from_bytes);
         let code_mapped = match self.code {
             // Constraint violations (MySQL + MariaDB 4025 check constraint).
             1062 | 1169 | 1586 | 1761 | 1859 => Some(DbError::constraint(ConstraintKind::Unique)),
@@ -44,29 +45,49 @@ impl ErrPacket {
             3819 | 4025 => Some(DbError::constraint(ConstraintKind::Check)),
             _ => None,
         };
-        if let Some(error) = code_mapped {
-            return error;
-        }
-        if let Some(state) = self.sql_state
-            && &state[..2] == b"23"
+        let mut error = if let Some(err) = code_mapped {
+            err
+        } else if let Some(state_bytes) = self.sql_state
+            && &state_bytes[..2] == b"23"
         {
-            return DbError::new(ErrorKind::Constraint);
-        }
-        match self.code {
-            // Lock wait timeout, deadlock.
-            1205 | 1213 => DbError::new(ErrorKind::Busy),
-            // Query interrupted by KILL.
-            1317 => DbError::new(ErrorKind::Cancelled),
-            // Statement execution timeout.
-            3024 => DbError::new(ErrorKind::Timeout),
-            // Malformed SQL / unknown or ambiguous objects / write in read-only tx.
-            1051 | 1052 | 1054 | 1064 | 1066 | 1136 | 1146 | 1792 => {
-                DbError::new(ErrorKind::InvalidArgument)
+            DbError::new(ErrorKind::Constraint)
+        } else {
+            match self.code {
+                // Lock wait timeout, deadlock.
+                1205 | 1213 => DbError::new(ErrorKind::Busy),
+                // Transient server / pool / read-only / shutdown availability errors.
+                1040 | 1053 | 1203 | 1290 | 1836 | 3169 | 4031 => {
+                    DbError::new(ErrorKind::Unavailable)
+                }
+                // Authentication and privilege errors.
+                1044 | 1045 | 1142 | 1143 | 1227 | 1698 => DbError::new(ErrorKind::Authentication),
+                // Query interrupted by KILL.
+                1317 => DbError::new(ErrorKind::Cancelled),
+                // Statement execution timeout.
+                3024 | 1969 => DbError::new(ErrorKind::Timeout),
+                // Malformed SQL / unknown or ambiguous objects / write in read-only tx.
+                1051 | 1052 | 1054 | 1064 | 1066 | 1136 | 1146 | 1792 => {
+                    DbError::new(ErrorKind::InvalidArgument)
+                }
+                // Unsupported in prepared-statement protocol.
+                1295 => DbError::new(ErrorKind::Unsupported),
+                // User-raised SIGNAL exception.
+                1644 => DbError::new(ErrorKind::Server),
+                // Transport disconnects.
+                2006 | 2013 => DbError::new(ErrorKind::Connection),
+                _ if self.sql_state.is_some_and(|s| &s[..2] == b"08") => {
+                    DbError::new(ErrorKind::Connection)
+                }
+                _ => DbError::new(ErrorKind::Server),
             }
-            // Unsupported in prepared-statement protocol.
-            1295 => DbError::new(ErrorKind::Unsupported),
-            _ => DbError::new(ErrorKind::Connection),
+        };
+        error = error
+            .with_driver("mysql")
+            .with_numeric_code(i64::from(self.code));
+        if let Some(sqlstate) = state {
+            error = error.with_sqlstate(sqlstate);
         }
+        error
     }
 
     #[must_use]
@@ -74,7 +95,7 @@ impl ErrPacket {
         let mapped = self.into_db_error();
         match mapped.kind() {
             ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
-                DbError::new(ErrorKind::WriteOutcomeUnknown)
+                mapped.with_kind(ErrorKind::WriteOutcomeUnknown)
             }
             _ => mapped,
         }
@@ -480,10 +501,45 @@ mod tests {
             code: 1317,
             sql_state: Some(*b"70100"),
         };
+        let killed_write = killed.into_write_error();
+        assert_eq!(killed_write.kind(), ErrorKind::WriteOutcomeUnknown);
+        assert_eq!(killed_write.driver(), Some("mysql"));
+        assert_eq!(killed_write.numeric_code(), Some(1317));
         assert_eq!(
-            killed.into_write_error().kind(),
-            ErrorKind::WriteOutcomeUnknown
+            killed_write
+                .sqlstate()
+                .map(|s| s.as_str().to_owned())
+                .as_deref(),
+            Some("70100")
         );
+
+        let too_many_conns = ErrPacket {
+            code: 1040,
+            sql_state: Some(*b"08004"),
+        };
+        assert_eq!(
+            too_many_conns.into_db_error().kind(),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            too_many_conns.into_write_error().kind(),
+            ErrorKind::Unavailable
+        );
+
+        let access_denied = ErrPacket {
+            code: 1045,
+            sql_state: Some(*b"28000"),
+        };
+        assert_eq!(
+            access_denied.into_db_error().kind(),
+            ErrorKind::Authentication
+        );
+
+        let user_signal = ErrPacket {
+            code: 1644,
+            sql_state: Some(*b"45000"),
+        };
+        assert_eq!(user_signal.into_db_error().kind(), ErrorKind::Server);
     }
 
     #[tokio::test]

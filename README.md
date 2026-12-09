@@ -104,15 +104,19 @@ cargo run -p neotales-dbapi-sqlite --example query_builder
 See [`docs/query-builder.md`](docs/query-builder.md) for CRUD, `row!` + `null`, upserts, partial
 `PATCH` updates, joins, transactions, and the full 8-dialect reference.
 
-**Wrap policy around any pool.** `neotales_dbapi::PolicyPool` adds opt-in telemetry, SQL capture,
-and replay-safe retries without changing the provider. SQL capture is off by default because
-literals and comments can contain secrets.
+**Wrap policy or driver-aware resilience around any pool.** `neotales_dbapi::PolicyPool` adds opt-in
+telemetry, SQL capture, and replay-safe retries without changing the provider. SQL capture is off
+by default because literals and comments can contain secrets. Every provider attaches sanitized
+`driver()`, `driver_code()`, and `sqlstate()` metadata on `DbError`, which
+[`neotales-dbapi-resilience`](dbapi-resilience/README.md) uses for `ResilientPool`, circuit
+breakers, bulkheads, Azure SQL presets, and whole-transaction retries (`ResilientPoolExt`).
 
 ## Crates
 
 | Crate | Directory | What it does |
 | --- | --- | --- |
 | `neotales-dbapi` | `dbapi/` | Driver-neutral SQL execution, query builder, and bounded async/sync row access |
+| `neotales-dbapi-resilience` | `dbapi-resilience/` | Driver-aware retry policies, circuit breakers, bulkheads, Azure SQL presets, and transaction replay |
 | `neotales-dbapi-macros` | `dbapi-macros/` | Procedural macros (`FromRow`, `Table`, and `sql!`) enabled via `neotales-dbapi/macros` |
 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | Native-protocol ClickHouse provider |
 | `neotales-dbapi-d1` | `dbapi-d1/` | Experimental fail-closed Cloudflare D1 operations |

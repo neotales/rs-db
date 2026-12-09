@@ -46,7 +46,7 @@ pub(crate) enum QueryTarget<'a, 'session> {
 }
 
 impl QueryTarget<'_, '_> {
-    fn dialect(&self) -> Option<Dialect> {
+    pub(crate) fn dialect(&self) -> Option<Dialect> {
         match self {
             Self::Pool(pool) => pool.dialect(),
             Self::Session(session) => session.dialect(),
@@ -54,6 +54,7 @@ impl QueryTarget<'_, '_> {
         }
     }
 
+    #[allow(dead_code)]
     async fn execute(self, sql: &str, options: QueryOptions) -> Result<u64, DbError> {
         match self {
             Self::Pool(pool) => pool.execute_async(sql, options).await,
@@ -62,7 +63,27 @@ impl QueryTarget<'_, '_> {
         }
     }
 
-    async fn all(self, sql: &str, options: QueryOptions) -> Result<Vec<Row>, DbError> {
+    pub(crate) async fn all(self, sql: &str, options: QueryOptions) -> Result<Vec<Row>, DbError> {
+        match self {
+            Self::Pool(pool) => pool.fetch_all_async(sql, options).await,
+            Self::Session(session) => session.fetch_all_async(sql, options).await,
+            Self::Tx(tx) => tx.fetch_all_async(sql, options).await,
+        }
+    }
+
+    pub(crate) async fn fetch_all(
+        self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<Row>, DbError> {
+        self.all(sql, options).await
+    }
+
+    pub(crate) async fn fetch_all_mut(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<Row>, DbError> {
         match self {
             Self::Pool(pool) => pool.fetch_all_async(sql, options).await,
             Self::Session(session) => session.fetch_all_async(sql, options).await,

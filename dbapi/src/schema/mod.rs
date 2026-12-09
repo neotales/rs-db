@@ -1,0 +1,1071 @@
+//! Laravel-style Rust schema/DDL builder, SQLite table rebuilds, and multi-dialect introspection.
+//!
+//! Construct portable schemas using either:
+//! 1. **Direct execution** via `.schema()` on any [`Pool`], [`Session`], or [`Transaction`]:
+//!    ```no_run
+//!    use neotales_dbapi::{DbError, Pool};
+//!    use neotales_dbapi::schema::prelude::*;
+//!
+//!    async fn migrate(pool: &dyn Pool) -> Result<(), DbError> {
+//!        pool.schema()
+//!            .create("posts", |table| {
+//!                table.id();
+//!                table.foreign_id("user_id").constrained().cascade_on_delete();
+//!                table.string("title");
+//!                table.text("body").nullable();
+//!                table.integer("votes").default(0);
+//!                table.timestamps();
+//!                table.check("posts_votes_nonneg", col("votes").ge(0));
+//!            })
+//!            .await
+//!    }
+//!    ```
+//! 2. **Driver-free DDL planning** via [`SchemaBuilder`] / [`SchemaPlan`] to generate SQL scripts
+//!    (including automatic reversible `down` scripts) for [`Dialect`] targets or `neotales-migration`.
+
+use std::fmt;
+use std::future::IntoFuture;
+
+use crate::query::Select;
+use crate::query::fluent::QueryTarget;
+use crate::{
+    DbError, DbFuture, Dialect, ErrorKind, Pool, QueryOptions, RowLimit, Session, Transaction,
+    TxOptions, Value,
+};
+
+pub mod blueprint;
+mod compile;
+pub mod inspect;
+mod sqlite;
+
+pub use blueprint::{
+    AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable, CreateView,
+    Deferral, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
+    ForeignColumns, ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind,
+    IndexRef, IntoColumns, IntoIndexName, IntoSchemaTable, Lock, ReferentialAction, RenameIndex,
+    RenameTable, SchemaOp, Timestamps, TruncateTable,
+};
+pub use inspect::{
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, TypeKind, UserTypeInfo, ViewInfo,
+};
+
+use compile::{Step, plan, requires_non_transactional_postgres};
+use sqlite::SqliteTask;
+
+/// Ergonomic imports for schema blueprints, DDL operations, and expressions (`col`, `Expr`).
+pub mod prelude {
+    pub use super::{
+        AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable,
+        CreateView, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
+        ForeignKeyDefinition, IndexDefinition, IndexKind, Lock, ReferentialAction, RenameIndex,
+        RenameTable, Schema, SchemaBuilder, SchemaOp, SchemaPlan, TruncateTable,
+    };
+    pub use crate::query::{Expr, TableRef, prelude::col};
+}
+
+/// Ordered collection of schema operations that renders deterministically per [`Dialect`] and can
+/// automatically synthesize reversible `down` plans.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaPlan {
+    ops: Vec<SchemaOp>,
+}
+
+impl SchemaPlan {
+    /// Wraps a sequence of [`SchemaOp`]s into a [`SchemaPlan`].
+    #[must_use]
+    pub const fn from_ops(ops: Vec<SchemaOp>) -> Self {
+        Self { ops }
+    }
+
+    /// Returns the ordered DDL operations in this plan.
+    #[must_use]
+    pub fn ops(&self) -> &[SchemaOp] {
+        &self.ops
+    }
+
+    /// Returns `true` when the plan contains no operations.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Returns the number of operations in this plan.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Compiles every operation in order into individual SQL statements for `dialect`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] if any operation is
+    /// invalid, unsupported on `dialect`, or requires live SQLite schema inspection.
+    pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
+        let mut all = Vec::new();
+        for op in &self.ops {
+            all.extend(op.to_sql(dialect)?);
+        }
+        Ok(all)
+    }
+
+    /// Compiles this plan into a semicolon-separated SQL migration script for `dialect`.
+    ///
+    /// # Errors
+    /// Returns any rendering error produced by [`Self::to_sql`].
+    pub fn to_script(&self, dialect: Dialect) -> Result<String, DbError> {
+        let statements = self.to_sql(dialect)?;
+        Ok(join_sql_script(&statements))
+    }
+
+    /// Automatically synthesizes a rollback [`SchemaPlan`] by reversing every operation in reverse
+    /// order, returning `None` if any operation is destructive or non-invertible.
+    #[must_use]
+    pub fn to_down_plan(&self) -> Option<Self> {
+        let mut reversed = Vec::with_capacity(self.ops.len());
+        for op in self.ops.iter().rev() {
+            reversed.push(op.reverse()?);
+        }
+        Some(Self { ops: reversed })
+    }
+
+    /// Compiles `(up_script, down_script)` strings for `dialect` (suitable for `neotales_migration::Migration::new`).
+    ///
+    /// # Errors
+    /// Returns any rendering error produced when compiling the `up` or reversible `down` script.
+    pub fn to_migration_scripts(
+        &self,
+        dialect: Dialect,
+    ) -> Result<(String, Option<String>), DbError> {
+        let up = self.to_script(dialect)?;
+        let down = match self.to_down_plan() {
+            Some(down_plan) => Some(down_plan.to_script(dialect)?),
+            None => None,
+        };
+        Ok((up, down))
+    }
+
+    /// Executes every operation in this plan against `pool`.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_pool(&self, pool: &dyn Pool) -> Result<(), DbError> {
+        let mut session = pool.acquire_async().await?;
+        self.execute_on_session(&mut *session).await
+    }
+
+    /// Executes every operation in this plan against `session`.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_session(&self, session: &mut dyn Session) -> Result<(), DbError> {
+        let dialect = session
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        execute_ops_on_session(session, dialect, &self.ops).await
+    }
+
+    /// Executes every operation in this plan inside `tx`.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_tx<'s>(
+        &self,
+        tx: &mut (dyn Transaction<'s> + 's),
+    ) -> Result<(), DbError> {
+        let dialect = tx
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        execute_ops_on_tx(tx, dialect, &self.ops).await
+    }
+}
+
+/// Fluent, driver-free DDL builder producing a [`SchemaPlan`].
+#[derive(Clone, Debug, Default)]
+pub struct SchemaBuilder {
+    ops: Vec<SchemaOp>,
+}
+
+impl SchemaBuilder {
+    /// Creates an empty [`SchemaBuilder`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+
+    /// Appends a `CREATE TABLE` operation.
+    #[must_use]
+    pub fn create_table(
+        mut self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> Self {
+        self.ops
+            .push(SchemaOp::CreateTable(Box::new(CreateTable::new(
+                table, define,
+            ))));
+        self
+    }
+
+    /// Appends a `CREATE TABLE IF NOT EXISTS` operation.
+    #[must_use]
+    pub fn create_table_if_not_exists(
+        mut self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> Self {
+        self.ops.push(SchemaOp::CreateTable(Box::new(
+            CreateTable::new(table, define).if_not_exists(),
+        )));
+        self
+    }
+
+    /// Appends an `ALTER TABLE` operation.
+    #[must_use]
+    pub fn alter_table(
+        mut self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> Self {
+        self.ops.push(SchemaOp::AlterTable(Box::new(AlterTable::new(
+            table, define,
+        ))));
+        self
+    }
+
+    /// Appends a `DROP TABLE` operation.
+    #[must_use]
+    pub fn drop_table(mut self, table: impl IntoSchemaTable) -> Self {
+        self.ops.push(SchemaOp::DropTable(DropTable::new(table)));
+        self
+    }
+
+    /// Appends a `DROP TABLE IF EXISTS` operation.
+    #[must_use]
+    pub fn drop_table_if_exists(mut self, table: impl IntoSchemaTable) -> Self {
+        self.ops
+            .push(SchemaOp::DropTable(DropTable::new(table).if_exists()));
+        self
+    }
+
+    /// Appends a table rename operation.
+    #[must_use]
+    pub fn rename_table(mut self, from: impl IntoSchemaTable, to: impl IntoSchemaTable) -> Self {
+        self.ops
+            .push(SchemaOp::RenameTable(RenameTable::new(from, to)));
+        self
+    }
+
+    /// Appends a `TRUNCATE TABLE` operation.
+    #[must_use]
+    pub fn truncate_table(mut self, table: impl IntoSchemaTable) -> Self {
+        self.ops
+            .push(SchemaOp::TruncateTable(TruncateTable::new(table)));
+        self
+    }
+
+    /// Appends a [`CreateIndex`] operation.
+    #[must_use]
+    pub fn create_index(mut self, index: CreateIndex) -> Self {
+        self.ops.push(SchemaOp::CreateIndex(Box::new(index)));
+        self
+    }
+
+    /// Appends a [`DropIndex`] operation.
+    #[must_use]
+    pub fn drop_index(mut self, drop: DropIndex) -> Self {
+        self.ops.push(SchemaOp::DropIndex(drop));
+        self
+    }
+
+    /// Appends a [`RenameIndex`] operation.
+    #[must_use]
+    pub fn rename_index(mut self, rename: RenameIndex) -> Self {
+        self.ops.push(SchemaOp::RenameIndex(rename));
+        self
+    }
+
+    /// Appends a [`CreateView`] operation.
+    #[must_use]
+    pub fn create_view(mut self, view: CreateView) -> Self {
+        self.ops.push(SchemaOp::CreateView(Box::new(view)));
+        self
+    }
+
+    /// Appends a [`DropView`] operation.
+    #[must_use]
+    pub fn drop_view(mut self, drop: DropView) -> Self {
+        self.ops.push(SchemaOp::DropView(drop));
+        self
+    }
+
+    /// Appends a [`CreateSchema`] operation.
+    #[must_use]
+    pub fn create_schema(mut self, schema: CreateSchema) -> Self {
+        self.ops.push(SchemaOp::CreateSchema(schema));
+        self
+    }
+
+    /// Appends a [`DropSchema`] operation.
+    #[must_use]
+    pub fn drop_schema(mut self, drop: DropSchema) -> Self {
+        self.ops.push(SchemaOp::DropSchema(drop));
+        self
+    }
+
+    /// Appends a [`EnsureExtension`] operation.
+    #[must_use]
+    pub fn ensure_extension(mut self, ext: EnsureExtension) -> Self {
+        self.ops.push(SchemaOp::EnsureExtension(ext));
+        self
+    }
+
+    /// Appends a raw DDL statement string.
+    #[must_use]
+    pub fn raw(mut self, sql: impl Into<String>) -> Self {
+        self.ops.push(SchemaOp::RawSql(sql.into()));
+        self
+    }
+
+    /// Appends a custom [`SchemaOp`].
+    #[must_use]
+    pub fn op(mut self, op: SchemaOp) -> Self {
+        self.ops.push(op);
+        self
+    }
+
+    /// Finalizes this builder into an immutable [`SchemaPlan`].
+    #[must_use]
+    pub fn build(self) -> SchemaPlan {
+        SchemaPlan { ops: self.ops }
+    }
+}
+
+/// Fluent Laravel-style schema handle bound to a [`Pool`], [`Session`], or [`Transaction`].
+pub struct Schema<'a, 'session> {
+    pub(crate) target: QueryTarget<'a, 'session>,
+}
+
+impl fmt::Debug for Schema<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Schema")
+            .field("dialect", &self.target.dialect())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'session> Schema<'a, 'session>
+where
+    'session: 'a,
+{
+    pub(crate) const fn new(target: QueryTarget<'a, 'session>) -> Self {
+        Self { target }
+    }
+
+    fn change(self, ops: Vec<SchemaOp>) -> SchemaChange<'a, 'session> {
+        SchemaChange {
+            target: self.target,
+            ops,
+        }
+    }
+
+    fn dialect(&self) -> Result<Dialect, DbError> {
+        self.target
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))
+    }
+
+    /// Creates a table with columns, indexes, foreign keys, and constraints defined by `define`.
+    pub fn create(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateTable(Box::new(CreateTable::new(
+            table, define,
+        )))])
+    }
+
+    /// Creates a table with `IF NOT EXISTS` where supported.
+    pub fn create_if_not_exists(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateTable(Box::new(
+            CreateTable::new(table, define).if_not_exists(),
+        ))])
+    }
+
+    /// Alters an existing table (adding/changing/renaming/dropping columns, indexes, keys, and checks).
+    ///
+    /// On SQLite/libSQL/D1, operations that SQLite cannot perform in place automatically rebuild the
+    /// table within a transaction while preserving existing rows, auto-increment sequence state,
+    /// indexes, and triggers.
+    pub fn alter(
+        self,
+        table: impl IntoSchemaTable,
+        define: impl FnOnce(&mut Blueprint),
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::AlterTable(Box::new(AlterTable::new(
+            table, define,
+        )))])
+    }
+
+    /// Drops a table (fails if absent).
+    pub fn drop(self, table: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropTable(DropTable::new(table))])
+    }
+
+    /// Drops a table if it exists.
+    pub fn drop_if_exists(self, table: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropTable(DropTable::new(table).if_exists())])
+    }
+
+    /// Drops a table if it exists with `CASCADE` where supported (PostgreSQL).
+    pub fn drop_cascade(self, table: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropTable(
+            DropTable::new(table).if_exists().cascade(),
+        )])
+    }
+
+    /// Renames a table from `from` to `to`.
+    pub fn rename(
+        self,
+        from: impl IntoSchemaTable,
+        to: impl IntoSchemaTable,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::RenameTable(RenameTable::new(from, to))])
+    }
+
+    /// Truncates all rows in `table` (uses `DELETE FROM` on SQLite-family dialects).
+    pub fn truncate(self, table: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::TruncateTable(TruncateTable::new(table))])
+    }
+
+    /// Truncates all rows in `table` and resets auto-increment/identity sequences where supported.
+    pub fn truncate_restart_identity(
+        self,
+        table: impl IntoSchemaTable,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::TruncateTable(
+            TruncateTable::new(table).restart_identity(),
+        )])
+    }
+
+    /// Creates a secondary index on `table(columns)`.
+    pub fn create_index(
+        self,
+        table: impl IntoSchemaTable,
+        columns: impl IntoColumns,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateIndex(Box::new(CreateIndex::new(
+            table, columns,
+        )))])
+    }
+
+    /// Drops an index by name or column list on `table`.
+    pub fn drop_index(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropIndex(DropIndex::new(table, index))])
+    }
+
+    /// Renames an index on `table`.
+    pub fn rename_index(
+        self,
+        table: impl IntoSchemaTable,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::RenameIndex(RenameIndex::new(
+            table, from, to,
+        ))])
+    }
+
+    /// Creates a view backed by a typed [`Select`] AST.
+    pub fn create_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: Select,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateView(Box::new(CreateView::new(
+            view, query,
+        )))])
+    }
+
+    /// Drops a view (fails if absent).
+    pub fn drop_view(self, view: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropView(DropView::new(view))])
+    }
+
+    /// Drops a view if it exists.
+    pub fn drop_view_if_exists(self, view: impl IntoSchemaTable) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropView(DropView::new(view).if_exists())])
+    }
+
+    /// Creates a schema/namespace (PostgreSQL, MySQL, MariaDB, MSSQL, `ClickHouse`).
+    pub fn create_schema(self, name: impl Into<String>) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateSchema(CreateSchema::new(name))])
+    }
+
+    /// Creates a schema/namespace with `IF NOT EXISTS`.
+    pub fn create_schema_if_not_exists(
+        self,
+        name: impl Into<String>,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::CreateSchema(
+            CreateSchema::new(name).if_not_exists(),
+        )])
+    }
+
+    /// Drops a schema/namespace.
+    pub fn drop_schema(self, name: impl Into<String>) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropSchema(DropSchema::new(name))])
+    }
+
+    /// Drops a schema/namespace with `IF EXISTS`.
+    pub fn drop_schema_if_exists(self, name: impl Into<String>) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::DropSchema(
+            DropSchema::new(name).if_exists(),
+        )])
+    }
+
+    /// Ensures a PostgreSQL extension exists (`CREATE EXTENSION IF NOT EXISTS`).
+    pub fn ensure_extension(self, name: impl Into<String>) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::EnsureExtension(EnsureExtension::new(name))])
+    }
+
+    /// Ensures the PostgreSQL `vector` (`pgvector`) extension exists.
+    pub fn ensure_vector_extension(self) -> SchemaChange<'a, 'session> {
+        self.change(vec![SchemaOp::EnsureExtension(EnsureExtension::vector())])
+    }
+
+    /// Executes a standalone [`SchemaOp`].
+    pub fn op(self, op: SchemaOp) -> SchemaChange<'a, 'session> {
+        self.change(vec![op])
+    }
+
+    /// Executes all operations in an existing [`SchemaPlan`].
+    pub fn apply(self, plan: &SchemaPlan) -> SchemaChange<'a, 'session> {
+        self.change(plan.ops.clone())
+    }
+
+    /// Runs `work` inside a transaction with foreign key enforcement disabled or deferred where
+    /// supported, restoring enforcement before returning and checking deferred/pending references.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`] if called on an already-open transaction,
+    /// [`ErrorKind::Unsupported`] on dialects without session FK toggles (`Mssql`, `ClickHouse`),
+    /// [`ErrorKind::Constraint`] if deferred references fail verification on commit, or any error
+    /// returned by `work`.
+    pub async fn without_foreign_key_constraints<T, F>(self, work: F) -> Result<T, DbError>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+    {
+        match self.target {
+            QueryTarget::Pool(pool) => {
+                let mut session = pool.acquire_async().await?;
+                run_without_fk_on_session(&mut *session, work).await
+            }
+            QueryTarget::Session(session) => run_without_fk_on_session(session, work).await,
+            QueryTarget::Tx(_) => Err(DbError::new(ErrorKind::InvalidArgument)),
+        }
+    }
+
+    /// Lists non-system tables visible to the connection/schema.
+    ///
+    /// # Errors
+    /// Returns dialect or query errors.
+    pub fn tables(self) -> DbFuture<'a, Vec<TableInfo>> {
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_tables(self.target, dialect).await
+        })
+    }
+
+    /// Checks whether `table` exists.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_table(self, table: impl IntoSchemaTable) -> DbFuture<'a, bool> {
+        let table = table.into_schema_table();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::table_exists(self.target, dialect, table).await
+        })
+    }
+
+    /// Lists all columns of `table` in definition order.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn columns(self, table: impl IntoSchemaTable) -> DbFuture<'a, Vec<ColumnInfo>> {
+        let table = table.into_schema_table();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_columns(self.target, dialect, table).await
+        })
+    }
+
+    /// Checks whether `table` has column `column` (case-insensitive).
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_column(
+        self,
+        table: impl IntoSchemaTable,
+        column: impl Into<String>,
+    ) -> DbFuture<'a, bool> {
+        self.has_columns(table, column.into())
+    }
+
+    /// Checks whether `table` contains every column in `columns` (case-insensitive).
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_columns(
+        self,
+        table: impl IntoSchemaTable,
+        columns: impl IntoColumns,
+    ) -> DbFuture<'a, bool> {
+        let table = table.into_schema_table();
+        let columns = columns.into_columns();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::has_columns_match(self.target, dialect, table, columns).await
+        })
+    }
+
+    /// Lists indexes and primary key for `table`.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn indexes(self, table: impl IntoSchemaTable) -> DbFuture<'a, Vec<IndexInfo>> {
+        let table = table.into_schema_table();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_indexes(self.target, dialect, table).await
+        })
+    }
+
+    /// Checks whether `table` has an index matching `index` (by name or column list).
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_index(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> DbFuture<'a, bool> {
+        let table = table.into_schema_table();
+        let index = index.into_index_name();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::has_index_match(self.target, dialect, table, index, false).await
+        })
+    }
+
+    /// Checks whether `table` has a unique index or primary key matching `index`.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_unique(
+        self,
+        table: impl IntoSchemaTable,
+        index: impl IntoIndexName,
+    ) -> DbFuture<'a, bool> {
+        let table = table.into_schema_table();
+        let index = index.into_index_name();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::has_index_match(self.target, dialect, table, index, true).await
+        })
+    }
+
+    /// Lists foreign keys defined on `table`.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn foreign_keys(self, table: impl IntoSchemaTable) -> DbFuture<'a, Vec<ForeignKeyInfo>> {
+        let table = table.into_schema_table();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_foreign_keys(self.target, dialect, table).await
+        })
+    }
+
+    /// Lists views visible in the active schema/database.
+    ///
+    /// # Errors
+    /// Returns dialect or query errors.
+    pub fn views(self) -> DbFuture<'a, Vec<ViewInfo>> {
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_views(self.target, dialect, None).await
+        })
+    }
+
+    /// Checks whether `view` exists.
+    ///
+    /// # Errors
+    /// Returns identifier validation, dialect, or query errors.
+    pub fn has_view(self, view: impl IntoSchemaTable) -> DbFuture<'a, bool> {
+        let view = view.into_schema_table();
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::view_exists(self.target, dialect, view).await
+        })
+    }
+
+    /// Lists user-defined types in the active PostgreSQL search path (`ErrorKind::Unsupported` on other dialects).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Unsupported`] on non-PostgreSQL dialects or query errors.
+    pub fn types(self) -> DbFuture<'a, Vec<UserTypeInfo>> {
+        Box::pin(async move {
+            let dialect = self.dialect()?;
+            inspect::list_types(self.target, dialect).await
+        })
+    }
+}
+
+/// Deferred schema change returned by [`Schema`] methods.
+///
+/// Executes on `.await` (via [`IntoFuture`]) or inspects SQL beforehand via [`Self::to_sql`].
+#[must_use = "a SchemaChange runs only when awaited or executed"]
+pub struct SchemaChange<'a, 'session> {
+    target: QueryTarget<'a, 'session>,
+    ops: Vec<SchemaOp>,
+}
+
+impl fmt::Debug for SchemaChange<'_, '_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SchemaChange")
+            .field("dialect", &self.target.dialect())
+            .field("op_count", &self.ops.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'session> SchemaChange<'a, 'session>
+where
+    'session: 'a,
+{
+    /// Renders the SQL statements that this change would run without executing them.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::Unsupported`] if the target has no known dialect or requires live
+    /// SQLite table inspection, or [`ErrorKind::InvalidArgument`] on invalid blueprint definitions.
+    pub fn to_sql(&self) -> Result<Vec<String>, DbError> {
+        let dialect = self
+            .target
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        let mut all = Vec::new();
+        for op in &self.ops {
+            all.extend(op.to_sql(dialect)?);
+        }
+        Ok(all)
+    }
+
+    /// Executes this schema change explicitly.
+    ///
+    /// # Errors
+    /// Returns planning, dialect, validation, or provider execution errors.
+    pub async fn execute(self) -> Result<(), DbError> {
+        self.await
+    }
+}
+
+impl<'a, 'session> IntoFuture for SchemaChange<'a, 'session>
+where
+    'session: 'a,
+{
+    type Output = Result<(), DbError>;
+    type IntoFuture = DbFuture<'a, ()>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let dialect = self
+                .target
+                .dialect()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            match self.target {
+                QueryTarget::Pool(pool) => {
+                    let mut session = pool.acquire_async().await?;
+                    execute_ops_on_session(&mut *session, dialect, &self.ops).await
+                }
+                QueryTarget::Session(session) => {
+                    execute_ops_on_session(session, dialect, &self.ops).await
+                }
+                QueryTarget::Tx(tx) => execute_ops_on_tx(tx, dialect, &self.ops).await,
+            }
+        })
+    }
+}
+
+fn join_sql_script(statements: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, stmt) in statements.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = stmt.trim_end();
+        out.push_str(trimmed);
+        if !trimmed.ends_with(';') {
+            out.push(';');
+        }
+    }
+    out
+}
+
+async fn execute_ops_on_session(
+    session: &mut dyn Session,
+    dialect: Dialect,
+    ops: &[SchemaOp],
+) -> Result<(), DbError> {
+    let mut steps = Vec::new();
+    for op in ops {
+        steps.extend(plan(dialect, op)?);
+    }
+    if steps.is_empty() {
+        return Ok(());
+    }
+
+    match dialect {
+        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+            let has_rebuild = steps.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::Sqlite(task) if matches!(&**task, SqliteTask::Rebuild(_))
+                )
+            });
+            let prev_fk = if has_rebuild {
+                read_sqlite_fk_pragma(session).await?
+            } else {
+                false
+            };
+            if prev_fk {
+                session
+                    .execute_async("pragma foreign_keys = off", QueryOptions::new())
+                    .await?;
+            }
+
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            let tx_res: Result<(), DbError> = async {
+                run_steps_in_tx(&mut *tx, &steps).await?;
+                if prev_fk {
+                    sqlite::check_foreign_keys(&mut *tx).await?;
+                }
+                Ok(())
+            }
+            .await;
+
+            match tx_res {
+                Ok(()) => {
+                    let commit_res = tx.commit_async().await;
+                    if prev_fk {
+                        let _ = session
+                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                            .await;
+                    }
+                    commit_res
+                }
+                Err(err) => {
+                    let _ = tx.rollback_async().await;
+                    if prev_fk {
+                        let _ = session
+                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                            .await;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        Dialect::Postgres => {
+            if ops.iter().any(requires_non_transactional_postgres) {
+                for step in &steps {
+                    match step {
+                        Step::Sql(sql) => {
+                            session.execute_async(sql, QueryOptions::new()).await?;
+                        }
+                        Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
+                    }
+                }
+                Ok(())
+            } else {
+                let mut tx = session.begin_async(TxOptions::default()).await?;
+                let res = run_steps_in_tx(&mut *tx, &steps).await;
+                match res {
+                    Ok(()) => tx.commit_async().await,
+                    Err(err) => {
+                        let _ = tx.rollback_async().await;
+                        Err(err)
+                    }
+                }
+            }
+        }
+        Dialect::MySql | Dialect::MariaDb | Dialect::Mssql | Dialect::ClickHouse => {
+            for step in &steps {
+                match step {
+                    Step::Sql(sql) => {
+                        session.execute_async(sql, QueryOptions::new()).await?;
+                    }
+                    Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn execute_ops_on_tx<'s>(
+    tx: &mut (dyn Transaction<'s> + 's),
+    dialect: Dialect,
+    ops: &[SchemaOp],
+) -> Result<(), DbError> {
+    if dialect == Dialect::Postgres && ops.iter().any(requires_non_transactional_postgres) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    let mut steps = Vec::new();
+    for op in ops {
+        steps.extend(plan(dialect, op)?);
+    }
+    if dialect == Dialect::Sqlite || dialect == Dialect::LibSql || dialect == Dialect::D1 {
+        // Reload stale schema state after other connections modified sqlite_master.
+        let _ = tx
+            .fetch_first_async(
+                "select count(*) from sqlite_master",
+                QueryOptions::new().limit(RowLimit::ONE),
+            )
+            .await?;
+    }
+    run_steps_in_tx(tx, &steps).await
+}
+
+async fn run_steps_in_tx<'s>(
+    tx: &mut (dyn Transaction<'s> + 's),
+    steps: &[Step],
+) -> Result<(), DbError> {
+    for step in steps {
+        match step {
+            Step::Sql(sql) => {
+                tx.execute_async(sql, QueryOptions::new()).await?;
+            }
+            Step::Sqlite(task) => {
+                sqlite::run_task(tx, task).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_sqlite_fk_pragma(session: &mut dyn Session) -> Result<bool, DbError> {
+    let Some(row) = session
+        .fetch_first_async(
+            "pragma foreign_keys",
+            QueryOptions::new().limit(RowLimit::ONE),
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    match row.value_at(0)? {
+        Value::I64(n) => Ok(n == 1),
+        Value::Bool(b) => Ok(b),
+        _ => Ok(false),
+    }
+}
+
+async fn run_without_fk_on_session<T, F>(session: &mut dyn Session, work: F) -> Result<T, DbError>
+where
+    F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, DbError>,
+{
+    let dialect = session
+        .dialect()
+        .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+    match dialect {
+        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+            let prev_fk = read_sqlite_fk_pragma(session).await?;
+            if prev_fk {
+                session
+                    .execute_async("pragma foreign_keys = off", QueryOptions::new())
+                    .await?;
+            }
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            let result: Result<T, DbError> = async {
+                let value = work(&mut *tx).await?;
+                if prev_fk {
+                    sqlite::check_foreign_keys(&mut *tx).await?;
+                }
+                Ok(value)
+            }
+            .await;
+
+            match result {
+                Ok(value) => {
+                    let commit_res = tx.commit_async().await;
+                    if prev_fk {
+                        let _ = session
+                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                            .await;
+                    }
+                    commit_res.map(|()| value)
+                }
+                Err(err) => {
+                    let _ = tx.rollback_async().await;
+                    if prev_fk {
+                        let _ = session
+                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+                            .await;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        Dialect::Postgres => {
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            let res: Result<T, DbError> = async {
+                tx.execute_async("set constraints all deferred", QueryOptions::new())
+                    .await?;
+                work(&mut *tx).await
+            }
+            .await;
+            match res {
+                Ok(value) => tx.commit_async().await.map(|()| value),
+                Err(err) => {
+                    let _ = tx.rollback_async().await;
+                    Err(err)
+                }
+            }
+        }
+        Dialect::MySql | Dialect::MariaDb => {
+            session
+                .execute_async("set foreign_key_checks = 0", QueryOptions::new())
+                .await?;
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            let res = work(&mut *tx).await;
+            match res {
+                Ok(value) => {
+                    let commit_res = tx.commit_async().await;
+                    let _ = session
+                        .execute_async("set foreign_key_checks = 1", QueryOptions::new())
+                        .await;
+                    commit_res.map(|()| value)
+                }
+                Err(err) => {
+                    let _ = tx.rollback_async().await;
+                    let _ = session
+                        .execute_async("set foreign_key_checks = 1", QueryOptions::new())
+                        .await;
+                    Err(err)
+                }
+            }
+        }
+        Dialect::Mssql | Dialect::ClickHouse => Err(DbError::new(ErrorKind::Unsupported)),
+    }
+}

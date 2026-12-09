@@ -35,7 +35,16 @@ pub(crate) struct Collected {
 }
 
 fn unknown() -> DbError {
-    DbError::new(ErrorKind::WriteOutcomeUnknown)
+    DbError::new(ErrorKind::WriteOutcomeUnknown).with_driver("clickhouse")
+}
+
+fn stream_error_from_klickhouse(error: &klickhouse::KlickhouseError) -> DbError {
+    match error {
+        klickhouse::KlickhouseError::ServerException { code, .. } => {
+            unknown().with_numeric_code(i64::from(*code))
+        }
+        _ => unknown(),
+    }
 }
 
 /// Drains a native event stream to `EndOfStream`, enforcing a hard row and byte limit.
@@ -198,13 +207,19 @@ where
             Some(Ok(QueryEvent::EndOfStream)) => {
                 return Collected {
                     rows: match failure {
-                        Some(kind) => Err(DbError::new(kind)),
+                        Some(kind) => Err(DbError::new(kind).with_driver("clickhouse")),
                         None => Ok(rows),
                     },
                     connection_clean: true,
                 };
             }
-            Some(Err(_)) | None => {
+            Some(Err(err)) => {
+                return Collected {
+                    rows: Err(stream_error_from_klickhouse(&err)),
+                    connection_clean: false,
+                };
+            }
+            None => {
                 return Collected {
                     rows: Err(unknown()),
                     connection_clean: false,

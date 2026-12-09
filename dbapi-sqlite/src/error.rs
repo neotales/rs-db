@@ -6,6 +6,10 @@
 use neotales_dbapi::{ConstraintKind, DbError, ErrorKind};
 use rusqlite::{Error as SqliteError, ffi::ErrorCode};
 
+fn sqlite_error(kind: ErrorKind) -> DbError {
+    DbError::new(kind).with_driver("sqlite")
+}
+
 /// Maps a rusqlite error without retaining any driver text.
 pub(crate) fn map_sqlite_error(error: &SqliteError) -> DbError {
     if let Some(sqlite) = error.sqlite_error() {
@@ -18,7 +22,7 @@ pub(crate) fn map_sqlite_error(error: &SqliteError) -> DbError {
         | SqliteError::InvalidColumnIndex(_)
         | SqliteError::InvalidColumnName(_)
         | SqliteError::InvalidColumnType(..)
-        | SqliteError::StatementChangedRows(_) => DbError::new(ErrorKind::Decode),
+        | SqliteError::StatementChangedRows(_) => sqlite_error(ErrorKind::Decode),
         SqliteError::InvalidParameterName(_)
         | SqliteError::InvalidParameterCount(..)
         | SqliteError::ExecuteReturnedResults
@@ -27,37 +31,40 @@ pub(crate) fn map_sqlite_error(error: &SqliteError) -> DbError {
         | SqliteError::ToSqlConversionFailure(_)
         | SqliteError::InvalidQuery
         | SqliteError::MultipleStatement
-        | SqliteError::SqliteSingleThreadedMode => DbError::new(ErrorKind::InvalidArgument),
-        SqliteError::QueryReturnedNoRows => DbError::new(ErrorKind::NoRows),
-        SqliteError::QueryReturnedMoreThanOneRow => DbError::new(ErrorKind::TooManyRows),
-        _ => DbError::new(ErrorKind::Connection),
+        | SqliteError::SqliteSingleThreadedMode => sqlite_error(ErrorKind::InvalidArgument),
+        SqliteError::QueryReturnedNoRows => sqlite_error(ErrorKind::NoRows),
+        SqliteError::QueryReturnedMoreThanOneRow => sqlite_error(ErrorKind::TooManyRows),
+        _ => sqlite_error(ErrorKind::Connection),
     }
 }
 
 fn map_sqlite_code(code: ErrorCode, extended_code: i32) -> DbError {
     // Every constraint failure has primary result code 19, including the extended subcodes.
-    if extended_code & 0xff == 19 {
-        return match extended_code {
+    let base = if extended_code & 0xff == 19 {
+        match extended_code {
             2067 | 1555 | 2579 => DbError::constraint(ConstraintKind::Unique),
             787 => DbError::constraint(ConstraintKind::ForeignKey),
             1299 => DbError::constraint(ConstraintKind::NotNull),
             275 => DbError::constraint(ConstraintKind::Check),
             _ => DbError::new(ErrorKind::Constraint),
-        };
-    }
-    let kind = match code {
-        ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => ErrorKind::Busy,
-        ErrorCode::OperationInterrupted => ErrorKind::Cancelled,
-        ErrorCode::ConstraintViolation => ErrorKind::Constraint,
-        ErrorCode::TooBig => ErrorKind::Overflow,
-        ErrorCode::TypeMismatch => ErrorKind::Decode,
-        ErrorCode::ApiMisuse | ErrorCode::ParameterOutOfRange => ErrorKind::InvalidArgument,
-        ErrorCode::AuthorizationForStatementDenied | ErrorCode::NoLargeFileSupport => {
-            ErrorKind::Unsupported
         }
-        _ => ErrorKind::Connection,
+    } else {
+        let kind = match code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => ErrorKind::Busy,
+            ErrorCode::OperationInterrupted => ErrorKind::Cancelled,
+            ErrorCode::ConstraintViolation => ErrorKind::Constraint,
+            ErrorCode::TooBig => ErrorKind::Overflow,
+            ErrorCode::TypeMismatch => ErrorKind::Decode,
+            ErrorCode::ApiMisuse | ErrorCode::ParameterOutOfRange => ErrorKind::InvalidArgument,
+            ErrorCode::AuthorizationForStatementDenied | ErrorCode::NoLargeFileSupport => {
+                ErrorKind::Unsupported
+            }
+            _ => ErrorKind::Connection,
+        };
+        DbError::new(kind)
     };
-    DbError::new(kind)
+    base.with_driver("sqlite")
+        .with_numeric_code(i64::from(extended_code))
 }
 
 /// Maps a dispatched statement failure conservatively for a possible write.
@@ -79,8 +86,29 @@ pub(crate) fn map_write_error(error: &SqliteError) -> DbError {
                 | ErrorKind::Overflow
         )
     {
-        DbError::new(ErrorKind::WriteOutcomeUnknown)
+        mapped.with_kind(ErrorKind::WriteOutcomeUnknown)
     } else {
         mapped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_sqlite_code;
+    use neotales_dbapi::{ConstraintKind, ErrorKind};
+    use rusqlite::ffi::ErrorCode;
+
+    #[test]
+    fn sqlite_codes_preserve_driver_and_extended_code() {
+        let busy = map_sqlite_code(ErrorCode::DatabaseBusy, 261);
+        assert_eq!(busy.kind(), ErrorKind::Busy);
+        assert_eq!(busy.driver(), Some("sqlite"));
+        assert_eq!(busy.numeric_code(), Some(261));
+
+        let unique = map_sqlite_code(ErrorCode::ConstraintViolation, 2067);
+        assert_eq!(unique.kind(), ErrorKind::Constraint);
+        assert_eq!(unique.constraint_kind(), Some(ConstraintKind::Unique));
+        assert_eq!(unique.driver(), Some("sqlite"));
+        assert_eq!(unique.numeric_code(), Some(2067));
     }
 }

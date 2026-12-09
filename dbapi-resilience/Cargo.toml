@@ -1,0 +1,29 @@
+[package]
+name = "neotales-dbapi-resilience"
+description = "Driver-aware resilience policies, circuit breakers, bulkheads, and transaction retries for neotales-dbapi"
+version = "0.0.0-alpha.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["database", "resilience", "retry", "circuit-breaker", "azure-sql"]
+categories = ["database", "asynchronous"]
+
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio", "dep:getrandom"]
+
+[dependencies]
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.2" }
+neotales-resilience.workspace = true
+neotales-retry.workspace = true
+getrandom = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

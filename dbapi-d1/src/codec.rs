@@ -5,7 +5,9 @@
 
 #[cfg(test)]
 use neotales_dbapi::RowLimit;
-use neotales_dbapi::{Capabilities, ConstraintKind, DbError, DbType, ErrorKind, Row, Value};
+use neotales_dbapi::{
+    Capabilities, ConstraintKind, DbError, DbType, DriverCode, ErrorKind, Row, Value,
+};
 use std::sync::Arc;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -19,29 +21,59 @@ pub(crate) fn d1_capabilities() -> Capabilities {
     }
 }
 
+fn d1_error(kind: ErrorKind, symbolic: Option<&str>) -> DbError {
+    let mut err = DbError::new(kind).with_driver("d1");
+    if let Some(code) = symbolic.and_then(DriverCode::from_ascii) {
+        err = err.with_code(code);
+    }
+    err
+}
+
 pub(crate) fn classify(message: Option<&str>) -> DbError {
     let Some(message) = message else {
-        return DbError::new(ErrorKind::Connection);
+        return d1_error(ErrorKind::Connection, None);
     };
     if message.contains("UNIQUE constraint failed") {
-        return DbError::constraint(ConstraintKind::Unique);
+        return DbError::constraint(ConstraintKind::Unique)
+            .with_driver("d1")
+            .with_code(
+                DriverCode::from_ascii("SQLITE_UNIQUE")
+                    .unwrap_or_else(|| DriverCode::numeric(2067)),
+            );
     }
     if message.contains("FOREIGN KEY constraint failed") {
-        return DbError::constraint(ConstraintKind::ForeignKey);
+        return DbError::constraint(ConstraintKind::ForeignKey)
+            .with_driver("d1")
+            .with_code(
+                DriverCode::from_ascii("SQLITE_FOREIGNKEY")
+                    .unwrap_or_else(|| DriverCode::numeric(787)),
+            );
     }
     if message.contains("NOT NULL constraint failed") {
-        return DbError::constraint(ConstraintKind::NotNull);
+        return DbError::constraint(ConstraintKind::NotNull)
+            .with_driver("d1")
+            .with_code(
+                DriverCode::from_ascii("SQLITE_NOTNULL")
+                    .unwrap_or_else(|| DriverCode::numeric(1299)),
+            );
     }
     if message.contains("CHECK constraint failed") {
-        return DbError::constraint(ConstraintKind::Check);
+        return DbError::constraint(ConstraintKind::Check)
+            .with_driver("d1")
+            .with_code(
+                DriverCode::from_ascii("SQLITE_CHECK").unwrap_or_else(|| DriverCode::numeric(275)),
+            );
     }
     if message.contains("database is locked") || message.contains("SQLITE_BUSY") {
-        return DbError::new(ErrorKind::Busy);
+        return d1_error(ErrorKind::Busy, Some("SQLITE_BUSY"));
     }
     if message.contains("interrupted") || message.contains("SQLITE_INTERRUPT") {
-        return DbError::new(ErrorKind::Cancelled);
+        return d1_error(ErrorKind::Cancelled, Some("SQLITE_INTERRUPT"));
     }
-    DbError::new(ErrorKind::Connection)
+    if message.contains("overloaded") || message.contains("too many requests") {
+        return d1_error(ErrorKind::Unavailable, Some("D1_OVERLOADED"));
+    }
+    d1_error(ErrorKind::Connection, None)
 }
 
 pub(crate) fn validate_result_count(expected: usize, actual: usize) -> Result<(), DbError> {
@@ -814,6 +846,16 @@ mod tests {
         assert_eq!(
             classify(Some("CHECK constraint failed: positive_age")).constraint_kind(),
             Some(ConstraintKind::Check)
+        );
+        let overloaded = classify(Some("D1_ERROR: Network connection lost / overloaded"));
+        assert_eq!(overloaded.kind(), ErrorKind::Unavailable);
+        assert_eq!(overloaded.driver(), Some("d1"));
+        assert_eq!(
+            overloaded
+                .driver_code()
+                .and_then(|c| c.as_str().map(str::to_owned))
+                .as_deref(),
+            Some("D1_OVERLOADED")
         );
     }
 }

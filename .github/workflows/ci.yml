@@ -47,7 +47,7 @@ jobs:
       - name: Format
         run: >-
           cargo fmt
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -69,7 +69,7 @@ jobs:
         # explicit opt-in in the conformance harness, not part of this surface.
         run: >-
           cargo clippy
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -96,7 +96,7 @@ jobs:
         # server; live integration tests are #[ignore]d here and run below.
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -164,7 +164,7 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           cargo doc \
-            -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire \
+            -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire \
             -p neotales-dbapi-d1 -p neotales-dbapi-sqlite \
             -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb \
             -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse \
@@ -218,7 +218,7 @@ jobs:
       - name: Test on the minimum supported Rust version
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse

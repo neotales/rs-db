@@ -48,7 +48,7 @@ jobs:
       - name: Format
         run: >-
           cargo fmt
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -65,7 +65,7 @@ jobs:
       - name: Clippy
         run: >-
           cargo clippy
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -79,7 +79,7 @@ jobs:
       - name: Test
         run: >-
           cargo test
-          -p neotales-dbapi -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
+          -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire
           -p neotales-dbapi-d1 -p neotales-dbapi-sqlite
           -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb
           -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse
@@ -130,6 +130,7 @@ jobs:
               "neotales-tokio-postgres": "tokio-postgres/Cargo.toml",
               "neotales-dbapi-macros": "dbapi-macros/Cargo.toml",
               "neotales-dbapi": "dbapi/Cargo.toml",
+              "neotales-dbapi-resilience": "dbapi-resilience/Cargo.toml",
               "neotales-dbapi-tls": "dbapi-tls/Cargo.toml",
               "neotales-migration": "migration/Cargo.toml",
               "neotales-mysql-wire": "mysql-wire/Cargo.toml",
@@ -222,6 +223,7 @@ jobs:
             neotales-tokio-postgres
             neotales-dbapi-macros
             neotales-dbapi
+            neotales-dbapi-resilience
             neotales-dbapi-tls
             neotales-migration
             neotales-mysql-wire
@@ -249,6 +251,7 @@ jobs:
               neotales-tokio-postgres) echo tokio-postgres/Cargo.toml ;;
               neotales-dbapi-macros) echo dbapi-macros/Cargo.toml ;;
               neotales-dbapi) echo dbapi/Cargo.toml ;;
+              neotales-dbapi-resilience) echo dbapi-resilience/Cargo.toml ;;
               neotales-dbapi-tls) echo dbapi-tls/Cargo.toml ;;
               neotales-migration) echo migration/Cargo.toml ;;
               neotales-mysql-wire) echo mysql-wire/Cargo.toml ;;

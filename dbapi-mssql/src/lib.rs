@@ -2851,18 +2851,37 @@ fn invalid() -> DbError {
     DbError::new(ErrorKind::InvalidArgument)
 }
 
+fn mssql_error(kind: ErrorKind) -> DbError {
+    DbError::new(kind).with_driver("mssql")
+}
+
+#[allow(clippy::match_same_arms)]
 fn classify_mssql_code(code: u32) -> DbError {
-    match code {
+    let base = match code {
         2601 | 2627 => DbError::constraint(ConstraintKind::Unique),
         515 => DbError::constraint(ConstraintKind::NotNull),
         530 | 547 | 3621 => DbError::new(ErrorKind::Constraint),
-        1205 | 1222 | 3960 => DbError::new(ErrorKind::Busy),
+        // Lock deadlock, lock timeout, snapshot update conflict, transaction isolation errors.
+        1205 | 1222 | 3960 | 3961 | 3971 => DbError::new(ErrorKind::Busy),
+        // Azure SQL & SQL Server transient, failover, throttling, and serverless wakeup codes.
+        921 | 926 | 942 | 945 | 6005 | 10928 | 10929 | 10936 | 17142 | 40197 | 40501 | 40540
+        | 40549 | 40550 | 40551 | 40552 | 40553 | 40613 | 41301 | 41302 | 41305 | 41325 | 42108
+        | 42109 | 49918 | 49919 | 49920 => DbError::new(ErrorKind::Unavailable),
+        // Server-reported transport and session drops.
+        20 | 64 | 233 | 10053 | 10054 | 10060 | 40143 | 40627 => {
+            DbError::new(ErrorKind::Connection)
+        }
         8645 => DbError::new(ErrorKind::Timeout),
-        102 | 105 | 156 | 207 | 208 | 229 | 245 | 2812 | 4104 | 8114 | 8152 => {
+        // Authentication, authorization, missing login/database, and Azure SQL firewall rules.
+        229 | 262 | 297 | 916 | 4060 | 15151 | 18452 | 18456 | 18470 | 18487 | 18488 | 40532
+        | 40615 => DbError::new(ErrorKind::Authentication),
+        102 | 105 | 156 | 207 | 208 | 245 | 2812 | 4104 | 8114 | 8152 => {
             DbError::new(ErrorKind::InvalidArgument)
         }
-        _ => DbError::new(ErrorKind::Connection),
-    }
+        // User-raised errors (`THROW`/`RAISERROR` >= 50000) and non-transient server errors.
+        _ => DbError::new(ErrorKind::Server),
+    };
+    base.with_driver("mssql").with_numeric_code(i64::from(code))
 }
 
 fn map_error(error: tiberius::error::Error) -> DbError {
@@ -2871,14 +2890,14 @@ fn map_error(error: tiberius::error::Error) -> DbError {
         tiberius::error::Error::Io {
             kind: std::io::ErrorKind::TimedOut,
             ..
-        } => DbError::new(ErrorKind::Timeout),
+        } => mssql_error(ErrorKind::Timeout),
         tiberius::error::Error::Conversion(_)
         | tiberius::error::Error::Utf8
         | tiberius::error::Error::Utf16
         | tiberius::error::Error::ParseInt(_)
-        | tiberius::error::Error::Encoding(_) => DbError::new(ErrorKind::Decode),
-        tiberius::error::Error::BulkInput(_) => DbError::new(ErrorKind::InvalidArgument),
-        _ => DbError::new(ErrorKind::Connection),
+        | tiberius::error::Error::Encoding(_) => mssql_error(ErrorKind::Decode),
+        tiberius::error::Error::BulkInput(_) => mssql_error(ErrorKind::InvalidArgument),
+        _ => mssql_error(ErrorKind::Connection),
     }
 }
 
@@ -2886,7 +2905,7 @@ fn map_write_error(error: tiberius::error::Error) -> DbError {
     let mapped = map_error(error);
     match mapped.kind() {
         ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
-            DbError::new(ErrorKind::WriteOutcomeUnknown)
+            mapped.with_kind(ErrorKind::WriteOutcomeUnknown)
         }
         _ => mapped,
     }
@@ -2949,8 +2968,26 @@ mod tests {
             Some(ConstraintKind::NotNull)
         );
         assert_eq!(classify_mssql_code(1205).kind(), ErrorKind::Busy);
+        assert_eq!(classify_mssql_code(1205).driver(), Some("mssql"));
+        assert_eq!(classify_mssql_code(1205).numeric_code(), Some(1205));
         assert_eq!(classify_mssql_code(102).kind(), ErrorKind::InvalidArgument);
-        assert_eq!(classify_mssql_code(18456).kind(), ErrorKind::Connection);
+        assert_eq!(classify_mssql_code(18456).kind(), ErrorKind::Authentication);
+        assert_eq!(classify_mssql_code(40615).kind(), ErrorKind::Authentication);
+        assert_eq!(classify_mssql_code(40613).kind(), ErrorKind::Unavailable);
+        assert_eq!(classify_mssql_code(40613).numeric_code(), Some(40613));
+        assert_eq!(classify_mssql_code(40197).kind(), ErrorKind::Unavailable);
+        assert_eq!(classify_mssql_code(10928).kind(), ErrorKind::Unavailable);
+        assert_eq!(classify_mssql_code(50001).kind(), ErrorKind::Server);
+        assert_eq!(classify_mssql_code(40143).kind(), ErrorKind::Connection);
+        // Unknown pre-execution Azure availability errors keep Unavailable under write mapping.
+        let write_unavail = classify_mssql_code(40613);
+        assert_eq!(write_unavail.kind(), ErrorKind::Unavailable);
+        assert_eq!(
+            write_unavail
+                .with_kind(ErrorKind::WriteOutcomeUnknown)
+                .numeric_code(),
+            Some(40613)
+        );
         assert_eq!(format_tds_date(0).unwrap(), "1970-01-01");
         assert_eq!(format_tds_date(-YEAR_1_TO_UNIX_DAYS).unwrap(), "0001-01-01");
         assert_eq!(

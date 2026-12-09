@@ -1,7 +1,7 @@
 //! Typed operations on the same exclusive quiet connection. No SQL rewriting.
 use futures_util::TryStreamExt as _;
 use neotales_dbapi::{
-    ConstraintKind, DbError, DbType, ErrorKind, Parameter, Row, RowLimit, Value,
+    ConstraintKind, DbError, DbType, ErrorKind, Parameter, Row, RowLimit, SqlState, Value,
     collect::BoundedRowCollector,
     wire::{
         MAX_NUMERIC_CHARS, PG_EPOCH_UNIX_DAYS, decode_pg_numeric_binary_bounded, format_unix_date,
@@ -14,28 +14,55 @@ use super::{DecodePolicy, Error, Lease, ToSql, TransactionState, operation_error
 use std::{future::Future, sync::Arc, time::Duration};
 
 pub(super) fn error(kind: ErrorKind) -> DbError {
-    DbError::new(kind)
+    DbError::new(kind).with_driver("postgres")
 }
 
-pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
-    if operation_error(cause) == Error::OutcomeUnknown {
-        return error(if dispatched {
-            ErrorKind::WriteOutcomeUnknown
-        } else {
-            ErrorKind::Connection
-        });
-    }
-    match cause.code().map(pg::error::SqlState::code) {
+pub(super) fn classify_sqlstate(code: Option<&str>, dispatched: bool) -> DbError {
+    let parsed_state = code.and_then(SqlState::from_ascii);
+    let mut err = match code {
         Some("23505") => DbError::constraint(ConstraintKind::Unique),
         Some("23503") => DbError::constraint(ConstraintKind::ForeignKey),
         Some("23502") => DbError::constraint(ConstraintKind::NotNull),
         Some("23514") => DbError::constraint(ConstraintKind::Check),
-        Some(code) if code.starts_with("23") => error(ErrorKind::Constraint),
-        Some("22003") => error(ErrorKind::Overflow),
-        Some("55P03" | "40P01" | "40001") => error(ErrorKind::Busy),
-        Some("57014") => error(ErrorKind::Cancelled),
-        _ => error(ErrorKind::Decode),
+        Some(c) if c.starts_with("23") => DbError::new(ErrorKind::Constraint),
+        Some("22003") => DbError::new(ErrorKind::Overflow),
+        Some("55P03" | "40P01" | "40001") => DbError::new(ErrorKind::Busy),
+        Some("57P01" | "57P02" | "57P03" | "53000" | "53100" | "53200" | "53300" | "53400") => {
+            DbError::new(ErrorKind::Unavailable)
+        }
+        Some("57014") => DbError::new(ErrorKind::Cancelled),
+        Some(c) if c.starts_with("08") => DbError::new(if dispatched {
+            ErrorKind::WriteOutcomeUnknown
+        } else {
+            ErrorKind::Connection
+        }),
+        Some("42501") => DbError::new(ErrorKind::Authentication),
+        Some(c) if c.starts_with("28") => DbError::new(ErrorKind::Authentication),
+        Some(c) if c.starts_with("42") => DbError::new(ErrorKind::InvalidArgument),
+        Some(c) if c.starts_with("P0") || c.starts_with("XX") => DbError::new(ErrorKind::Server),
+        _ => DbError::new(ErrorKind::Decode),
     }
+    .with_driver("postgres");
+    if let Some(state) = parsed_state {
+        err = err.with_sqlstate(state);
+    }
+    err
+}
+
+pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
+    let raw_code = cause.code().map(pg::error::SqlState::code);
+    if operation_error(cause) == Error::OutcomeUnknown {
+        let mut err = error(if dispatched {
+            ErrorKind::WriteOutcomeUnknown
+        } else {
+            ErrorKind::Connection
+        });
+        if let Some(state) = raw_code.and_then(SqlState::from_ascii) {
+            err = err.with_sqlstate(state);
+        }
+        return err;
+    }
+    classify_sqlstate(raw_code, dispatched)
 }
 
 fn parameter_type(parameter: &Parameter) -> Type {
@@ -1182,5 +1209,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sqlstate_classification_preserves_driver_and_state() {
+        use super::{SqlState, classify_sqlstate};
+        let admin = classify_sqlstate(Some("57P01"), false);
+        assert_eq!(admin.kind(), ErrorKind::Unavailable);
+        assert_eq!(admin.driver(), Some("postgres"));
+        assert_eq!(admin.sqlstate(), SqlState::from_ascii("57P01"));
+
+        let deadlock = classify_sqlstate(Some("40P01"), true);
+        assert_eq!(deadlock.kind(), ErrorKind::Busy);
+        assert_eq!(
+            deadlock
+                .sqlstate()
+                .map(|s| s.as_str().to_owned())
+                .as_deref(),
+            Some("40P01")
+        );
+
+        let auth = classify_sqlstate(Some("28P01"), false);
+        assert_eq!(auth.kind(), ErrorKind::Authentication);
+
+        let conn_dispatched = classify_sqlstate(Some("08006"), true);
+        assert_eq!(conn_dispatched.kind(), ErrorKind::WriteOutcomeUnknown);
+        assert_eq!(conn_dispatched.sqlstate(), SqlState::from_ascii("08006"));
     }
 }

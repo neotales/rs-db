@@ -162,37 +162,40 @@ fn is_loopback(host: &Host<&str>) -> bool {
     }
 }
 
-fn invalid() -> DbError {
-    DbError::new(ErrorKind::InvalidArgument)
+fn libsql_error(kind: ErrorKind) -> DbError {
+    DbError::new(kind).with_driver("libsql")
 }
 
-fn overflow() -> DbError {
-    DbError::new(ErrorKind::Overflow)
+fn invalid() -> DbError {
+    libsql_error(ErrorKind::InvalidArgument)
 }
 
 fn connection_error() -> DbError {
-    DbError::new(ErrorKind::Connection)
+    libsql_error(ErrorKind::Connection)
 }
 
 fn map_code(code: i32) -> DbError {
-    if code & 0xff == 19 {
-        return match code {
+    let base = if code & 0xff == 19 {
+        match code {
             2067 | 1555 | 2579 => DbError::constraint(ConstraintKind::Unique),
             787 => DbError::constraint(ConstraintKind::ForeignKey),
             1299 => DbError::constraint(ConstraintKind::NotNull),
             275 => DbError::constraint(ConstraintKind::Check),
             _ => DbError::new(ErrorKind::Constraint),
-        };
-    }
-    match code & 0xff {
-        1 | 21 | 25 => invalid(),
-        3 | 8 => DbError::new(ErrorKind::Unsupported),
-        5 | 6 => DbError::new(ErrorKind::Busy),
-        9 => DbError::new(ErrorKind::Cancelled),
-        18 => overflow(),
-        20 => DbError::new(ErrorKind::Decode),
-        _ => connection_error(),
-    }
+        }
+    } else {
+        match code & 0xff {
+            1 | 21 | 25 => DbError::new(ErrorKind::InvalidArgument),
+            3 | 8 => DbError::new(ErrorKind::Unsupported),
+            5 | 6 => DbError::new(ErrorKind::Busy),
+            9 => DbError::new(ErrorKind::Cancelled),
+            18 => DbError::new(ErrorKind::Overflow),
+            20 => DbError::new(ErrorKind::Decode),
+            _ => DbError::new(ErrorKind::Connection),
+        }
+    };
+    base.with_driver("libsql")
+        .with_numeric_code(i64::from(code))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -204,9 +207,9 @@ fn map_error(error: libsql::Error) -> DbError {
         | Error::Sqlite3SyntaxError(_, _, _)
         | Error::Sqlite3ParserError(_)
         | Error::TransactionalBatchError(_)
-        | Error::ToSqlConversionFailure(_) => invalid(),
+        | Error::ToSqlConversionFailure(_) => libsql_error(ErrorKind::InvalidArgument),
         Error::Sqlite3UnsupportedStatement | Error::ReservedBytesNotSupported => {
-            DbError::new(ErrorKind::Unsupported)
+            libsql_error(ErrorKind::Unsupported)
         }
         Error::NullValue
         | Error::QueryReturnedNoRows
@@ -215,8 +218,14 @@ fn map_error(error: libsql::Error) -> DbError {
         | Error::ColumnNotFound(_)
         | Error::InvalidColumnIndex
         | Error::InvalidColumnType
-        | Error::InvalidBlobSize(_) => DbError::new(ErrorKind::Decode),
-        Error::WalConflict => DbError::new(ErrorKind::Busy),
+        | Error::InvalidBlobSize(_) => libsql_error(ErrorKind::Decode),
+        Error::WalConflict => {
+            let mut err = libsql_error(ErrorKind::Busy);
+            if let Some(code) = neotales_dbapi::DriverCode::from_ascii("WAL_CONFLICT") {
+                err = err.with_code(code);
+            }
+            err
+        }
         _ => connection_error(),
     }
 }
@@ -225,7 +234,7 @@ fn map_write_error(error: libsql::Error) -> DbError {
     let mapped = map_error(error);
     match mapped.kind() {
         ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
-            DbError::new(ErrorKind::WriteOutcomeUnknown)
+            mapped.with_kind(ErrorKind::WriteOutcomeUnknown)
         }
         _ => mapped,
     }

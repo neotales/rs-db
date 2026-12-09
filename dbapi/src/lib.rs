@@ -82,6 +82,7 @@ pub mod paging;
 #[cfg(all(feature = "pool", not(target_arch = "wasm32")))]
 pub mod pool;
 pub mod query;
+pub mod schema;
 pub mod sync;
 pub mod types;
 pub mod wire;
@@ -1613,6 +1614,14 @@ pub enum ErrorKind {
     Cancelled,
     /// Requested capability is unavailable.
     Unsupported,
+    /// Service, database, replica, or resource pool is temporarily unavailable, resuming,
+    /// failing over, or throttled prior to committing work.
+    Unavailable,
+    /// Authentication, authorization, or server firewall rejection.
+    Authentication,
+    /// Definitive non-transient server execution error (such as a raised server exception) not
+    /// classified as an invalid argument or constraint violation.
+    Server,
     /// A blocking adapter was called from the worker thread that would have to service it.
     ///
     /// The adapter refuses to wait on itself; a caller on its own worker thread must not block.
@@ -1641,12 +1650,211 @@ pub enum ErrorKind {
     /// Supplied value has an incompatible type.
     WrongType,
 }
-/// Sanitized database error with a stable category and no source payload.
+
+/// Sanitized five-character SQLSTATE code (for example, `"40001"` or `"57P01"`).
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct SqlState([u8; 5]);
+
+impl SqlState {
+    /// Parses a five-byte ASCII alphanumeric SQLSTATE code.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 5]) -> Option<Self> {
+        let mut i = 0;
+        while i < 5 {
+            if !bytes[i].is_ascii_alphanumeric() {
+                return None;
+            }
+            i += 1;
+        }
+        Some(Self(bytes))
+    }
+
+    /// Parses a five-character ASCII alphanumeric SQLSTATE string.
+    #[must_use]
+    pub const fn from_ascii(value: &str) -> Option<Self> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 5 {
+            return None;
+        }
+        Self::from_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]])
+    }
+
+    /// Returns the five-character SQLSTATE string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    /// Returns the two-character SQLSTATE class prefix (for example, `"08"` or `"23"`).
+    #[must_use]
+    pub fn class(&self) -> &str {
+        std::str::from_utf8(&self.0[..2]).unwrap_or("")
+    }
+
+    /// Returns the raw five-byte ASCII representation.
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 5] {
+        self.0
+    }
+}
+
+impl fmt::Display for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SqlState({:?})", self.as_str())
+    }
+}
+
+impl core::str::FromStr for SqlState {
+    type Err = DbError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_ascii(s).ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))
+    }
+}
+
+/// Sanitized short ASCII symbolic driver error code (up to 24 characters).
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct DriverTextCode {
+    bytes: [u8; 24],
+    len: u8,
+}
+
+impl DriverTextCode {
+    /// Parses a non-empty ASCII symbolic code (`A-Z`, `a-z`, `0-9`, `_`, `-`, `.`) up to 24 bytes.
+    #[must_use]
+    pub const fn from_ascii(value: &str) -> Option<Self> {
+        let src = value.as_bytes();
+        if src.is_empty() || src.len() > 24 {
+            return None;
+        }
+        let mut bytes = [0u8; 24];
+        let mut i = 0;
+        while i < src.len() {
+            let b = src[i];
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                return None;
+            }
+            bytes[i] = b;
+            i += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let len = src.len() as u8;
+        Some(Self { bytes, len })
+    }
+
+    /// Returns the sanitized symbolic code string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl fmt::Display for DriverTextCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for DriverTextCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DriverTextCode({:?})", self.as_str())
+    }
+}
+
+/// Sanitized driver-specific error code (numeric or short ASCII identifier) with no free-form text.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub enum DriverCode {
+    /// Numeric database error code (for example, `40613` on Azure SQL or `1205` deadlock).
+    Numeric(i64),
+    /// Short sanitized ASCII symbolic code (for example, `"WAL_CONFLICT"` or `"SQLITE_BUSY"`).
+    Text(DriverTextCode),
+}
+
+impl DriverCode {
+    /// Constructs a numeric driver error code.
+    #[must_use]
+    pub const fn numeric(code: i64) -> Self {
+        Self::Numeric(code)
+    }
+
+    /// Parses a sanitized symbolic ASCII driver code (`<= 24` bytes of `[A-Za-z0-9_.-]`).
+    #[must_use]
+    pub const fn from_ascii(code: &str) -> Option<Self> {
+        match DriverTextCode::from_ascii(code) {
+            Some(text) => Some(Self::Text(text)),
+            None => None,
+        }
+    }
+
+    /// Returns the numeric code if this is [`DriverCode::Numeric`].
+    #[must_use]
+    pub const fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Numeric(code) => Some(code),
+            Self::Text(_) => None,
+        }
+    }
+
+    /// Returns the symbolic ASCII code if this is [`DriverCode::Text`].
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Numeric(_) => None,
+            Self::Text(text) => Some(text.as_str()),
+        }
+    }
+
+    /// Reports whether this code is [`DriverCode::Numeric`] equal to `expected`.
+    #[must_use]
+    pub const fn matches_i64(self, expected: i64) -> bool {
+        matches!(self, Self::Numeric(code) if code == expected)
+    }
+
+    /// Reports whether this code is [`DriverCode::Text`] equal to `expected`.
+    ///
+    /// Numeric codes return `false`; match those with [`Self::as_i64`] or [`Self::matches_i64`].
+    #[must_use]
+    pub fn matches_str(&self, expected: &str) -> bool {
+        match self {
+            Self::Numeric(_) => false,
+            Self::Text(text) => text.as_str() == expected,
+        }
+    }
+}
+
+impl fmt::Display for DriverCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Numeric(code) => write!(f, "{code}"),
+            Self::Text(text) => f.write_str(text.as_str()),
+        }
+    }
+}
+
+impl fmt::Debug for DriverCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Numeric(code) => write!(f, "DriverCode::Numeric({code})"),
+            Self::Text(text) => write!(f, "DriverCode::Text({:?})", text.as_str()),
+        }
+    }
+}
+
+/// Sanitized database error with a stable category, optional safe driver metadata, and no message payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DbError {
     kind: ErrorKind,
     reason: Option<InvalidArgumentReason>,
     constraint: Option<ConstraintKind>,
+    driver: Option<&'static str>,
+    code: Option<DriverCode>,
+    sqlstate: Option<SqlState>,
 }
 /// Static, safe explanation for [`ErrorKind::Constraint`] failures without driver text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1700,6 +1908,9 @@ impl DbError {
             kind,
             reason: None,
             constraint: None,
+            driver: None,
+            code: None,
+            sqlstate: None,
         }
     }
     /// Creates an invalid-argument error with a static, non-sensitive reason.
@@ -1709,6 +1920,9 @@ impl DbError {
             kind: ErrorKind::InvalidArgument,
             reason: Some(reason),
             constraint: None,
+            driver: None,
+            code: None,
+            sqlstate: None,
         }
     }
     /// Creates a [`ErrorKind::Constraint`] error classified with a safe static [`ConstraintKind`].
@@ -1718,7 +1932,57 @@ impl DbError {
             kind: ErrorKind::Constraint,
             reason: None,
             constraint: Some(constraint),
+            driver: None,
+            code: None,
+            sqlstate: None,
         }
+    }
+    /// Replaces the error category while preserving driver identifier, numeric/symbolic code, and SQLSTATE.
+    ///
+    /// Clears `reason` when changing away from [`ErrorKind::InvalidArgument`] and clears
+    /// `constraint_kind` when changing away from [`ErrorKind::Constraint`].
+    #[must_use]
+    pub const fn with_kind(mut self, kind: ErrorKind) -> Self {
+        self.kind = kind;
+        if !matches!(kind, ErrorKind::InvalidArgument) {
+            self.reason = None;
+        }
+        if !matches!(kind, ErrorKind::Constraint) {
+            self.constraint = None;
+        }
+        self
+    }
+    /// Attaches a canonical lowercase driver identifier string (for example, `"mssql"` or `"postgres"`).
+    #[must_use]
+    pub const fn with_driver(mut self, driver: &'static str) -> Self {
+        self.driver = if driver.is_empty() {
+            None
+        } else {
+            Some(driver)
+        };
+        self
+    }
+    /// Attaches a driver identifier matching [`Dialect::as_str`].
+    #[must_use]
+    pub const fn with_dialect(self, dialect: Dialect) -> Self {
+        self.with_driver(dialect.as_str())
+    }
+    /// Attaches a sanitized driver code.
+    #[must_use]
+    pub const fn with_code(mut self, code: DriverCode) -> Self {
+        self.code = Some(code);
+        self
+    }
+    /// Attaches a numeric driver code.
+    #[must_use]
+    pub const fn with_numeric_code(self, code: i64) -> Self {
+        self.with_code(DriverCode::numeric(code))
+    }
+    /// Attaches a sanitized five-character SQLSTATE code.
+    #[must_use]
+    pub const fn with_sqlstate(mut self, sqlstate: SqlState) -> Self {
+        self.sqlstate = Some(sqlstate);
+        self
     }
     /// Returns the safe static invalid-argument reason, if present.
     #[must_use]
@@ -1735,16 +1999,65 @@ impl DbError {
     pub const fn kind(self) -> ErrorKind {
         self.kind
     }
+    /// Returns the driver kind string if recorded (for example, `"mssql"`, `"postgres"`, `"sqlite"`).
+    #[must_use]
+    pub const fn driver(self) -> Option<&'static str> {
+        self.driver
+    }
+    /// Returns the sanitized driver error code if recorded.
+    #[must_use]
+    pub const fn driver_code(self) -> Option<DriverCode> {
+        self.code
+    }
+    /// Returns the numeric driver code if recorded as [`DriverCode::Numeric`].
+    #[must_use]
+    pub const fn numeric_code(self) -> Option<i64> {
+        match self.code {
+            Some(code) => code.as_i64(),
+            None => None,
+        }
+    }
+    /// Returns the five-character SQLSTATE code if recorded.
+    #[must_use]
+    pub const fn sqlstate(self) -> Option<SqlState> {
+        self.sqlstate
+    }
+    /// Reports whether the error leaves write or commit outcome indeterminate.
+    #[must_use]
+    pub const fn is_outcome_unknown(self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::WriteOutcomeUnknown | ErrorKind::CommitOutcomeUnknown
+        )
+    }
+    /// Reports whether the generic error category suggests a transient or contention failure.
+    #[must_use]
+    pub const fn is_transient_hint(self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Busy | ErrorKind::Unavailable | ErrorKind::Connection
+        )
+    }
 }
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.reason, self.constraint) {
-            (Some(reason), _) => write!(f, "invalid database argument ({reason:?})"),
+            (Some(reason), _) => write!(f, "invalid database argument ({reason:?}")?,
             (_, Some(constraint)) => {
-                write!(f, "database constraint failed ({constraint:?})")
+                write!(f, "database constraint failed ({constraint:?}")?;
             }
-            (None, None) => write!(f, "database operation failed ({:?})", self.kind),
+            (None, None) => write!(f, "database operation failed ({:?}", self.kind)?,
         }
+        if let Some(driver) = self.driver {
+            write!(f, ", driver={driver}")?;
+        }
+        if let Some(code) = self.code {
+            write!(f, ", code={code}")?;
+        }
+        if let Some(sqlstate) = self.sqlstate {
+            write!(f, ", sqlstate={sqlstate}")?;
+        }
+        f.write_str(")")
     }
 }
 impl Error for DbError {}
@@ -2388,6 +2701,10 @@ pub trait Pool: Send + Sync {
     fn dialect(&self) -> Option<Dialect> {
         None
     }
+    /// Returns the canonical lowercase driver kind string (defaulting to [`Dialect::as_str`]).
+    fn driver_name(&self) -> Option<&'static str> {
+        self.dialect().map(Dialect::as_str)
+    }
     /// Closes the pool and rejects new acquisitions. Idempotent.
     fn close(&self) {}
     /// Waits for outstanding background connection cleanup/reset tasks to settle.
@@ -2595,6 +2912,10 @@ pub trait Session: Send {
     fn dialect(&self) -> Option<Dialect> {
         None
     }
+    /// Returns the canonical lowercase driver kind string (defaulting to [`Dialect::as_str`]).
+    fn driver_name(&self) -> Option<&'static str> {
+        self.dialect().map(Dialect::as_str)
+    }
     /// Defaults inherited by operations on this session.
     fn defaults(&self) -> PoolDefaults {
         PoolDefaults::default()
@@ -2726,6 +3047,10 @@ pub trait Transaction<'session>: Send {
     /// Returns the provider's SQL dialect, if known.
     fn dialect(&self) -> Option<Dialect> {
         None
+    }
+    /// Returns the canonical lowercase driver kind string (defaulting to [`Dialect::as_str`]).
+    fn driver_name(&self) -> Option<&'static str> {
+        self.dialect().map(Dialect::as_str)
     }
     /// Defaults inherited by operations on this transaction.
     fn defaults(&self) -> PoolDefaults {
@@ -3133,6 +3458,11 @@ pub trait PoolQueryExt: Pool + Sized {
         query::DeleteBuilder::new(query::fluent::QueryTarget::Pool(self), table)
     }
 
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    fn schema(&self) -> schema::Schema<'_, 'static> {
+        schema::Schema::new(query::fluent::QueryTarget::Pool(self))
+    }
+
     /// Acquires a session and runs an async closure inside a transaction, committing on `Ok` and
     /// rolling back on `Err`.
     fn transaction<F, T>(
@@ -3182,6 +3512,11 @@ impl dyn Pool + '_ {
         table: impl query::IntoTableRef,
     ) -> query::DeleteBuilder<'_, 'static> {
         query::DeleteBuilder::new(query::fluent::QueryTarget::Pool(self), table)
+    }
+
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    pub fn schema(&self) -> schema::Schema<'_, 'static> {
+        schema::Schema::new(query::fluent::QueryTarget::Pool(self))
     }
 
     /// Acquires a session and runs an async closure inside a transaction, committing on `Ok` and
@@ -3356,6 +3691,11 @@ pub trait SessionQueryExt: Session + Sized {
         query::DeleteBuilder::new(query::fluent::QueryTarget::Session(self), table)
     }
 
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    fn schema(&mut self) -> schema::Schema<'_, 'static> {
+        schema::Schema::new(query::fluent::QueryTarget::Session(self))
+    }
+
     /// Runs an async closure inside a transaction on this session, committing on `Ok` and rolling
     /// back on `Err`.
     fn transaction<F, T>(
@@ -3402,6 +3742,11 @@ impl dyn Session + '_ {
         table: impl query::IntoTableRef,
     ) -> query::DeleteBuilder<'_, 'static> {
         query::DeleteBuilder::new(query::fluent::QueryTarget::Session(self), table)
+    }
+
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    pub fn schema(&mut self) -> schema::Schema<'_, 'static> {
+        schema::Schema::new(query::fluent::QueryTarget::Session(self))
     }
 
     /// Runs an async closure inside a transaction on this trait-object session, committing on `Ok`
@@ -3573,6 +3918,11 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
         query::DeleteBuilder::new(query::fluent::QueryTarget::Tx(self), table)
     }
 
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    fn schema(&mut self) -> schema::Schema<'_, 'session> {
+        schema::Schema::new(query::fluent::QueryTarget::Tx(self))
+    }
+
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
     /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
@@ -3629,6 +3979,11 @@ impl<'session> dyn Transaction<'session> + 'session {
         table: impl query::IntoTableRef,
     ) -> query::DeleteBuilder<'_, 'session> {
         query::DeleteBuilder::new(query::fluent::QueryTarget::Tx(self), table)
+    }
+
+    /// Returns a [`schema::Schema`] handle for creating, altering, dropping, and inspecting tables.
+    pub fn schema(&mut self) -> schema::Schema<'_, 'session> {
+        schema::Schema::new(query::fluent::QueryTarget::Tx(self))
     }
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
@@ -3803,6 +4158,10 @@ impl Pool for PolicyPool {
 
     fn dialect(&self) -> Option<Dialect> {
         self.inner.dialect()
+    }
+
+    fn driver_name(&self) -> Option<&'static str> {
+        self.inner.driver_name()
     }
 
     fn close(&self) {
@@ -4000,8 +4359,10 @@ fn retry_allowed(
 ) -> bool {
     !cancellation.is_cancelled()
         && !deadline.is_expired()
-        && (matches!(error.kind(), ErrorKind::Busy | ErrorKind::Connection)
-            || (retry_timeouts && error.kind() == ErrorKind::Timeout))
+        && (matches!(
+            error.kind(),
+            ErrorKind::Busy | ErrorKind::Unavailable | ErrorKind::Connection
+        ) || (retry_timeouts && error.kind() == ErrorKind::Timeout))
 }
 
 fn retry_result<T>(outcome: RetryOutcome<T, DbError>) -> Result<T, DbError> {
@@ -4812,7 +5173,7 @@ fn execute_observed<'a, S: StatementExecutor + ?Sized>(
 fn normalize_write_outcome(error: DbError) -> DbError {
     match error.kind() {
         ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled => {
-            DbError::new(ErrorKind::WriteOutcomeUnknown)
+            error.with_kind(ErrorKind::WriteOutcomeUnknown)
         }
         _ => error,
     }
@@ -4889,4 +5250,154 @@ fn fetch_observed<'a, S: StatementExecutor + ?Sized>(
         observation.finish(result.as_ref().map(|_| ()).map_err(|error| *error));
         result.map(BufferedReader::from_sets)
     })
+}
+
+#[cfg(test)]
+mod error_metadata_tests {
+    use super::{
+        Cancellation, ConstraintKind, DbError, Dialect, DriverCode, ErrorKind,
+        InvalidArgumentReason, RetryDeadline, RetryWait, SqlState, normalize_write_outcome,
+        retry_allowed,
+    };
+
+    #[test]
+    fn sqlstate_validation_and_accessors() {
+        let state = SqlState::from_ascii("57P01").expect("valid sqlstate");
+        assert_eq!(state.as_str(), "57P01");
+        assert_eq!(state.class(), "57");
+        assert_eq!(state.bytes(), *b"57P01");
+        assert_eq!(state.to_string(), "57P01");
+        assert_eq!(
+            "40001".parse::<SqlState>().ok(),
+            SqlState::from_ascii("40001")
+        );
+
+        for invalid in ["", "4000", "400010", "40 01", "40-01", "40P0!"] {
+            assert_eq!(SqlState::from_ascii(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn driver_code_validation_rejects_freeform_text() {
+        let numeric = DriverCode::numeric(40613);
+        assert_eq!(numeric.as_i64(), Some(40613));
+        assert_eq!(numeric.as_str(), None);
+        assert!(numeric.matches_i64(40613));
+        assert!(!numeric.matches_str("40613"));
+        assert_eq!(numeric.to_string(), "40613");
+
+        let symbolic = DriverCode::from_ascii("SQLITE_BUSY").expect("valid code");
+        assert_eq!(symbolic.as_i64(), None);
+        assert_eq!(symbolic.as_str(), Some("SQLITE_BUSY"));
+        assert!(symbolic.matches_str("SQLITE_BUSY"));
+        assert_eq!(symbolic.to_string(), "SQLITE_BUSY");
+
+        assert!(DriverCode::from_ascii("tx.aborted-1_2").is_some());
+        for invalid in [
+            "",
+            "contains space",
+            "user=secret:detail",
+            "way_too_long_driver_code_25",
+        ] {
+            assert_eq!(DriverCode::from_ascii(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn db_error_metadata_preserves_through_kind_transitions() {
+        let sqlstate = SqlState::from_ascii("40001").expect("sqlstate");
+        let base = DbError::new(ErrorKind::Connection)
+            .with_dialect(Dialect::Postgres)
+            .with_numeric_code(1205)
+            .with_sqlstate(sqlstate);
+        assert_eq!(base.driver(), Some("postgres"));
+        assert_eq!(base.numeric_code(), Some(1205));
+        assert_eq!(base.sqlstate(), Some(sqlstate));
+        assert!(!base.is_outcome_unknown());
+        assert!(base.is_transient_hint());
+        assert_eq!(
+            base.to_string(),
+            "database operation failed (Connection, driver=postgres, code=1205, sqlstate=40001)"
+        );
+
+        let unknown = normalize_write_outcome(base);
+        assert_eq!(unknown.kind(), ErrorKind::WriteOutcomeUnknown);
+        assert!(unknown.is_outcome_unknown());
+        assert!(!unknown.is_transient_hint());
+        assert_eq!(unknown.driver(), Some("postgres"));
+        assert_eq!(unknown.numeric_code(), Some(1205));
+        assert_eq!(unknown.sqlstate(), Some(sqlstate));
+
+        let constraint = DbError::constraint(ConstraintKind::Unique)
+            .with_driver("mssql")
+            .with_numeric_code(2627);
+        assert_eq!(constraint.constraint_kind(), Some(ConstraintKind::Unique));
+        let converted = constraint.with_kind(ErrorKind::Server);
+        assert_eq!(converted.constraint_kind(), None);
+        assert_eq!(converted.driver(), Some("mssql"));
+        assert_eq!(converted.numeric_code(), Some(2627));
+
+        let invalid = DbError::invalid(InvalidArgumentReason::InvalidIdentifier);
+        assert_eq!(
+            invalid.reason(),
+            Some(InvalidArgumentReason::InvalidIdentifier)
+        );
+        assert_eq!(invalid.with_kind(ErrorKind::Server).reason(), None);
+    }
+
+    #[test]
+    fn retry_allowed_accepts_unavailable_and_rejects_auth_or_server() {
+        let cancellation = Cancellation::new();
+        let pending: RetryWait = Box::pin(std::future::pending());
+        let deadline = RetryDeadline::new(pending);
+
+        assert!(retry_allowed(
+            DbError::new(ErrorKind::Unavailable),
+            false,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(retry_allowed(
+            DbError::new(ErrorKind::Busy),
+            false,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(retry_allowed(
+            DbError::new(ErrorKind::Connection),
+            false,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(!retry_allowed(
+            DbError::new(ErrorKind::Timeout),
+            false,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(retry_allowed(
+            DbError::new(ErrorKind::Timeout),
+            true,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(!retry_allowed(
+            DbError::new(ErrorKind::Authentication),
+            true,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(!retry_allowed(
+            DbError::new(ErrorKind::Server),
+            true,
+            &cancellation,
+            &deadline,
+        ));
+        assert!(!retry_allowed(
+            DbError::new(ErrorKind::WriteOutcomeUnknown),
+            true,
+            &cancellation,
+            &deadline,
+        ));
+    }
 }

@@ -28,6 +28,7 @@ case "$group" in
   dbapi)
     packages=(
       neotales-dbapi
+      neotales-dbapi-resilience
       neotales-dbapi-macros
       neotales-dbapi-tls
       neotales-mysql-wire
@@ -57,6 +58,7 @@ case "$group" in
   all)
     packages=(
       neotales-dbapi
+      neotales-dbapi-resilience
       neotales-dbapi-macros
       neotales-dbapi-tls
       neotales-mysql-wire

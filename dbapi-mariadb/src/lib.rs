@@ -157,8 +157,17 @@ impl MariaDbPoolProvider {
     /// # Errors
     /// Returns `Timeout` when the acquisition budget elapses, a sanitized `Connection` error,
     /// or `Unsupported` when the session's character sets or SQL mode are unsafe to scan.
+    /// Acquires one exclusive MariaDB session.
+    ///
+    /// # Errors
+    /// Returns `Timeout` when the acquisition budget elapses, a sanitized `Connection` error,
+    /// or `Unsupported` when the session's character sets or SQL mode are unsafe to scan.
     pub async fn acquire_mariadb_session(&self) -> Result<MariaDbSession, DbError> {
-        Ok(MariaDbSession(self.inner.acquire_mysql_session().await?))
+        self.inner
+            .acquire_mysql_session()
+            .await
+            .map(MariaDbSession)
+            .map_err(tag_mariadb)
     }
 
     /// Acquires one exclusive session as a trait object.
@@ -174,6 +183,10 @@ impl MariaDbPoolProvider {
     pub async fn close(&self) {
         self.inner.close().await;
     }
+}
+
+fn tag_mariadb(error: DbError) -> DbError {
+    error.with_driver("mariadb")
 }
 
 impl Pool for MariaDbPoolProvider {
@@ -227,7 +240,12 @@ impl Session for MariaDbSession {
     }
 
     fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
-        self.0.execute_async(sql, options)
+        Box::pin(async move {
+            self.0
+                .execute_async(sql, options)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn fetch_async<'a>(
@@ -235,7 +253,7 @@ impl Session for MariaDbSession {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
-        self.0.fetch_async(sql, options)
+        Box::pin(async move { self.0.fetch_async(sql, options).await.map_err(tag_mariadb) })
     }
 
     fn execute_trusted_script_async<'a>(
@@ -243,7 +261,12 @@ impl Session for MariaDbSession {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, ()> {
-        self.0.execute_trusted_script_async(sql, options)
+        Box::pin(async move {
+            self.0
+                .execute_trusted_script_async(sql, options)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn begin_async<'a>(
@@ -251,7 +274,7 @@ impl Session for MariaDbSession {
         options: TxOptions,
     ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
         Box::pin(async move {
-            let tx = self.0.begin_async(options).await?;
+            let tx = self.0.begin_async(options).await.map_err(tag_mariadb)?;
             Ok(Box::new(MariaDbTransaction(tx)) as Box<dyn Transaction<'a> + 'a>)
         })
     }
@@ -269,7 +292,12 @@ impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
     }
 
     fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
-        self.0.execute_async(sql, options)
+        Box::pin(async move {
+            self.0
+                .execute_async(sql, options)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn fetch_async<'a>(
@@ -277,7 +305,7 @@ impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
-        self.0.fetch_async(sql, options)
+        Box::pin(async move { self.0.fetch_async(sql, options).await.map_err(tag_mariadb) })
     }
 
     fn execute_trusted_script_async<'a>(
@@ -285,30 +313,63 @@ impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
         sql: &'a str,
         options: QueryOptions,
     ) -> DbFuture<'a, ()> {
-        self.0.execute_trusted_script_async(sql, options)
+        Box::pin(async move {
+            self.0
+                .execute_trusted_script_async(sql, options)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
-        self.0.commit_async()
+        Box::pin(async move { self.0.commit_async().await.map_err(tag_mariadb) })
     }
 
     fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
-        self.0.rollback_async()
+        Box::pin(async move { self.0.rollback_async().await.map_err(tag_mariadb) })
     }
 
     fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
-        self.0.savepoint_async(name)
+        Box::pin(async move { self.0.savepoint_async(name).await.map_err(tag_mariadb) })
     }
 
     fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
-        self.0.release_savepoint_async(name)
+        Box::pin(async move {
+            self.0
+                .release_savepoint_async(name)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn rollback_to_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
-        self.0.rollback_to_savepoint_async(name)
+        Box::pin(async move {
+            self.0
+                .rollback_to_savepoint_async(name)
+                .await
+                .map_err(tag_mariadb)
+        })
     }
 
     fn poison(&mut self) {
         self.0.poison();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tag_mariadb;
+    use neotales_dbapi::{DbError, ErrorKind};
+
+    #[test]
+    fn mariadb_tag_replaces_mysql_driver_name_without_dropping_code() {
+        let tagged = tag_mariadb(
+            DbError::new(ErrorKind::Busy)
+                .with_driver("mysql")
+                .with_numeric_code(1213),
+        );
+        assert_eq!(tagged.driver(), Some("mariadb"));
+        assert_eq!(tagged.numeric_code(), Some(1213));
+        assert_eq!(tagged.kind(), ErrorKind::Busy);
     }
 }

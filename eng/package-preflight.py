@@ -43,6 +43,7 @@ PACKAGES = [
     "neotales-tokio-postgres",
     "neotales-dbapi-macros",
     "neotales-dbapi",
+    "neotales-dbapi-resilience",
     "neotales-dbapi-tls",
     "neotales-migration",
     "neotales-mysql-wire",

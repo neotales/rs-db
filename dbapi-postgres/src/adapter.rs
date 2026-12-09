@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use crate::experimental::{self, Config, DecodePolicy, Lease, Profile, VerifiedTls};
 
 fn error(kind: ErrorKind) -> DbError {
-    DbError::new(kind)
+    DbError::new(kind).with_driver("postgres")
 }
 
 impl From<experimental::Error> for DbError {

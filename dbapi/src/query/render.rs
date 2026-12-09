@@ -298,11 +298,147 @@ impl Query for Delete {
     }
 }
 
+pub(crate) fn write_ddl_string_literal(
+    out: &mut String,
+    dialect: Dialect,
+    text: &str,
+) -> Result<(), DbError> {
+    if text.contains('\0') {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    if matches!(dialect, Dialect::MySql | Dialect::MariaDb) && text.contains('\\') {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    if dialect == Dialect::Mssql && !text.is_ascii() {
+        out.push('N');
+    }
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(())
+}
+
+pub(crate) fn write_sql_literal(
+    out: &mut String,
+    dialect: Dialect,
+    value: &Value,
+) -> Result<(), DbError> {
+    value.validate()?;
+    match value {
+        Value::Null(_) => out.push_str("NULL"),
+        Value::Bool(b) => {
+            let token = match dialect {
+                Dialect::Postgres | Dialect::MySql | Dialect::MariaDb | Dialect::ClickHouse => {
+                    if *b { "TRUE" } else { "FALSE" }
+                }
+                Dialect::Sqlite | Dialect::LibSql | Dialect::D1 | Dialect::Mssql => {
+                    if *b {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+            };
+            out.push_str(token);
+        }
+        Value::I64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::F64(f) => {
+            let s = f.to_string();
+            out.push_str(&s);
+        }
+        Value::Text(s) | Value::Json(s) => write_ddl_string_literal(out, dialect, s)?,
+        Value::Bytes(bytes) => match dialect {
+            Dialect::Postgres => {
+                out.push_str("'\\x");
+                for b in bytes {
+                    let _ = write!(out, "{b:02x}");
+                }
+                out.push_str("'::bytea");
+            }
+            Dialect::Mssql => {
+                out.push_str("0x");
+                if bytes.is_empty() {
+                    out.push('0');
+                } else {
+                    for b in bytes {
+                        let _ = write!(out, "{b:02X}");
+                    }
+                }
+            }
+            Dialect::ClickHouse => {
+                out.push_str("unhex('");
+                for b in bytes {
+                    let _ = write!(out, "{b:02x}");
+                }
+                out.push_str("')");
+            }
+            Dialect::Sqlite | Dialect::LibSql | Dialect::D1 | Dialect::MySql | Dialect::MariaDb => {
+                out.push_str("X'");
+                for b in bytes {
+                    let _ = write!(out, "{b:02x}");
+                }
+                out.push('\'');
+            }
+        },
+        Value::Uuid(u) => {
+            let formatted = crate::wire::format_uuid_bytes(u);
+            write_ddl_string_literal(out, dialect, &formatted)?;
+        }
+        Value::Date(days) => {
+            let formatted = crate::wire::format_unix_date(*days)
+                .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+            write_ddl_string_literal(out, dialect, &formatted)?;
+        }
+        Value::Timestamp(micros) => {
+            let formatted = crate::wire::format_unix_timestamp(*micros)
+                .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+            write_ddl_string_literal(out, dialect, &formatted)?;
+        }
+        Value::TimestampTz(micros) => {
+            let formatted = crate::wire::format_unix_timestamptz(*micros)
+                .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+            write_ddl_string_literal(out, dialect, &formatted)?;
+        }
+        Value::Decimal(s) => {
+            out.push_str(s);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_expr_literals(
+    dialect: &dyn SqlDialect,
+    expr: &Expr,
+) -> Result<String, DbError> {
+    let mut ctx = RenderCtx::new_literal(dialect, false);
+    ctx.render_expr(expr)?;
+    Ok(ctx.sql)
+}
+
+pub(crate) fn render_select_literals(
+    dialect: &dyn SqlDialect,
+    select: &Select,
+) -> Result<String, DbError> {
+    let mut ctx = RenderCtx::new_literal(dialect, true);
+    ctx.render_select(select, false)?;
+    Ok(ctx.sql)
+}
+
 struct RenderCtx<'d> {
     dialect: &'d dyn SqlDialect,
     sql: String,
     params: Vec<Parameter>,
     depth: usize,
+    literal_mode: bool,
+    allow_subquery: bool,
 }
 
 impl<'d> RenderCtx<'d> {
@@ -312,6 +448,19 @@ impl<'d> RenderCtx<'d> {
             sql: String::with_capacity(128),
             params: Vec::new(),
             depth: 0,
+            literal_mode: false,
+            allow_subquery: true,
+        }
+    }
+
+    fn new_literal(dialect: &'d dyn SqlDialect, allow_subquery: bool) -> Self {
+        Self {
+            dialect,
+            sql: String::with_capacity(128),
+            params: Vec::new(),
+            depth: 0,
+            literal_mode: true,
+            allow_subquery,
         }
     }
 
@@ -846,7 +995,13 @@ impl<'d> RenderCtx<'d> {
                 }
                 self.write_ident(&col_ref.column)
             }
-            Expr::Param(value) => self.push_param(value),
+            Expr::Param(value) => {
+                if self.literal_mode {
+                    write_sql_literal(&mut self.sql, self.dialect.dialect(), value)
+                } else {
+                    self.push_param(value)
+                }
+            }
             Expr::Null => {
                 self.sql.push_str("NULL");
                 Ok(())
@@ -856,6 +1011,9 @@ impl<'d> RenderCtx<'d> {
                 Ok(())
             }
             Expr::Excluded(col) => {
+                if self.literal_mode {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
                 if !Ident::is_valid_name(col.as_str()) {
                     return Err(DbError::invalid(InvalidArgumentReason::InvalidIdentifier));
                 }
@@ -999,6 +1157,9 @@ impl<'d> RenderCtx<'d> {
                 select,
                 negated,
             } => {
+                if self.literal_mode && !self.allow_subquery {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
                 self.sql.push('(');
                 self.render_expr(expr)?;
                 self.sql
@@ -1070,18 +1231,33 @@ impl<'d> RenderCtx<'d> {
                 Ok(())
             }
             Expr::Subquery(select) => {
+                if self.literal_mode && !self.allow_subquery {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
                 self.sql.push('(');
                 self.render_select(select, true)?;
                 self.sql.push(')');
                 Ok(())
             }
             Expr::Exists(select) => {
+                if self.literal_mode && !self.allow_subquery {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
                 self.sql.push_str("EXISTS (");
                 self.render_select(select, true)?;
                 self.sql.push(')');
                 Ok(())
             }
             Expr::Raw { sql, params } => {
+                if self.literal_mode {
+                    if !params.is_empty() {
+                        return Err(DbError::new(ErrorKind::Unsupported));
+                    }
+                    self.sql.push('(');
+                    self.sql.push_str(sql);
+                    self.sql.push(')');
+                    return Ok(());
+                }
                 let (compiled_sql, compiled_params) = crate::bind::compile_raw_fragment(
                     sql,
                     params,

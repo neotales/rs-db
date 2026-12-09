@@ -29,15 +29,37 @@ use neotales_dbapi::{
 };
 
 fn invalid() -> DbError {
-    DbError::new(ErrorKind::InvalidArgument)
+    DbError::new(ErrorKind::InvalidArgument).with_driver("clickhouse")
 }
 
 fn unsupported() -> DbError {
-    DbError::new(ErrorKind::Unsupported)
+    DbError::new(ErrorKind::Unsupported).with_driver("clickhouse")
 }
 
 fn unknown() -> DbError {
-    DbError::new(ErrorKind::WriteOutcomeUnknown)
+    DbError::new(ErrorKind::WriteOutcomeUnknown).with_driver("clickhouse")
+}
+
+pub(crate) fn classify_clickhouse_code(code: i32) -> DbError {
+    let kind = match code {
+        159 => ErrorKind::Timeout,
+        202 | 203 | 241 | 242 | 252 => ErrorKind::Unavailable,
+        497 | 516 => ErrorKind::Authentication,
+        209 | 210 => ErrorKind::Connection,
+        _ => ErrorKind::Server,
+    };
+    DbError::new(kind)
+        .with_driver("clickhouse")
+        .with_numeric_code(i64::from(code))
+}
+
+fn extract_server_exception_code(error: &KlickhouseError) -> Option<i32> {
+    match error {
+        KlickhouseError::ServerException { code, .. } => Some(*code),
+        KlickhouseError::QueryOutcomeUnknown(inner)
+        | KlickhouseError::InsertOutcomeUnknown(inner) => extract_server_exception_code(inner),
+        _ => None,
+    }
 }
 
 /// Checks the local syntax and native parameters accepted by `execute_no_count`.
@@ -386,18 +408,26 @@ impl Session for ClickHouseSession {
 }
 
 fn dispatch_failure(error: &KlickhouseError) -> collect::Collected {
-    let (kind, connection_clean) = match error {
-        KlickhouseError::QueryNotDispatched => (ErrorKind::Connection, false),
+    let (err, connection_clean) = match error {
+        KlickhouseError::QueryNotDispatched => (
+            DbError::new(ErrorKind::Connection).with_driver("clickhouse"),
+            false,
+        ),
         // A bare protocol error is raised before any query bytes are sent. Post-dispatch
         // failures are wrapped in `QueryOutcomeUnknown` by the native client.
-        KlickhouseError::ProtocolError(_) => (ErrorKind::InvalidArgument, true),
+        KlickhouseError::ProtocolError(_) => (invalid(), true),
+        KlickhouseError::ServerException { code, .. } => (classify_clickhouse_code(*code), false),
         KlickhouseError::QueryOutcomeUnknown(_) | KlickhouseError::InsertOutcomeUnknown(_) => {
-            (ErrorKind::WriteOutcomeUnknown, false)
+            let mut err = unknown();
+            if let Some(code) = extract_server_exception_code(error) {
+                err = err.with_numeric_code(i64::from(code));
+            }
+            (err, false)
         }
-        _ => (ErrorKind::WriteOutcomeUnknown, false),
+        _ => (unknown(), false),
     };
     collect::Collected {
-        rows: Err(DbError::new(kind)),
+        rows: Err(err),
         connection_clean,
     }
 }
@@ -511,6 +541,23 @@ mod tests {
         assert_eq!(
             unknown.rows.unwrap_err().kind(),
             ErrorKind::WriteOutcomeUnknown
+        );
+
+        let exception = super::classify_clickhouse_code(202);
+        assert_eq!(exception.kind(), ErrorKind::Unavailable);
+        assert_eq!(exception.driver(), Some("clickhouse"));
+        assert_eq!(exception.numeric_code(), Some(202));
+        assert_eq!(
+            super::classify_clickhouse_code(497).kind(),
+            ErrorKind::Authentication
+        );
+        assert_eq!(
+            super::classify_clickhouse_code(159).kind(),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            super::classify_clickhouse_code(60).kind(),
+            ErrorKind::Server
         );
     }
 }
