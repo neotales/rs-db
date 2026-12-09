@@ -1,6 +1,6 @@
 name: ci
 
-# One repository, a virtual workspace with 23 publishable crates. Every cargo
+# One repository, a virtual workspace with 24 publishable crates. Every cargo
 # command below selects the crates explicitly instead of passing `--workspace`,
 # because the detached D1 emulator and tokio-postgres conformance workspaces are
 # not members, and fixture-free tests omit servers tested in live jobs.

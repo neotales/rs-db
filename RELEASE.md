@@ -14,7 +14,7 @@ version in this repository is `0.0.0-alpha.0`.
 The version appears twice per manifest: once as `[package] version`, and once in
 every internal path dependency as an exact requirement
 (`version = "=X"`). It also appears in dev-dependencies and target-specific
-dependency tables. All 23 publishable workspace member manifests must move
+dependency tables. All 24 publishable workspace member manifests must move
 together so internal exact requirements resolve locally.
 
 Run the checked operation instead of editing by hand:
@@ -27,7 +27,7 @@ git diff --stat
 ```
 
 `--verify` fails if any workspace package disagrees or any internal exact
-requirement is not `=X`. `--set` rewrites both forms in all 23 member manifests.
+requirement is not `=X`. `--set` rewrites both forms in all 24 member manifests.
 It deliberately does not touch `neotales-resilience`: that is an external crate
 published from `neotales/rs-retry`, not a path dependency in this repository.
 
@@ -45,7 +45,7 @@ never from a tag. That is the next section.
 
 ## Publishable crates and order
 
-All 23 workspace crates are publishable and are published one at a time, in this
+All 24 workspace crates are publishable and are published one at a time, in this
 order. A crate can only be packaged after every internal dependency above it
 exists on crates.io at the same version.
 
@@ -56,33 +56,34 @@ exists on crates.io at the same version.
 | 3 | `neotales-tokio-postgres` | `tokio-postgres/` | none |
 | 4 | `neotales-dbapi-macros` | `dbapi-macros/` | none |
 | 5 | `neotales-dbapi` | `dbapi/` | `neotales-resilience` (registry), optional `neotales-dbapi-macros` |
-| 6 | `neotales-dbapi-tls` | `dbapi-tls/` | `neotales-dbapi` |
-| 7 | `neotales-migration` | `migration/` | none |
-| 8 | `neotales-mysql-wire` | `mysql-wire/` | `neotales-dbapi`, `neotales-dbapi-tls` |
-| 9 | `neotales-dbapi-d1` | `dbapi-d1/` | `neotales-dbapi` |
-| 10 | `neotales-dbapi-sqlite` | `dbapi-sqlite/` | `neotales-dbapi` |
-| 11 | `neotales-dbapi-libsql` | `dbapi-libsql/` | `neotales-dbapi`, `neotales-libsql` |
-| 12 | `neotales-dbapi-mysql` | `dbapi-mysql/` | `neotales-dbapi`, `neotales-dbapi-tls`, `neotales-mysql-wire` |
-| 13 | `neotales-dbapi-mariadb` | `dbapi-mariadb/` | `neotales-dbapi`, `neotales-dbapi-mysql` |
-| 14 | `neotales-dbapi-mssql` | `dbapi-mssql/` | `neotales-dbapi` |
-| 15 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | `neotales-dbapi`, `neotales-klickhouse` |
-| 16 | `neotales-dbapi-postgres` | `dbapi-postgres/` | `neotales-dbapi`, `neotales-tokio-postgres`, `neotales-dbapi-tls` |
-| 17 | `neotales-migration-sqlite` | `migration-sqlite/` | `neotales-migration`, `neotales-dbapi`; provider is a dev-dependency |
-| 18 | `neotales-migration-libsql` | `migration-libsql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-libsql` |
-| 19 | `neotales-migration-mysql` | `migration-mysql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mysql` |
-| 20 | `neotales-migration-mariadb` | `migration-mariadb/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mariadb` |
-| 21 | `neotales-migration-mssql` | `migration-mssql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mssql` |
-| 22 | `neotales-migration-clickhouse` | `migration-clickhouse/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-clickhouse` |
-| 23 | `neotales-migration-postgres` | `migration-postgres/` | `neotales-migration`, `neotales-dbapi`; provider is a dev-dependency |
+| 6 | `neotales-dbapi-resilience` | `dbapi-resilience/` | `neotales-dbapi`, `neotales-resilience` (registry), `neotales-retry` (registry) |
+| 7 | `neotales-dbapi-tls` | `dbapi-tls/` | `neotales-dbapi` |
+| 8 | `neotales-migration` | `migration/` | `neotales-dbapi` |
+| 9 | `neotales-mysql-wire` | `mysql-wire/` | `neotales-dbapi`, `neotales-dbapi-tls` |
+| 10 | `neotales-dbapi-d1` | `dbapi-d1/` | `neotales-dbapi` |
+| 11 | `neotales-dbapi-sqlite` | `dbapi-sqlite/` | `neotales-dbapi` |
+| 12 | `neotales-dbapi-libsql` | `dbapi-libsql/` | `neotales-dbapi`, `neotales-libsql` |
+| 13 | `neotales-dbapi-mysql` | `dbapi-mysql/` | `neotales-dbapi`, `neotales-dbapi-tls`, `neotales-mysql-wire` |
+| 14 | `neotales-dbapi-mariadb` | `dbapi-mariadb/` | `neotales-dbapi`, `neotales-dbapi-mysql` |
+| 15 | `neotales-dbapi-mssql` | `dbapi-mssql/` | `neotales-dbapi` |
+| 16 | `neotales-dbapi-clickhouse` | `dbapi-clickhouse/` | `neotales-dbapi`, `neotales-klickhouse` |
+| 17 | `neotales-dbapi-postgres` | `dbapi-postgres/` | `neotales-dbapi`, `neotales-tokio-postgres`, `neotales-dbapi-tls` |
+| 18 | `neotales-migration-sqlite` | `migration-sqlite/` | `neotales-migration`, `neotales-dbapi`; provider is a dev-dependency |
+| 19 | `neotales-migration-libsql` | `migration-libsql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-libsql` |
+| 20 | `neotales-migration-mysql` | `migration-mysql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mysql` |
+| 21 | `neotales-migration-mariadb` | `migration-mariadb/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mariadb` |
+| 22 | `neotales-migration-mssql` | `migration-mssql/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-mssql` |
+| 23 | `neotales-migration-clickhouse` | `migration-clickhouse/` | `neotales-migration`, `neotales-dbapi`, `neotales-dbapi-clickhouse` |
+| 24 | `neotales-migration-postgres` | `migration-postgres/` | `neotales-migration`, `neotales-dbapi`; provider is a dev-dependency |
 
 Internal path dependencies carry an exact version requirement
 (`=0.0.0-alpha.0`). Cargo rewrites the path to that registry requirement when
 packaging. A path without a version is rejected before packaging, so do not
 remove the version to get past a local failure.
 
-`neotales-dbapi` depends on the published `neotales-resilience` from
-`neotales/rs-retry`, not on a copy in this repository. That crate's current
-published version is `0.0.0-alpha.0`.
+`neotales-dbapi` and `neotales-dbapi-resilience` depend on the published
+`neotales-resilience` and `neotales-retry` from `neotales/rs-retry`, not on
+copies in this repository. Both crates are currently at `0.0.0-alpha.2`.
 
 ## First publish of a new crate
 
@@ -105,6 +106,7 @@ every crate is uploaded, not part of any one crate.
    ~/work/rs/publish.sh tokio-postgres
    ~/work/rs/publish.sh dbapi-macros
    ~/work/rs/publish.sh dbapi
+   ~/work/rs/publish.sh dbapi-resilience
    ~/work/rs/publish.sh dbapi-tls
    ~/work/rs/publish.sh migration
    ~/work/rs/publish.sh mysql-wire
@@ -139,7 +141,7 @@ every crate is uploaded, not part of any one crate.
 
 The first tagged run after the manual uploads does not fail on the versions
 already published. Before each upload the publish job asks crates.io whether
-that exact version exists and skips it when it does; a tag whose 23 versions are
+that exact version exists and skips it when it does; a tag whose 24 versions are
 all present therefore completes as a no-op. The tag is provenance for the first
 version, not its publish trigger. Every later version publishes from its `v*`
 tag.
@@ -147,7 +149,7 @@ tag.
 Before the first upload, `cargo publish --dry-run` succeeds only for crates whose
 internal dependencies are all already on the registry. In this repository that
 is `neotales-klickhouse`, `neotales-libsql`, `neotales-tokio-postgres`,
-`neotales-dbapi-macros`, `neotales-dbapi`, and `neotales-migration`. Every
+`neotales-dbapi-macros`, and `neotales-dbapi`. Every
 other crate fails with an exact registry-resolution error such as:
 
 ```text
@@ -203,7 +205,7 @@ cannot publish these crates later.
 
 ### Partial runs and retries
 
-Publishing 23 crates is not atomic. The job publishes in order and stops at the
+Publishing 24 crates is not atomic. The job publishes in order and stops at the
 first crate that fails. That leaves a prefix of the version on crates.io. A
 re-run is the supported recovery: it skips the uploaded prefix and starts again
 at the failed crate. The intended sequence is always

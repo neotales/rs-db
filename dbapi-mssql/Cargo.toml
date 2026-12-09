@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-mssql"
 description = "SQL Server provider for neotales-dbapi backed by pure-Rust tiberius"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.3", features = ["pool"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.4", features = ["pool"] }
 futures-util.workspace = true
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }

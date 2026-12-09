@@ -99,4 +99,4 @@ pool.run_tx_resilient(&policy, TxOptions::default(), |tx| {
 
 ## Licence 📜
 
-[MIT](../LICENSE.md). See [LICENSE.md](../LICENSE.md).
+[MIT](LICENSE.md). See [LICENSE.md](LICENSE.md).

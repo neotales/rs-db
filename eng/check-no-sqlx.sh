@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 packages=(
   neotales-dbapi
+  neotales-dbapi-resilience
   neotales-dbapi-macros
   neotales-dbapi-tls
   neotales-mysql-wire

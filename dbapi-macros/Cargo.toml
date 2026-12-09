@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-macros"
 description = "Procedural macros (FromRow, Table, and sql!) for neotales-dbapi"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
