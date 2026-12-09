@@ -853,6 +853,11 @@ pub trait PoolQueryExt: Pool + Sized {
         PoolQueryRunner::new(self, query)
     }
 
+    /// Starts a fluent `!Send` DDL and schema-introspection builder against this local pool.
+    fn schema(&self) -> crate::schema::LocalSchema<'_, '_> {
+        crate::schema::LocalSchema::from_pool(self)
+    }
+
     /// Acquires a session and runs `work` inside a local transaction, committing on `Ok` and
     /// rolling back on `Err`.
     fn transaction<F, T>(
@@ -876,6 +881,13 @@ impl dyn Pool + '_ {
     /// Starts a fluent query execution runner against this trait-object local pool.
     pub fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
         PoolQueryRunner::new(self, query)
+    }
+
+    /// Starts a fluent `!Send` DDL and schema-introspection builder against this trait-object
+    /// local pool.
+    #[must_use]
+    pub fn schema(&self) -> crate::schema::LocalSchema<'_, '_> {
+        crate::schema::LocalSchema::from_pool(self)
     }
 
     /// Acquires a session and runs `work` inside a local transaction, committing on `Ok` and
@@ -975,6 +987,11 @@ pub trait SessionQueryExt: Session + Sized {
         SessionQueryRunner::new(self, query)
     }
 
+    /// Starts a fluent `!Send` DDL and schema-introspection builder against this local session.
+    fn schema(&mut self) -> crate::schema::LocalSchema<'_, '_> {
+        crate::schema::LocalSchema::from_session(self)
+    }
+
     /// Runs `work` inside a local transaction on this session, committing on `Ok` and rolling back
     /// on `Err`.
     fn transaction<F, T>(
@@ -995,6 +1012,13 @@ impl dyn Session + '_ {
     /// Starts a fluent query execution runner against this trait-object local session.
     pub fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
         SessionQueryRunner::new(self, query)
+    }
+
+    /// Starts a fluent `!Send` DDL and schema-introspection builder against this trait-object
+    /// local session.
+    #[must_use]
+    pub fn schema(&mut self) -> crate::schema::LocalSchema<'_, '_> {
+        crate::schema::LocalSchema::from_session(self)
     }
 
     /// Runs `work` inside a local transaction on this trait-object session, committing on `Ok` and
@@ -1096,6 +1120,11 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
         TxQueryRunner::new(self, query)
     }
 
+    /// Starts a fluent `!Send` DDL and schema-introspection builder inside this local transaction.
+    fn schema(&mut self) -> crate::schema::LocalSchema<'_, 'session> {
+        crate::schema::LocalSchema::from_tx(self)
+    }
+
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
     /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
@@ -1123,6 +1152,13 @@ impl<'session> dyn Transaction<'session> + 'session {
         query: &'q dyn query::Query,
     ) -> TxQueryRunner<'a, 'q, 'session> {
         TxQueryRunner::new(self, query)
+    }
+
+    /// Starts a fluent `!Send` DDL and schema-introspection builder inside this trait-object
+    /// local transaction.
+    #[must_use]
+    pub fn schema(&mut self) -> crate::schema::LocalSchema<'_, 'session> {
+        crate::schema::LocalSchema::from_tx(self)
     }
 
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.

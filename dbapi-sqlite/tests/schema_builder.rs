@@ -1,8 +1,15 @@
 //! Live SQLite integration tests for [`neotales_dbapi::schema`].
 
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use neotales_dbapi::local::{self, DbFuture as LocalFuture, PoolQueryExt as _};
 use neotales_dbapi::query::{Insert, Select, SelectItem, TableRef, prelude::*};
 use neotales_dbapi::schema::prelude::*;
-use neotales_dbapi::{ErrorKind, Pool, QueryOptions, RowLimit, TxOptions, with_transaction};
+use neotales_dbapi::{
+    Capabilities, Dialect, ErrorKind, Pool, PoolDefaults, QueryOptions, Row, RowLimit, Session,
+    Transaction, TxOptions, with_transaction,
+};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use tempfile::tempdir;
 
@@ -339,6 +346,339 @@ async fn live_plan_roundtrip_transaction_and_fk_checks() {
         .await
         .expect("count children");
     assert_eq!(count.read_at::<i64>(0).expect("row count"), 1);
+
+    pool.close();
+    pool.wait_for_cleanup_async().await.expect("cleanup");
+}
+
+struct LocalSqlitePool<'p> {
+    inner: &'p SqlitePoolProvider,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+struct LocalSqliteSession {
+    inner: Box<dyn Session>,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+struct LocalSqliteTx<'session> {
+    inner: Box<dyn Transaction<'session> + 'session>,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl local::Pool for LocalSqlitePool<'_> {
+    fn dialect(&self) -> Option<Dialect> {
+        Pool::dialect(self.inner)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Pool::capabilities(self.inner)
+    }
+
+    fn defaults(&self) -> PoolDefaults {
+        Pool::defaults(self.inner)
+    }
+
+    fn acquire_async(&self) -> LocalFuture<'_, Box<dyn local::Session>> {
+        Box::pin(async move {
+            let inner = Pool::acquire_async(self.inner).await?;
+            let session: Box<dyn local::Session> = Box::new(LocalSqliteSession {
+                inner,
+                _not_send: PhantomData,
+            });
+            Ok(session)
+        })
+    }
+
+    fn fetch_all_async<'a>(
+        &'a self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, Vec<Row>> {
+        Box::pin(async move { Pool::fetch_all_async(self.inner, sql, options).await })
+    }
+}
+
+impl local::Session for LocalSqliteSession {
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn execute_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, u64> {
+        Box::pin(async move {
+            self.inner.execute_async(sql, options).await?;
+            Ok(0)
+        })
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        _sql: &'a str,
+        _options: QueryOptions,
+    ) -> LocalFuture<'a, Box<dyn local::Reader + 'a>> {
+        Box::pin(async { Err(neotales_dbapi::DbError::new(ErrorKind::Unsupported)) })
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, Vec<Row>> {
+        Box::pin(async move { self.inner.fetch_all_async(sql, options).await })
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, Option<Row>> {
+        Box::pin(async move { self.inner.fetch_first_async(sql, options).await })
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, ()> {
+        Box::pin(async move { self.inner.execute_trusted_script_async(sql, options).await })
+    }
+
+    fn begin_async<'a>(
+        &'a mut self,
+        options: TxOptions,
+    ) -> LocalFuture<'a, Box<dyn local::Transaction<'a> + 'a>> {
+        Box::pin(async move {
+            let inner = self.inner.begin_async(options).await?;
+            let tx: Box<dyn local::Transaction<'a> + 'a> = Box::new(LocalSqliteTx {
+                inner,
+                _not_send: PhantomData,
+            });
+            Ok(tx)
+        })
+    }
+}
+
+impl<'session> local::Transaction<'session> for LocalSqliteTx<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn execute_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, u64> {
+        Box::pin(async move {
+            self.inner.execute_async(sql, options).await?;
+            Ok(0)
+        })
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        _sql: &'a str,
+        _options: QueryOptions,
+    ) -> LocalFuture<'a, Box<dyn local::Reader + 'a>> {
+        Box::pin(async { Err(neotales_dbapi::DbError::new(ErrorKind::Unsupported)) })
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, Vec<Row>> {
+        Box::pin(async move { self.inner.fetch_all_async(sql, options).await })
+    }
+
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, Option<Row>> {
+        Box::pin(async move { self.inner.fetch_first_async(sql, options).await })
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> LocalFuture<'a, ()> {
+        Box::pin(async move { self.inner.execute_trusted_script_async(sql, options).await })
+    }
+
+    fn commit_async(self: Box<Self>) -> LocalFuture<'session, ()> {
+        Box::pin(async move { self.inner.commit_async().await })
+    }
+
+    fn rollback_async(self: Box<Self>) -> LocalFuture<'session, ()> {
+        Box::pin(async move { self.inner.rollback_async().await })
+    }
+}
+
+async fn verify_local_rebuild_and_views(local_pool: &LocalSqlitePool<'_>) {
+    local_pool
+        .schema()
+        .alter("notes", |t| {
+            t.string("title").length(200).change();
+            t.rename_index("notes_title_index", "idx_notes_title");
+            t.text("body").nullable();
+        })
+        .await
+        .expect("rebuild notes via local::Pool");
+
+    assert!(
+        local_pool
+            .schema()
+            .has_table("notes")
+            .await
+            .expect("has notes")
+    );
+    assert!(
+        local_pool
+            .schema()
+            .has_columns("notes", ["id", "author_id", "title", "body"])
+            .await
+            .expect("has columns")
+    );
+    assert!(
+        local_pool
+            .schema()
+            .has_index("notes", "idx_notes_title")
+            .await
+            .expect("renamed index")
+    );
+
+    let mut session = local::Pool::acquire_async(local_pool)
+        .await
+        .expect("local session");
+    session
+        .schema()
+        .create_view(
+            "recent_notes",
+            Select::new()
+                .select_item(SelectItem::Expr {
+                    expr: col("id"),
+                    alias: None,
+                })
+                .select_item(SelectItem::Expr {
+                    expr: col("title"),
+                    alias: None,
+                })
+                .from(TableRef::new("notes").expect("notes")),
+        )
+        .await
+        .expect("session create view");
+    assert!(
+        session
+            .schema()
+            .has_view("recent_notes")
+            .await
+            .expect("has view")
+    );
+
+    let mut tx = local::Session::begin_async(&mut *session, TxOptions::default())
+        .await
+        .expect("local tx");
+    tx.schema()
+        .alter("notes", |t| {
+            t.drop_column("body");
+        })
+        .await
+        .expect("tx drop column");
+    tx.commit_async().await.expect("commit");
+
+    assert!(
+        !local_pool
+            .schema()
+            .has_column("notes", "body")
+            .await
+            .expect("body dropped")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_schema_live_sqlite_roundtrip() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("local_schema.db");
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(&db_path))
+        .await
+        .expect("connect sqlite");
+    let local_pool = LocalSqlitePool {
+        inner: &pool,
+        _not_send: PhantomData,
+    };
+
+    local_pool
+        .schema()
+        .create("authors", |t| {
+            t.id();
+            t.string("name");
+        })
+        .await
+        .expect("create authors");
+    local_pool
+        .schema()
+        .create("notes", |t| {
+            t.id();
+            t.foreign_id("author_id").constrained().cascade_on_delete();
+            t.string("title");
+            t.index(["title"]);
+        })
+        .await
+        .expect("create notes");
+
+    verify_local_rebuild_and_views(&local_pool).await;
+
+    local_pool
+        .schema()
+        .without_foreign_key_constraints(async |tx| {
+            tx.execute_async(
+                "insert into notes (id, author_id, title) values (1, 10, 'Hello')",
+                QueryOptions::new(),
+            )
+            .await?;
+            tx.execute_async(
+                "insert into authors (id, name) values (10, 'Ada')",
+                QueryOptions::new(),
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .expect("without_foreign_key_constraints on local pool");
+
+    let plan = SchemaBuilder::new()
+        .create_table("audit_log", |t| {
+            t.id();
+            t.string("event");
+        })
+        .build();
+    plan.execute_on_local_pool(&local_pool)
+        .await
+        .expect("plan up");
+    assert!(
+        local_pool
+            .schema()
+            .has_table("audit_log")
+            .await
+            .expect("audit_log exists")
+    );
+    plan.to_down_plan()
+        .expect("down plan")
+        .execute_on_local_pool(&local_pool)
+        .await
+        .expect("plan down");
+    assert!(
+        !local_pool
+            .schema()
+            .has_table("audit_log")
+            .await
+            .expect("audit_log dropped")
+    );
 
     pool.close();
     pool.wait_for_cleanup_async().await.expect("cleanup");

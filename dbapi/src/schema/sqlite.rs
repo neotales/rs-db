@@ -87,14 +87,14 @@ pub(crate) fn quote_sqlite_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn sqlite_schema_name(table: &TableRef) -> &str {
+pub(super) fn sqlite_schema_name(table: &TableRef) -> &str {
     table
         .schema
         .as_ref()
         .map_or("main", crate::query::Ident::as_str)
 }
 
-fn sqlite_qualified(schema: &str, name: &str) -> String {
+pub(super) fn sqlite_qualified(schema: &str, name: &str) -> String {
     format!(
         "{}.{}",
         quote_sqlite_ident(schema),
@@ -102,19 +102,12 @@ fn sqlite_qualified(schema: &str, name: &str) -> String {
     )
 }
 
-fn quote_sqlite_text(text: &str) -> String {
+pub(super) fn quote_sqlite_text(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-async fn query_scalar_opt_text<'s>(
-    runner: &mut (dyn Transaction<'s> + 's),
-    sql: &str,
-    options: QueryOptions,
-) -> Result<Option<String>, DbError> {
-    let Some(row) = runner
-        .fetch_first_async(sql, options.limit(RowLimit::DEFAULT))
-        .await?
-    else {
+pub(super) fn decode_opt_text_row(row: Option<crate::Row>) -> Result<Option<String>, DbError> {
+    let Some(row) = row else {
         return Ok(None);
     };
     let val = row.value_at(0)?;
@@ -125,15 +118,8 @@ async fn query_scalar_opt_text<'s>(
     }
 }
 
-async fn query_scalar_opt_i64<'s>(
-    runner: &mut (dyn Transaction<'s> + 's),
-    sql: &str,
-    options: QueryOptions,
-) -> Result<Option<i64>, DbError> {
-    let Some(row) = runner
-        .fetch_first_async(sql, options.limit(RowLimit::DEFAULT))
-        .await?
-    else {
+pub(super) fn decode_opt_i64_row(row: Option<crate::Row>) -> Result<Option<i64>, DbError> {
+    let Some(row) = row else {
         return Ok(None);
     };
     let val = row.value_at(0)?;
@@ -143,6 +129,97 @@ async fn query_scalar_opt_i64<'s>(
         Value::Bool(b) => Ok(Some(i64::from(b))),
         _ => Err(DbError::new(ErrorKind::WrongType)),
     }
+}
+
+pub(super) fn collect_copied_columns(
+    info_rows: Vec<crate::Row>,
+    generated: &[String],
+) -> Result<Vec<String>, DbError> {
+    let mut copied = Vec::new();
+    for row in info_rows {
+        let name: String = row.get("name")?;
+        let hidden: i64 = row.get("hidden")?;
+        if hidden == 0
+            && !generated
+                .iter()
+                .any(|gen_col| gen_col.eq_ignore_ascii_case(&name))
+        {
+            copied.push(quote_sqlite_ident(&name));
+        }
+    }
+    Ok(copied)
+}
+
+pub(super) fn filter_drop_targets(
+    existing_rows: Vec<crate::Row>,
+    columns: &[String],
+    if_exists: bool,
+) -> Result<Vec<String>, DbError> {
+    let mut existing_cols = Vec::with_capacity(existing_rows.len());
+    for row in existing_rows {
+        existing_cols.push(row.get::<String>("name")?);
+    }
+    Ok(columns
+        .iter()
+        .filter(|target| {
+            !if_exists
+                || existing_cols
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(target))
+        })
+        .cloned()
+        .collect())
+}
+
+pub(super) fn collect_covering_indexes(
+    index_rows: Vec<crate::Row>,
+    targets: &[String],
+) -> Result<Vec<String>, DbError> {
+    let mut covering = Vec::new();
+    for row in index_rows {
+        let index_name: String = row.get("index_name")?;
+        let col_name = match row.value_at(1)? {
+            Value::Text(s) => s,
+            Value::Null(_) => continue,
+            _ => return Err(DbError::new(ErrorKind::WrongType)),
+        };
+        if targets.iter().any(|t| t.eq_ignore_ascii_case(&col_name))
+            && !covering
+                .iter()
+                .any(|seen: &String| seen.eq_ignore_ascii_case(&index_name))
+        {
+            covering.push(index_name);
+        }
+    }
+    Ok(covering)
+}
+
+pub(super) fn has_autoincrement_keyword(create_sql: &str, rebuilt_create: &str) -> bool {
+    [create_sql, rebuilt_create]
+        .iter()
+        .all(|sql_def| words(sql_def).any(|word| word.eq_ignore_ascii_case("autoincrement")))
+}
+
+async fn query_scalar_opt_text<'s>(
+    runner: &mut (dyn Transaction<'s> + 's),
+    sql: &str,
+    options: QueryOptions,
+) -> Result<Option<String>, DbError> {
+    let row = runner
+        .fetch_first_async(sql, options.limit(RowLimit::DEFAULT))
+        .await?;
+    decode_opt_text_row(row)
+}
+
+async fn query_scalar_opt_i64<'s>(
+    runner: &mut (dyn Transaction<'s> + 's),
+    sql: &str,
+    options: QueryOptions,
+) -> Result<Option<i64>, DbError> {
+    let row = runner
+        .fetch_first_async(sql, options.limit(RowLimit::DEFAULT))
+        .await?;
+    decode_opt_i64_row(row)
 }
 
 async fn load_rebuild_metadata<'s>(
@@ -191,19 +268,7 @@ async fn load_rebuild_metadata<'s>(
         )
         .await?;
 
-    let mut copied = Vec::new();
-    for row in info_rows {
-        let name: String = row.get("name")?;
-        let hidden: i64 = row.get("hidden")?;
-        if hidden == 0
-            && !rebuild
-                .generated
-                .iter()
-                .any(|gen_col| gen_col.eq_ignore_ascii_case(&name))
-        {
-            copied.push(quote_sqlite_ident(&name));
-        }
-    }
+    let copied = collect_copied_columns(info_rows, &rebuild.generated)?;
 
     refuse_active_cascades(runner, master, schema, table).await?;
     Ok((create_sql, dependents, copied))
@@ -273,9 +338,7 @@ async fn run_rebuild<'s>(
     let table_qualified = sqlite_qualified(schema, table);
 
     let rebuilt_create = definition.rebuilt(rebuild, &temp_qualified)?;
-    let autoincrement = [&create_sql, &rebuilt_create]
-        .iter()
-        .all(|sql_def| words(sql_def).any(|word| word.eq_ignore_ascii_case("autoincrement")));
+    let autoincrement = has_autoincrement_keyword(&create_sql, &rebuilt_create);
 
     runner
         .execute_async(&rebuilt_create, QueryOptions::new())
@@ -386,21 +449,7 @@ async fn drop_columns<'s>(
                 .limit(RowLimit::DEFAULT),
         )
         .await?;
-    let mut existing_cols = Vec::with_capacity(existing_rows.len());
-    for row in existing_rows {
-        existing_cols.push(row.get::<String>("name")?);
-    }
-
-    let targets: Vec<String> = columns
-        .iter()
-        .filter(|target| {
-            !if_exists
-                || existing_cols
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(target))
-        })
-        .cloned()
-        .collect();
+    let targets = filter_drop_targets(existing_rows, columns, if_exists)?;
     if targets.is_empty() {
         return Ok(());
     }
@@ -418,22 +467,7 @@ async fn drop_columns<'s>(
         )
         .await?;
 
-    let mut covering = Vec::new();
-    for row in index_rows {
-        let index_name: String = row.get("index_name")?;
-        let col_name = match row.value_at(1)? {
-            Value::Text(s) => s,
-            Value::Null(_) => continue,
-            _ => return Err(DbError::new(ErrorKind::WrongType)),
-        };
-        if targets.iter().any(|t| t.eq_ignore_ascii_case(&col_name))
-            && !covering
-                .iter()
-                .any(|seen: &String| seen.eq_ignore_ascii_case(&index_name))
-        {
-            covering.push(index_name);
-        }
-    }
+    let covering = collect_covering_indexes(index_rows, &targets)?;
 
     for index in covering {
         let drop_idx = format!("drop index {}", sqlite_qualified(schema, &index));
@@ -499,14 +533,14 @@ pub(crate) async fn check_foreign_keys<'s>(
 }
 
 #[derive(Debug)]
-struct Definition<'s> {
+pub(super) struct Definition<'s> {
     columns: Vec<&'s str>,
     constraints: Vec<&'s str>,
     options: &'s str,
 }
 
 impl<'s> Definition<'s> {
-    fn parse(sql: &'s str) -> Option<Self> {
+    pub(super) fn parse(sql: &'s str) -> Option<Self> {
         let mut depth = 0usize;
         let mut span: Option<(usize, usize)> = None;
         let mut items = Vec::new();
@@ -547,7 +581,11 @@ impl<'s> Definition<'s> {
         None
     }
 
-    fn rebuilt(&self, rebuild: &Rebuild, qualified_temp_table: &str) -> Result<String, DbError> {
+    pub(super) fn rebuilt(
+        &self,
+        rebuild: &Rebuild,
+        qualified_temp_table: &str,
+    ) -> Result<String, DbError> {
         let mut columns: Vec<String> = self.columns.iter().map(|s| (*s).to_owned()).collect();
         let mut inline_pk_dropped = false;
         let mut kept_pk = None;
@@ -667,7 +705,7 @@ fn words(sql: &str) -> impl Iterator<Item = String> {
     })
 }
 
-fn rewrite_create_index_name(sql: &str, to: &str) -> Option<String> {
+pub(super) fn rewrite_create_index_name(sql: &str, to: &str) -> Option<String> {
     let mut pos = 0;
     let mut name = None;
     while let Some((start, end)) = next_token(sql, pos) {

@@ -178,5 +178,16 @@ let pg_migrations = suite.compile(Dialect::PostgreSql)?;
 | `RenameTable` / `RenameIndex` | Full | Full | Full | Full (`RenameIndex` live) | Compiles `sp_rename` statically; rejected live by `dbapi-mssql` `check_no_indirect` | `RenameTable` supported |
 | `CreateIndex` (B-tree / Unique / Partial / Include) | Full + `CONCURRENTLY` | Index / Unique / FullText / Spatial | Index / Unique / FullText / Spatial / Vector | Index / Unique / Partial | Index / Unique / Include / Filtered / Spatial | `Unsupported` |
 | `CreateView` / `MaterializedView` | View + Materialized View | View (`OR REPLACE`) | View (`OR REPLACE`) | View (no `OR REPLACE`) | View (`CREATE OR ALTER`) | View + Materialized View |
-| `without_foreign_key_constraints` | Deferred constraints | `foreign_key_checks=0` | `foreign_key_checks=0` | Transactional `PRAGMA foreign_keys=OFF` + `PRAGMA foreign_key_check` | `Unsupported` | `Unsupported` |
+| `without_foreign_key_constraints` | Deferred constraints | `foreign_key_checks=0` | `foreign_key_checks=0` | Transactional `PRAGMA foreign_keys=OFF` (SQLite/D1) or `PRAGMA defer_foreign_keys=ON` (LibSQL) + `PRAGMA foreign_key_check` | `Unsupported` | `Unsupported` |
 | Introspection (`tables`, `columns`, `indexes`, `fks`, `views`) | Full + `types()` | Full | Full | Full | Full | `tables`, `columns`, `views` |
+
+### Provider-Specific Behavior & Local (`!Send`) Support
+
+- **`!Send` Local Traits (`neotales_dbapi::schema::local` / `Dialect::D1`)**:
+  - `local::PoolQueryExt::schema()`, `local::SessionQueryExt::schema()`, `local::TransactionQueryExt::schema()`, and their trait-object counterparts (`dyn local::Pool`, `dyn local::Session`, `dyn local::Transaction`) return [`LocalSchema`], exposing the same blueprint DSL, live SQLite table rebuilds, `without_foreign_key_constraints` (without `+ Send` bounds on the closure or return value), and schema introspection (`tables`, `columns`, `indexes`, `foreign_keys`, `views`, `types`) on single-threaded / `!Send` runtimes.
+  - [`SchemaPlan::execute_on_local_pool`], [`SchemaPlan::execute_on_local_session`], and [`SchemaPlan::execute_on_local_tx`] execute static or migration plans on local targets.
+  - **`neotales-dbapi-d1` (`D1Pool`)**: Sets `dialect() == Some(Dialect::D1)` so `pool.schema().create(...).to_sql()` and `SchemaPlan::to_script(Dialect::D1)` render valid Cloudflare D1 SQLite-compatible DDL, while live pool operations fail closed with `ErrorKind::Unsupported` because `D1Pool::acquire_async()` is disabled (D1 does not provide DBAPI session/transaction isolation; execute compiled scripts via Wrangler or D1's explicit uncertain write/batch methods).
+- **`neotales-dbapi-clickhouse` (`Dialect::ClickHouse`)**:
+  - Trait `Pool::schema().create(...)` / `Session::execute_async` DDL calls fail closed with `ErrorKind::Unsupported` (the DBAPI session contract requires row-count-safe execution), while `pool.schema()` read introspection (`tables`, `has_table`, `columns`, `has_column`, `views`, `has_view`) works through `Pool::fetch_all_async`, and `ClickHouseSession::execute_no_count` runs rendered `SchemaPlan::to_sql(Dialect::ClickHouse)` statements directly.
+- **`neotales-dbapi-libsql` (`Dialect::LibSql`)**:
+  - `libsql-server` (`sqld`) rejects `PRAGMA legacy_alter_table` as unsupported, so table rebuilds skip that toggle and run inside transactions with `PRAGMA defer_foreign_keys = on` and post-rebuild `PRAGMA foreign_key_check`.

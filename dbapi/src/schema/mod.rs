@@ -36,6 +36,7 @@ use crate::{
 pub mod blueprint;
 mod compile;
 pub mod inspect;
+pub mod local;
 mod sqlite;
 
 pub use blueprint::{
@@ -48,6 +49,7 @@ pub use blueprint::{
 pub use inspect::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, TypeKind, UserTypeInfo, ViewInfo,
 };
+pub use local::{LocalSchema, LocalSchemaChange};
 
 use compile::{Step, plan, requires_non_transactional_postgres};
 use sqlite::SqliteTask;
@@ -176,6 +178,46 @@ impl SchemaPlan {
             .dialect()
             .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
         execute_ops_on_tx(tx, dialect, &self.ops).await
+    }
+
+    /// Acquires a session from a local (`!Send`) `pool` and executes every operation in this plan.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_local_pool(
+        &self,
+        pool: &dyn crate::local::Pool,
+    ) -> Result<(), DbError> {
+        let mut session = pool.acquire_async().await?;
+        self.execute_on_local_session(&mut *session).await
+    }
+
+    /// Executes every operation in this plan against a local (`!Send`) `session`.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_local_session(
+        &self,
+        session: &mut dyn crate::local::Session,
+    ) -> Result<(), DbError> {
+        let dialect = session
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        local::execute_local_ops_on_session(session, dialect, &self.ops).await
+    }
+
+    /// Executes every operation in this plan inside a local (`!Send`) transaction `tx`.
+    ///
+    /// # Errors
+    /// Returns dialect, validation, or provider execution errors.
+    pub async fn execute_on_local_tx<'s>(
+        &self,
+        tx: &mut (dyn crate::local::Transaction<'s> + 's),
+    ) -> Result<(), DbError> {
+        let dialect = tx
+            .dialect()
+            .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+        local::execute_local_ops_on_tx(tx, dialect, &self.ops).await
     }
 }
 
