@@ -857,7 +857,7 @@ async fn execute_ops_on_session(
 
             let mut tx = session.begin_async(TxOptions::default()).await?;
             let tx_res: Result<(), DbError> = async {
-                run_steps_in_tx(&mut *tx, &steps).await?;
+                run_steps_in_tx(&mut *tx, dialect, &steps).await?;
                 if prev_fk {
                     sqlite::check_foreign_keys(&mut *tx).await?;
                 }
@@ -888,18 +888,10 @@ async fn execute_ops_on_session(
         }
         Dialect::Postgres => {
             if ops.iter().any(requires_non_transactional_postgres) {
-                for step in &steps {
-                    match step {
-                        Step::Sql(sql) => {
-                            session.execute_async(sql, QueryOptions::new()).await?;
-                        }
-                        Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
-                    }
-                }
-                Ok(())
+                execute_steps_on_session_sequential(session, dialect, &steps).await
             } else {
                 let mut tx = session.begin_async(TxOptions::default()).await?;
-                let res = run_steps_in_tx(&mut *tx, &steps).await;
+                let res = run_steps_in_tx(&mut *tx, dialect, &steps).await;
                 match res {
                     Ok(()) => tx.commit_async().await,
                     Err(err) => {
@@ -909,18 +901,32 @@ async fn execute_ops_on_session(
                 }
             }
         }
-        Dialect::MySql | Dialect::MariaDb | Dialect::Mssql | Dialect::ClickHouse => {
-            for step in &steps {
-                match step {
-                    Step::Sql(sql) => {
-                        session.execute_async(sql, QueryOptions::new()).await?;
-                    }
-                    Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
-                }
-            }
-            Ok(())
+        Dialect::Mssql | Dialect::MySql | Dialect::MariaDb | Dialect::ClickHouse => {
+            execute_steps_on_session_sequential(session, dialect, &steps).await
         }
     }
+}
+
+async fn execute_steps_on_session_sequential(
+    session: &mut dyn Session,
+    dialect: Dialect,
+    steps: &[Step],
+) -> Result<(), DbError> {
+    for step in steps {
+        match step {
+            Step::Sql(sql) => {
+                if dialect == Dialect::Mssql {
+                    session
+                        .execute_trusted_script_async(sql, QueryOptions::new())
+                        .await?;
+                } else {
+                    session.execute_async(sql, QueryOptions::new()).await?;
+                }
+            }
+            Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
+        }
+    }
+    Ok(())
 }
 
 async fn execute_ops_on_tx<'s>(
@@ -944,17 +950,23 @@ async fn execute_ops_on_tx<'s>(
             )
             .await?;
     }
-    run_steps_in_tx(tx, &steps).await
+    run_steps_in_tx(tx, dialect, &steps).await
 }
 
 async fn run_steps_in_tx<'s>(
     tx: &mut (dyn Transaction<'s> + 's),
+    dialect: Dialect,
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
         match step {
             Step::Sql(sql) => {
-                tx.execute_async(sql, QueryOptions::new()).await?;
+                if dialect == Dialect::Mssql {
+                    tx.execute_trusted_script_async(sql, QueryOptions::new())
+                        .await?;
+                } else {
+                    tx.execute_async(sql, QueryOptions::new()).await?;
+                }
             }
             Step::Sqlite(task) => {
                 sqlite::run_task(tx, task).await?;

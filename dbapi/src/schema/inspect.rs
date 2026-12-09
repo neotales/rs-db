@@ -167,8 +167,8 @@ pub(crate) async fn list_tables(
     rows.iter()
         .map(|row| {
             Ok(TableInfo {
-                name: row.get("name")?,
-                schema: row.get("schema")?,
+                name: read_text_named(row, "name")?,
+                schema: read_text_named(row, "schema")?,
             })
         })
         .collect()
@@ -652,8 +652,8 @@ pub(crate) async fn list_views(
     rows.iter()
         .map(|row| {
             Ok(ViewInfo {
-                name: row.get("name")?,
-                schema: row.get("schema")?,
+                name: read_text_named(row, "name")?,
+                schema: read_text_named(row, "schema")?,
                 definition: read_opt_text_cell(row, "definition")?.unwrap_or_default(),
             })
         })
@@ -681,7 +681,7 @@ pub(crate) async fn list_types(
         .await?;
     rows.iter()
         .map(|row| {
-            let kind = match row.get::<String>("kind")?.as_str() {
+            let kind = match read_text_named(row, "kind")?.as_str() {
                 "c" => TypeKind::Composite,
                 "d" => TypeKind::Domain,
                 "e" => TypeKind::Enum,
@@ -690,8 +690,8 @@ pub(crate) async fn list_types(
                 _ => TypeKind::Base,
             };
             Ok(UserTypeInfo {
-                name: row.get("name")?,
-                schema: row.get("schema")?,
+                name: read_text_named(row, "name")?,
+                schema: read_text_named(row, "schema")?,
                 kind,
             })
         })
@@ -773,8 +773,8 @@ fn parse_column_row(dialect: Dialect, row: &Row) -> Result<ColumnInfo, DbError> 
         default = None;
     }
     Ok(ColumnInfo {
-        name: row.get("name")?,
-        type_name: row.get("type_name")?,
+        name: read_text_named(row, "name")?,
+        type_name: read_text_named(row, "type_name")?,
         nullable: read_bool_named(row, "nullable")?,
         default,
         auto_increment: read_opt_bool_named(row, "auto_increment")?.unwrap_or(false),
@@ -787,7 +787,7 @@ fn parse_index_rows(rows: &[Row]) -> Result<Vec<IndexInfo>, DbError> {
         .map(|row| {
             let cols = read_opt_text_cell(row, "columns")?;
             Ok(IndexInfo {
-                name: row.get("name")?,
+                name: read_text_named(row, "name")?,
                 columns: cols.map_or_default(|s| s.split(',').map(str::to_owned).collect()),
                 unique: read_bool_named(row, "is_unique")?,
                 primary: read_bool_named(row, "is_primary")?,
@@ -798,22 +798,21 @@ fn parse_index_rows(rows: &[Row]) -> Result<Vec<IndexInfo>, DbError> {
 
 fn parse_fk_row(row: &Row) -> Result<ForeignKeyInfo, DbError> {
     let parse_cols = |col: &str| -> Result<Vec<String>, DbError> {
-        Ok(row
-            .get::<String>(col)?
+        Ok(read_text_named(row, col)?
             .split(',')
             .map(str::to_owned)
             .collect())
     };
     let parse_action = |col: &str| -> Result<ReferentialAction, DbError> {
-        let raw: String = row.get(col)?;
+        let raw = read_text_named(row, col)?;
         let normalized = raw.replace('_', " ");
         ReferentialAction::parse(&normalized).ok_or_else(|| DbError::new(ErrorKind::Decode))
     };
     Ok(ForeignKeyInfo {
         name: read_opt_text_cell(row, "name")?,
         columns: parse_cols("columns")?,
-        foreign_schema: row.get("foreign_schema")?,
-        foreign_table: row.get("foreign_table")?,
+        foreign_schema: read_text_named(row, "foreign_schema")?,
+        foreign_table: read_text_named(row, "foreign_table")?,
         foreign_columns: parse_cols("foreign_columns")?,
         on_update: parse_action("on_update")?,
         on_delete: parse_action("on_delete")?,
@@ -845,10 +844,23 @@ fn read_opt_bool_named(row: &Row, col: &str) -> Result<Option<bool>, DbError> {
     }
 }
 
+fn read_text_named(row: &Row, col: &str) -> Result<String, DbError> {
+    match row.value_ref(col)? {
+        Value::Text(s) => Ok(s.clone()),
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| DbError::new(ErrorKind::Decode)),
+        _ => Err(DbError::new(ErrorKind::WrongType)),
+    }
+}
+
 fn read_opt_text_cell(row: &Row, col: &str) -> Result<Option<String>, DbError> {
     match row.value_ref(col)? {
         Value::Null(_) => Ok(None),
         Value::Text(s) => Ok(Some(s.clone())),
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .map(|s| Some(s.to_owned()))
+            .map_err(|_| DbError::new(ErrorKind::Decode)),
         _ => Err(DbError::new(ErrorKind::WrongType)),
     }
 }
