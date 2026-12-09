@@ -344,8 +344,8 @@ pub(crate) async fn list_columns(
                 ("database = currentDatabase() and table = {p1:String}", opts.bind_text(table_ref.table.as_str()))
             };
             let sql = format!(
-                "select name, type as type_name, startsWith(type, 'Nullable(') as nullable, \
-                 nullIf(default_expression, '') as default_value, 0 as auto_increment, \
+                "select name, type as type_name, toInt64(startsWith(type, 'Nullable(')) as nullable, \
+                 nullIf(default_expression, '') as default_value, toInt64(0) as auto_increment, \
                  nullIf(comment, '') as comment from system.columns where {db_filter} order by position"
             );
             target.fetch_all(&sql, bind_opts).await?
