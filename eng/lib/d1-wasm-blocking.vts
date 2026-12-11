@@ -1,0 +1,137 @@
+// Verification helpers for the wasm32 blocking-feature gate.
+
+export interface CheckResult {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export const EXPECTED: readonly string[] = [
+  "neotales-dbapi's blocking feature is unsupported on wasm32; disable it and consult your provider's supported APIs",
+  "neotales-dbapi's pool feature is unsupported on wasm32; disable it and consult your provider's supported APIs",
+];
+
+export const SUMMARY =
+  "error: could not compile `neotales-dbapi` (lib) due to 2 previous errors";
+
+export const COMMAND: readonly string[] = [
+  "cargo",
+  "check",
+  "--target",
+  "wasm32-unknown-unknown",
+  "-p",
+  "neotales-dbapi",
+  "-p",
+  "neotales-dbapi-d1",
+  "--all-features",
+  "--message-format=json",
+];
+
+function splitLinesLikePython(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const withoutTrailing = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text;
+  if (withoutTrailing.length === 0) {
+    return [];
+  }
+  return withoutTrailing.split(/\r?\n/);
+}
+
+function sameStringArray(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function verify(result: CheckResult): boolean {
+  if (result.code === 0) {
+    return false;
+  }
+
+  const errors: unknown[] = [];
+  const finished: unknown[] = [];
+
+  function collect(message: unknown): void {
+    if (typeof message !== "object" || message === null || Array.isArray(message)) {
+      throw new TypeError("invalid compiler message");
+    }
+    const msg = message as Record<string, unknown>;
+    if (msg.level === "error" || msg.level === "failure-note") {
+      errors.push(msg.message);
+    }
+    const children = msg.children;
+    if (children !== undefined) {
+      if (!Array.isArray(children)) {
+        throw new TypeError("invalid message children");
+      }
+      for (const child of children) {
+        collect(child);
+      }
+    }
+  }
+
+  try {
+    for (const line of splitLinesLikePython(result.stdout)) {
+      const record = JSON.parse(line) as unknown;
+      if (typeof record !== "object" || record === null || Array.isArray(record)) {
+        return false;
+      }
+      const obj = record as Record<string, unknown>;
+      if (obj.reason === "compiler-message") {
+        if (!("message" in obj)) {
+          return false;
+        }
+        collect(obj.message);
+      } else if (obj.reason === "build-finished") {
+        finished.push(obj.success);
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  const stderrErrors = splitLinesLikePython(result.stderr).filter((line) =>
+    /^error(?:\[.*?\])?:/.test(line),
+  );
+  const sortedErrors = [...errors].map((item) => String(item)).sort();
+  const sortedExpected = [...EXPECTED].sort();
+  return (
+    errors.every((item) => typeof item === "string") &&
+    sameStringArray(sortedErrors, sortedExpected) &&
+    sameStringArray(finished, [false]) &&
+    sameStringArray(stderrErrors, [SUMMARY])
+  );
+}
+
+export function runGate(
+  execFn: () => CheckResult,
+  logInfo: (message: string) => void,
+  logError: (message: string) => void,
+): number {
+  let valid = false;
+  try {
+    const result = execFn();
+    valid = verify(result);
+  } catch {
+    valid = false;
+  }
+
+  if (!valid) {
+    // Cargo output may contain sensitive paths or data; never print it here.
+    logError("::error::wasm blocking check did not produce exactly the expected diagnostic");
+    return 1;
+  }
+  logInfo("wasm blocking check produced exactly the expected diagnostic");
+  return 0;
+}

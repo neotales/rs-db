@@ -1,0 +1,87 @@
+// Verify that TAG matches the shared package.version of all 24 publishable crates.
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
+
+const MANIFESTS: ReadonlyArray<readonly [string, string]> = [
+  ["neotales-klickhouse", "klickhouse/Cargo.toml"],
+  ["neotales-libsql", "libsql/Cargo.toml"],
+  ["neotales-tokio-postgres", "tokio-postgres/Cargo.toml"],
+  ["neotales-dbapi-macros", "dbapi-macros/Cargo.toml"],
+  ["neotales-dbapi", "dbapi/Cargo.toml"],
+  ["neotales-dbapi-resilience", "dbapi-resilience/Cargo.toml"],
+  ["neotales-dbapi-tls", "dbapi-tls/Cargo.toml"],
+  ["neotales-migration", "migration/Cargo.toml"],
+  ["neotales-mysql-wire", "mysql-wire/Cargo.toml"],
+  ["neotales-dbapi-d1", "dbapi-d1/Cargo.toml"],
+  ["neotales-dbapi-sqlite", "dbapi-sqlite/Cargo.toml"],
+  ["neotales-dbapi-libsql", "dbapi-libsql/Cargo.toml"],
+  ["neotales-dbapi-mysql", "dbapi-mysql/Cargo.toml"],
+  ["neotales-dbapi-mariadb", "dbapi-mariadb/Cargo.toml"],
+  ["neotales-dbapi-mssql", "dbapi-mssql/Cargo.toml"],
+  ["neotales-dbapi-clickhouse", "dbapi-clickhouse/Cargo.toml"],
+  ["neotales-dbapi-postgres", "dbapi-postgres/Cargo.toml"],
+  ["neotales-migration-sqlite", "migration-sqlite/Cargo.toml"],
+  ["neotales-migration-libsql", "migration-libsql/Cargo.toml"],
+  ["neotales-migration-mysql", "migration-mysql/Cargo.toml"],
+  ["neotales-migration-mariadb", "migration-mariadb/Cargo.toml"],
+  ["neotales-migration-mssql", "migration-mssql/Cargo.toml"],
+  ["neotales-migration-clickhouse", "migration-clickhouse/Cargo.toml"],
+  ["neotales-migration-postgres", "migration-postgres/Cargo.toml"],
+];
+
+function asTable(value: unknown): TomlTable | null {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as TomlTable;
+  }
+  return null;
+}
+
+function main(): number {
+  const versions: Record<string, string> = {};
+
+  for (const [name, manifestPath] of MANIFESTS) {
+    const parsed = parseToml(readTextFile(manifestPath));
+    const pkg = asTable(parsed["package"]);
+    if (!pkg) {
+      console.error(`${manifestPath} has no [package] table`);
+      return 1;
+    }
+    const version = pkg["version"];
+    if (typeof version !== "string") {
+      console.error(
+        `${manifestPath} [package] version is not a literal string. Each crate must carry the published version.`,
+      );
+      return 1;
+    }
+    versions[name] = version;
+  }
+
+  const tag = process.env.TAG ?? "";
+  if (!tag) {
+    console.error("TAG environment variable is not set");
+    return 1;
+  }
+
+  console.log(`tag: ${tag}`);
+  for (const [name, version] of Object.entries(versions)) {
+    console.log(`${name}: ${version}`);
+  }
+
+  const distinct = new Set(Object.values(versions));
+  if (distinct.size !== 1) {
+    console.log(`::error::the crates carry different versions: ${JSON.stringify(versions)}`);
+    return 1;
+  }
+
+  const expected = `v${[...distinct][0]}`;
+  if (tag !== expected) {
+    console.log(`::error::tag ${tag} does not match ${expected}`);
+    return 1;
+  }
+
+  return 0;
+}
+
+process.exitCode = main();

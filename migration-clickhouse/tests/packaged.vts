@@ -1,0 +1,184 @@
+// Run a consumer of an isolated source archive, never the checkout's library.
+
+import { createSync, extractSync, type CreateSource } from "vael:archive";
+import { execSync } from "vael:exec";
+import { copyFile, mkdir, readDir, readTextFile, remove, writeTextFile } from "vael:fs";
+import { diskUsage } from "vael:os/sysinfo";
+import { posix as path } from "vael:path";
+import { mkdtempSync } from "node:fs";
+import { homedir } from "node:os";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
+
+function asTable(value: unknown): TomlTable | null {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as TomlTable;
+  }
+  return null;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function copyDirRecursive(src: string, dst: string): void {
+  mkdir(dst, { recursive: true });
+  for (const entry of readDir(src)) {
+    const srcPath = path.join(src, entry.name);
+    const dstPath = path.join(dst, entry.name);
+    if (entry.isDirectory) {
+      copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isFile) {
+      copyFile(srcPath, dstPath, { overwrite: true });
+    }
+  }
+}
+
+function main(): number {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const workspace = path.dirname(path.dirname(scriptDir));
+  const cache = path.join(homedir(), ".cache/neotales/plab-clickhouse-experimental-tmp");
+  mkdir(cache, { recursive: true });
+
+  const minFreeBytes = 8 * 1024 ** 3;
+  if (diskUsage(cache).availableBytes < minFreeBytes) {
+    console.error("packaged consumer requires at least 8 GiB free");
+    return 1;
+  }
+
+  const members = ["dbapi", "dbapi-clickhouse", "klickhouse", "migration", "migration-clickhouse"];
+  const rawManifest = readTextFile(path.join(workspace, "Cargo.toml"));
+  const memberList = members.map((name) => `"${name}"`).join(", ");
+  const manifest = rawManifest.replace(
+    /\[workspace\][\s\S]*?(?=\[workspace\.package\])/,
+    `[workspace]\nresolver = "3"\nmembers = [${memberList}]\n`,
+  );
+
+  const tempRoot = mkdtempSync(path.join(cache, "consumer-"));
+  try {
+    const bundle = path.join(tempRoot, "source.tar");
+    const lsFiles = execSync(["git", "ls-files", "-z", "--", ...members], {
+      cwd: workspace,
+      stdout: "piped",
+      stderr: "piped",
+    });
+    if (!lsFiles.success) {
+      console.error(lsFiles.errorText() || "git ls-files failed");
+      return 1;
+    }
+
+    const tracked = lsFiles.text().split("\0").filter((name) => name.length > 0);
+    const rewrittenManifestPath = path.join(tempRoot, "Cargo.toml.rewritten");
+    writeTextFile(rewrittenManifestPath, manifest);
+
+    const sources: CreateSource[] = tracked.map((name) => ({
+      path: path.join(workspace, name),
+      archivePath: name,
+    }));
+    sources.push({ path: rewrittenManifestPath, archivePath: "Cargo.toml" });
+    sources.push({ path: path.join(workspace, "Cargo.lock"), archivePath: "Cargo.lock" });
+
+    createSync(bundle, sources, { format: "tar", overwrite: true });
+
+    const source = path.join(tempRoot, "source");
+    mkdir(source, { recursive: true });
+    extractSync(bundle, source, { format: "tar", overwrite: true });
+
+    const consumer = path.join(tempRoot, "consumer");
+    mkdir(path.join(consumer, "tests/support"), { recursive: true });
+    copyFile(path.join(source, "Cargo.lock"), path.join(consumer, "Cargo.lock"), {
+      overwrite: true,
+    });
+    const fixture = path.join(source, "migration-clickhouse/tests");
+    copyFile(path.join(fixture, "live.rs"), path.join(consumer, "tests/live.rs"), {
+      overwrite: true,
+    });
+    copyDirRecursive(path.join(fixture, "support"), path.join(consumer, "tests/support"));
+
+    const tables = parseToml(manifest);
+    const ws = asTable(tables["workspace"]);
+    const wsDeps = asTable(ws?.["dependencies"]);
+    const tokioTable = asTable(wsDeps?.["tokio"]);
+    const tokioVersion = asString(tokioTable?.["version"]);
+    const getrandomVersion = asString(wsDeps?.["getrandom"]);
+
+    const mcManifest = parseToml(readTextFile(path.join(source, "migration-clickhouse/Cargo.toml")));
+    const mcDevDeps = asTable(mcManifest["dev-dependencies"]);
+    const testcontainersVersion = asString(mcDevDeps?.["testcontainers"]);
+
+    if (!tokioVersion || !getrandomVersion || !testcontainersVersion) {
+      console.error("failed to extract workspace dependency versions from Cargo.toml");
+      return 1;
+    }
+
+    writeTextFile(
+      path.join(consumer, "Cargo.toml"),
+      `
+[workspace]
+resolver = "3"
+[package]
+name = "clickhouse-packaged-consumer"
+version = "0.0.0"
+edition = "2024"
+[features]
+experimental-native-migrations = ["neotales-migration-clickhouse/experimental-native-migrations"]
+[dependencies]
+neotales-dbapi = { path = "../source/dbapi" }
+neotales-dbapi-clickhouse = { path = "../source/dbapi-clickhouse" }
+neotales-migration = { path = "../source/migration" }
+neotales-migration-clickhouse = { path = "../source/migration-clickhouse", default-features = false }
+getrandom = "${getrandomVersion}"
+testcontainers = "${testcontainersVersion}"
+tokio = { version = "${tokioVersion}", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+`,
+    );
+
+    const targetDir = path.join(homedir(), ".cache/neotales/plab-clickhouse-experimental-target");
+    const childEnv: Record<string, string> = {
+      TMPDIR: cache,
+      CARGO_TARGET_DIR: targetDir,
+    };
+
+    const cases: ReadonlyArray<readonly [readonly string[], string]> = [
+      [[], "the_backend_fails_closed_on_the_fetch_only_provider"],
+      [
+        ["--features", "experimental-native-migrations"],
+        "experimental_dependency_recovery_contract",
+      ],
+    ];
+
+    for (const [features, selected] of cases) {
+      const command = ["cargo", "test", "--offline", "--test", "live", ...features];
+      const listing = execSync([...command, "--", "--ignored", "--list"], {
+        cwd: consumer,
+        env: childEnv,
+        stdout: "piped",
+        stderr: "piped",
+      });
+      if (!listing.success) {
+        if (listing.text().length > 0) process.stdout.write(listing.text());
+        if (listing.errorText().length > 0) process.stderr.write(listing.errorText());
+        console.error(`consumer test listing failed: ${selected}`);
+        return 1;
+      }
+      if (!listing.lines().includes(`${selected}: test`)) {
+        console.error(`missing consumer test: ${selected}`);
+        return 1;
+      }
+      console.log(`packaged consumer: ${selected}`);
+      execSync([...command, "--", "--ignored", "--exact", selected, "--nocapture"], {
+        cwd: consumer,
+        env: childEnv,
+        stdout: "inherit",
+        stderr: "inherit",
+      }).validate();
+    }
+  } finally {
+    remove(tempRoot, { recursive: true });
+  }
+
+  return 0;
+}
+
+process.exitCode = main();

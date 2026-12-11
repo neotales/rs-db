@@ -1,0 +1,168 @@
+// Classifier and dry-run helpers for workspace package publishing preflight.
+
+import { execSync } from "vael:exec";
+
+export const PACKAGES: readonly string[] = [
+  "neotales-klickhouse",
+  "neotales-libsql",
+  "neotales-tokio-postgres",
+  "neotales-dbapi-macros",
+  "neotales-dbapi",
+  "neotales-dbapi-resilience",
+  "neotales-dbapi-tls",
+  "neotales-migration",
+  "neotales-mysql-wire",
+  "neotales-dbapi-d1",
+  "neotales-dbapi-sqlite",
+  "neotales-dbapi-libsql",
+  "neotales-dbapi-mysql",
+  "neotales-dbapi-mariadb",
+  "neotales-dbapi-mssql",
+  "neotales-dbapi-clickhouse",
+  "neotales-dbapi-postgres",
+  "neotales-migration-sqlite",
+  "neotales-migration-libsql",
+  "neotales-migration-mysql",
+  "neotales-migration-mariadb",
+  "neotales-migration-mssql",
+  "neotales-migration-clickhouse",
+  "neotales-migration-postgres",
+];
+
+const NO_MATCHING = /no matching package named `([^`]+)` found/g;
+const SELECT_VERSION =
+  /failed to select a version for the requirement `([^`=<>~^ ]+)\s*(?:[=<>~^]+)\s*([^`]+)`/g;
+const ANSI = /\x1b\[[0-9;]*m/g;
+const ERROR_LINE = /^error(?:\[E[0-9]+\])?: (.+)$/gm;
+
+interface MetadataPackage {
+  readonly name?: unknown;
+  readonly version?: unknown;
+}
+
+interface CargoMetadata {
+  readonly packages?: unknown;
+}
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+export function normalizeRequirement(text: string): string {
+  const value = text.trim().replace(/^"+|"+$/g, "").trim();
+  return value.replace(/^[=<>~^]+\s*/, "");
+}
+
+export function workspaceVersions(root: string): Record<string, string> {
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    cwd: root,
+    stdout: "piped",
+    stderr: "piped",
+  });
+  if (!output.success) {
+    throw new Error(output.errorText() || "cargo metadata failed");
+  }
+  const parsed = JSON.parse(output.text()) as CargoMetadata;
+  const packages = Array.isArray(parsed.packages) ? (parsed.packages as MetadataPackage[]) : [];
+  const versions: Record<string, string> = {};
+  for (const pkg of packages) {
+    if (typeof pkg.name === "string" && typeof pkg.version === "string") {
+      versions[pkg.name] = pkg.version;
+    }
+  }
+  return versions;
+}
+
+export function classify(
+  rawOutput: string,
+  status: number,
+  packageName: string,
+  versions: Record<string, string>,
+): [boolean, string] {
+  if (status === 0) {
+    return [true, "packaged and verified"];
+  }
+
+  // CI sets CARGO_TERM_COLOR=always, so strip SGR escapes before matching text.
+  const output = stripAnsi(rawOutput);
+
+  const expected = versions[packageName];
+  if (expected === undefined) {
+    return [false, `${packageName} is not a workspace package`];
+  }
+
+  if (output.includes("failed to verify package tarball")) {
+    return [false, "tarball verification failed"];
+  }
+  if (!output.includes("error: failed to prepare local package for uploading")) {
+    return [false, "unexpected cargo publish failure"];
+  }
+  if (!output.includes("location searched: crates.io index")) {
+    return [false, "failure was not an unpublished crates.io resolution"];
+  }
+
+  const names: string[] = [];
+  for (const match of output.matchAll(NO_MATCHING)) {
+    if (match[1] !== undefined) {
+      names.push(match[1]);
+    }
+  }
+  const requirements: Array<[string, string]> = [];
+  for (const match of output.matchAll(SELECT_VERSION)) {
+    if (match[1] !== undefined && match[2] !== undefined) {
+      requirements.push([match[1], match[2]]);
+    }
+  }
+
+  if (names.length === 0 && requirements.length === 0) {
+    return [false, "no internal dependency named in the resolution failure"];
+  }
+
+  for (const name of names) {
+    const depVersion = versions[name];
+    if (depVersion === undefined) {
+      return [false, `unpublished dependency \`${name}\` is not a workspace package`];
+    }
+    if (depVersion !== expected) {
+      return [
+        false,
+        `workspace dependency \`${name}\` is ${depVersion}, but ${packageName} is ${expected}`,
+      ];
+    }
+  }
+
+  for (const [name, requirement] of requirements) {
+    const depVersion = versions[name];
+    if (depVersion === undefined) {
+      return [false, `version conflict for external package \`${name}\``];
+    }
+    if (depVersion !== expected) {
+      return [
+        false,
+        `workspace dependency \`${name}\` is ${depVersion}, but ${packageName} is ${expected}`,
+      ];
+    }
+    if (normalizeRequirement(requirement) !== expected) {
+      return [
+        false,
+        `\`${name}\` requirement is ${requirement.trim()}, not the shared ${expected}`,
+      ];
+    }
+  }
+
+  const wrappers = [
+    "failed to prepare local package for uploading",
+    "failed to get",
+    "failed to select a version for the requirement",
+    "no matching package named",
+  ];
+  for (const match of output.matchAll(ERROR_LINE)) {
+    const message = match[1] ?? "";
+    if (wrappers.some((prefix) => message.startsWith(prefix))) {
+      continue;
+    }
+    return [false, `unexpected error line: ${message}`];
+  }
+
+  return [true, "expected unpublished workspace dependency"];
+}

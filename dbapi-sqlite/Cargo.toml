@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-sqlite"
 description = "SQLite provider for neotales-dbapi built directly on rusqlite"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,13 +18,13 @@ default = ["bundled"]
 bundled = ["rusqlite/bundled"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.4" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 rusqlite = { version = "0.43", default-features = false, features = ["cache", "column_decltype", "hooks"] }
 tokio = { version = "1.47", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 futures-util.workspace = true
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.4", features = ["blocking", "macros"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5", features = ["blocking", "macros"] }
 neotales-resilience.workspace = true
 rusqlite = { version = "0.43", default-features = false, features = ["cache", "column_decltype"] }
 tempfile.workspace = true

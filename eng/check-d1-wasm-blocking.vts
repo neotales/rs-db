@@ -1,0 +1,25 @@
+// Require the sole intentional blocking-feature error from Cargo's wasm check.
+
+import { execSync } from "vael:exec";
+import process from "node:process";
+import { COMMAND, runGate, type CheckResult } from "./lib/d1-wasm-blocking.vts";
+
+function runCargoCheck(): CheckResult {
+  const output = execSync(COMMAND, {
+    stdout: "piped",
+    stderr: "piped",
+    // Force a colour-free child process so the summary regex matches plain `error:`.
+    env: { CARGO_TERM_COLOR: "never" },
+  });
+  return {
+    code: output.code,
+    stdout: output.text(),
+    stderr: output.errorText(),
+  };
+}
+
+process.exitCode = runGate(
+  runCargoCheck,
+  (msg) => console.log(msg),
+  (msg) => console.error(msg),
+);

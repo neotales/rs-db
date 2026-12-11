@@ -20,15 +20,16 @@ together so internal exact requirements resolve locally.
 Run the checked operation instead of editing by hand:
 
 ```sh
-python3 eng/version-consistency.py --verify
-python3 eng/version-consistency.py --set 0.3.1
+vjs eng/version-consistency.vts
+VERSION_SET=0.3.1 vjs eng/version-consistency.vts
 cargo build --workspace
 git diff --stat
 ```
 
-`--verify` fails if any workspace package disagrees or any internal exact
-requirement is not `=X`. `--set` rewrites both forms in all 24 member manifests.
-It deliberately does not touch `neotales-resilience`: that is an external crate
+With no `VERSION_SET`, `eng/version-consistency.vts` fails if any workspace
+package disagrees or any internal exact requirement is not `=X`. With
+`VERSION_SET`, it rewrites both forms in all 24 member manifests. It
+deliberately does not touch `neotales-resilience`: that is an external crate
 published from `neotales/rs-retry`, not a path dependency in this repository.
 
 Commit the version change and the updated `Cargo.lock`, push, then tag that
@@ -163,7 +164,7 @@ version equals the crate under test, the cause must be the crates.io index, and
 the failure must be a resolution failure. An unpublished external crate, a
 wrong internal requirement, a manifest error, or a tarball verification failure
 fails the job. The same classifier is tested on every CI run by
-`python3 eng/package-preflight.py --self-test`, including the negative cases.
+`vjs test eng/package-preflight.test.vts`, including the negative cases.
 The publish job uploads in dependency order and retries only the same
 verified index-lag condition, plus HTTP 429. Any other failure stops the run at
 that crate, so a real error cannot be hidden behind 20 retries.
@@ -180,8 +181,8 @@ everywhere rather than publish under an unowned name.
    internal exact dependency requirement:
 
    ```sh
-   python3 eng/version-consistency.py --set X.Y.Z
-   python3 eng/version-consistency.py --verify
+   VERSION_SET=X.Y.Z vjs eng/version-consistency.vts
+   vjs eng/version-consistency.vts
    cargo build --workspace
    ```
 
@@ -244,8 +245,8 @@ Two failure classes need different handling:
 
 | Symptom | Cause |
 | --- | --- |
-| `version` job: tag does not match `vX.Y.Z` | A manifest version and the tag disagree, or the manifests disagree. Delete the tag, run `eng/version-consistency.py --set`, fix, re-tag. |
-| `version` job: internal requirement mismatch | `eng/version-consistency.py --verify` found a path dependency whose exact version differs from the package version. Run `--set` and commit every manifest. |
+| `version` job: tag does not match `vX.Y.Z` | A manifest version and the tag disagree, or the manifests disagree. Delete the tag, run `VERSION_SET=X.Y.Z vjs eng/version-consistency.vts`, fix, re-tag. |
+| `version` job: internal requirement mismatch | `vjs eng/version-consistency.vts` found a path dependency whose exact version differs from the package version. Run with `VERSION_SET` and commit every manifest. |
 | `check` job: dry run fails with `no matching package named` | An internal dependency is not on crates.io yet. Expected before the first upload and on a releasing commit; the publish job handles it. The classifier rejects an unpublished external crate, a wrong requirement version, or a non-index cause. |
 | Publish job: OIDC exchange fails | The crate does not exist yet, or the trusted publisher does not match: wrong repository, wrong workflow filename, or an environment name set on one side only. |
 | Publish job: version already uploaded | The version was published before, usually by the manual first release or an earlier partial run. The job skips it. Do not bump the version unless the uploaded content is wrong. |

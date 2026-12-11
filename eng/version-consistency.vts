@@ -1,0 +1,232 @@
+// Check or set the shared version across this workspace's publishable crates.
+//
+// Every first-party manifest carries the same literal `version`, and every
+// internal path dependency pins that version exactly (`=X`).
+//
+// Usage:
+//     vjs eng/version-consistency.vts
+//     VERSION_SET=0.0.0-alpha.5 vjs eng/version-consistency.vts
+
+import { execSync } from "vael:exec";
+import { readTextFile, writeTextFile } from "vael:fs";
+import { posix as path } from "vael:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { parseToml, type TomlTable } from "./lib/toml.vts";
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+const MANIFESTS: readonly string[] = [
+  "dbapi/Cargo.toml",
+  "dbapi-resilience/Cargo.toml",
+  "dbapi-macros/Cargo.toml",
+  "dbapi-tls/Cargo.toml",
+  "mysql-wire/Cargo.toml",
+  "dbapi-clickhouse/Cargo.toml",
+  "dbapi-d1/Cargo.toml",
+  "dbapi-libsql/Cargo.toml",
+  "dbapi-mariadb/Cargo.toml",
+  "dbapi-mssql/Cargo.toml",
+  "dbapi-mysql/Cargo.toml",
+  "dbapi-postgres/Cargo.toml",
+  "dbapi-sqlite/Cargo.toml",
+  "klickhouse/Cargo.toml",
+  "libsql/Cargo.toml",
+  "migration/Cargo.toml",
+  "migration-clickhouse/Cargo.toml",
+  "migration-libsql/Cargo.toml",
+  "migration-mariadb/Cargo.toml",
+  "migration-mssql/Cargo.toml",
+  "migration-mysql/Cargo.toml",
+  "migration-postgres/Cargo.toml",
+  "migration-sqlite/Cargo.toml",
+  "tokio-postgres/Cargo.toml",
+];
+
+const PACKAGE_SECTION = /^\[package\]\s*$/;
+const SECTION = /^\[[^\]]+\]\s*$/;
+const PACKAGE_VERSION = /^version\s*=\s*"([^"]+)"\s*$/;
+const PATH_DEP_VERSION = /version\s*=\s*"=([^"]+)"/;
+
+interface MetadataPackage {
+  readonly name?: unknown;
+  readonly version?: unknown;
+}
+
+interface CargoMetadata {
+  readonly packages?: unknown;
+}
+
+function asTable(value: unknown): TomlTable | null {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as TomlTable;
+  }
+  return null;
+}
+
+function collectInternalPathDeps(depTable: TomlTable | null, out: string[]): void {
+  if (!depTable) {
+    return;
+  }
+  for (const [depName, rawSpec] of Object.entries(depTable)) {
+    const spec = asTable(rawSpec);
+    if (!spec) {
+      continue;
+    }
+    const depPath = spec["path"];
+    if (typeof depPath !== "string" || !depPath.startsWith("../")) {
+      continue;
+    }
+    const ver = spec["version"];
+    if (typeof ver !== "string" || !ver.startsWith("=")) {
+      out.push(`<non-exact:${depName}:${String(ver ?? "<unset>")}>`);
+    } else {
+      out.push(ver.slice(1));
+    }
+  }
+}
+
+function parseManifest(manifestPath: string): { packageVersion: string; requirements: string[] } {
+  const parsed = parseToml(readTextFile(manifestPath));
+  const pkg = asTable(parsed["package"]);
+  const packageVersion = pkg ? pkg["version"] : undefined;
+  if (typeof packageVersion !== "string") {
+    throw new Error(`${manifestPath}: no literal [package] version`);
+  }
+
+  const requirements: string[] = [];
+  for (const section of ["dependencies", "dev-dependencies", "build-dependencies"]) {
+    collectInternalPathDeps(asTable(parsed[section]), requirements);
+  }
+  const targets = asTable(parsed["target"]);
+  if (targets) {
+    for (const targetCfg of Object.values(targets)) {
+      const targetTable = asTable(targetCfg);
+      if (!targetTable) {
+        continue;
+      }
+      for (const section of ["dependencies", "dev-dependencies", "build-dependencies"]) {
+        collectInternalPathDeps(asTable(targetTable[section]), requirements);
+      }
+    }
+  }
+
+  return { packageVersion, requirements };
+}
+
+function setManifest(manifestPath: string, newVersion: string): void {
+  const raw = readTextFile(manifestPath);
+  const lines = raw.split(/(\r?\n)/);
+  let inPackage = false;
+  let seenPackageVersion = false;
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 2) {
+    let line = lines[i] ?? "";
+    const ending = lines[i + 1] ?? "";
+    if (i === lines.length - 1 && line === "" && ending === "") {
+      break;
+    }
+
+    if (SECTION.test(line)) {
+      inPackage = PACKAGE_SECTION.test(line);
+      out.push(line + ending);
+      continue;
+    }
+    if (inPackage && !seenPackageVersion && PACKAGE_VERSION.test(line)) {
+      out.push(`version = "${newVersion}"${ending || "\n"}`);
+      seenPackageVersion = true;
+      inPackage = false;
+      continue;
+    }
+    if (line.includes('path = "../')) {
+      line = line.replace(PATH_DEP_VERSION, `version = "=${newVersion}"`);
+    }
+    out.push(line + ending);
+  }
+
+  writeTextFile(manifestPath, out.join(""));
+}
+
+function workspaceMetadata(): CargoMetadata {
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    cwd: ROOT,
+    stdout: "piped",
+    stderr: "piped",
+  });
+  if (!output.success) {
+    throw new Error(output.errorText() || "cargo metadata failed");
+  }
+  return JSON.parse(output.text()) as CargoMetadata;
+}
+
+function verify(): number {
+  const problems: string[] = [];
+  const versions: Record<string, string> = {};
+
+  for (const relative of MANIFESTS) {
+    const manifestPath = path.join(ROOT, relative);
+    const { packageVersion, requirements } = parseManifest(manifestPath);
+    versions[relative] = packageVersion;
+    for (const requirement of requirements) {
+      if (requirement !== packageVersion) {
+        problems.push(
+          `${relative}: package version ${packageVersion} but an internal path dependency requires "=${requirement}"`,
+        );
+      }
+    }
+  }
+
+  const distinct = [...new Set(Object.values(versions))].sort();
+  if (distinct.length !== 1) {
+    for (const [relative, version] of Object.entries(versions).sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+    )) {
+      problems.push(`${relative}: version ${version}`);
+    }
+    problems.push(`manifests carry ${distinct.length} distinct versions: ${JSON.stringify(distinct)}`);
+  } else {
+    console.log(`shared version: ${distinct[0]}`);
+    console.log(`checked ${MANIFESTS.length} manifests and every internal exact requirement`);
+  }
+
+  const metadata = workspaceMetadata();
+  const packages = Array.isArray(metadata.packages) ? (metadata.packages as MetadataPackage[]) : [];
+  const internal: Array<[string, string]> = [];
+  for (const pkg of packages) {
+    if (typeof pkg.name === "string" && typeof pkg.version === "string") {
+      internal.push([pkg.name, pkg.version]);
+    }
+  }
+  internal.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const expected = distinct.length === 1 ? distinct[0] : null;
+  for (const [name, version] of internal) {
+    if (expected !== null && version !== expected) {
+      problems.push(`cargo metadata: ${name} has version ${version}, expected ${expected}`);
+    }
+  }
+
+  for (const problem of problems) {
+    console.error(`error: ${problem}`);
+  }
+  return problems.length > 0 ? 1 : 0;
+}
+
+function setVersion(newVersion: string): number {
+  for (const relative of MANIFESTS) {
+    setManifest(path.join(ROOT, relative), newVersion);
+  }
+  console.log(`set ${MANIFESTS.length} manifests to ${newVersion}`);
+  return 0;
+}
+
+function main(): number {
+  const newVersion = (process.env.VERSION_SET ?? "").trim();
+  if (newVersion.length > 0) {
+    return setVersion(newVersion);
+  }
+  return verify();
+}
+
+process.exitCode = main();

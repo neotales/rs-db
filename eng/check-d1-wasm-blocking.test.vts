@@ -1,0 +1,63 @@
+// Mutation fixtures for the wasm expected-failure gate.
+
+import assert from "vael:assert";
+import { test } from "vael:test";
+import {
+  EXPECTED,
+  runGate,
+  SUMMARY,
+  verify,
+  type CheckResult,
+} from "./lib/d1-wasm-blocking.vts";
+
+function fixture(errors: readonly string[], status = 101, summary?: string): CheckResult {
+  const records: unknown[] = errors.map((error) => ({
+    reason: "compiler-message",
+    message: { level: "error", message: error, children: [] },
+  }));
+  records.push({ reason: "build-finished", success: status === 0 });
+  return {
+    code: status,
+    stdout: records.map((record) => JSON.stringify(record)).join("\n"),
+    stderr: summary === undefined ? SUMMARY : summary,
+  };
+}
+
+test("expected failure", () => {
+  assert(verify(fixture(EXPECTED)));
+});
+
+test("unrelated error", () => {
+  assert(!verify(fixture([...EXPECTED, "unrelated error"])));
+});
+
+test("unexpected success", () => {
+  assert(!verify(fixture(EXPECTED, 0)));
+});
+
+test("extra cargo error", () => {
+  assert(!verify(fixture(EXPECTED, 101, `${SUMMARY}\nerror: unrelated`)));
+});
+
+test("missing or duplicate summary", () => {
+  for (const summary of ["", `${SUMMARY}\n${SUMMARY}`]) {
+    assert(!verify(fixture(EXPECTED, 101, summary)));
+  }
+});
+
+test("malformed output", () => {
+  const result = fixture(EXPECTED);
+  assert(!verify({ ...result, stdout: `${result.stdout}\nnot json` }));
+});
+
+test("no raw output", () => {
+  const result = fixture([...EXPECTED, "secret marker"]);
+  const stderrLines: string[] = [];
+  const exitCode = runGate(
+    () => result,
+    () => {},
+    (msg) => stderrLines.push(msg),
+  );
+  assert.strictEquals(exitCode, 1);
+  assert(!stderrLines.join("\n").includes("secret marker"));
+});

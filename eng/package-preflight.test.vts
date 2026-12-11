@@ -1,0 +1,124 @@
+import assert from "vael:assert";
+import { test } from "vael:test";
+import { classify } from "./lib/package-preflight.vts";
+
+const VERSIONS: Record<string, string> = {
+  "neotales-dbapi": "0.0.0-alpha.0",
+  "neotales-dbapi-sqlite": "0.0.0-alpha.0",
+};
+
+const SELF_TESTS: ReadonlyArray<readonly [string, number, string, boolean]> = [
+  [
+    "expected sibling",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  no matching package named \`neotales-dbapi\` found
+  location searched: crates.io index
+  required by package \`neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)\`
+`,
+    true,
+  ],
+  [
+    "expected sibling with CI colour codes",
+    101,
+    "\x1b[1m\x1b[91merror\x1b[0m: failed to prepare local package for uploading\n\nCaused by:\n  no matching package named `neotales-dbapi` found\n  location searched: crates.io index\n  required by package `neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)`\n",
+    true,
+  ],
+  [
+    "expected sibling by version select",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  failed to select a version for the requirement \`neotales-dbapi = "^0.0.0-alpha.0"\`
+  candidate versions found which didn't match: 0.0.0-alpha.0
+  location searched: crates.io index
+  required by package \`neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)\`
+`,
+    true,
+  ],
+  [
+    "external missing package",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  no matching package named \`totally-external\` found
+  location searched: crates.io index
+  required by package \`neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)\`
+`,
+    false,
+  ],
+  [
+    "internal wrong requirement version",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  failed to select a version for the requirement \`neotales-dbapi = "^0.0.0-alpha.1"\`
+  location searched: crates.io index
+  required by package \`neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)\`
+`,
+    false,
+  ],
+  [
+    "compile failure",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  failed to verify package tarball
+
+Caused by:
+  error[E0425]: cannot find value \`missing\` in this scope
+`,
+    false,
+  ],
+  [
+    "manifest failure",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  failed to parse manifest at \`/tmp/x/Cargo.toml\`
+
+Caused by:
+  no \`version\` field was specified
+`,
+    false,
+  ],
+  [
+    "path resolution mistaken for index lag",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  no matching package named \`neotales-dbapi\` found
+  location searched: \`/tmp/vendor\`
+`,
+    false,
+  ],
+  [
+    "mixed external and internal",
+    101,
+    `error: failed to prepare local package for uploading
+
+Caused by:
+  no matching package named \`neotales-dbapi\` found
+  location searched: crates.io index
+  required by package \`neotales-dbapi-sqlite v0.0.0-alpha.0 (/tmp/x)\`
+  no matching package named \`totally-external\` found
+`,
+    false,
+  ],
+  ["success", 0, "", true],
+];
+
+for (const [label, status, output, expected] of SELF_TESTS) {
+  test(label, () => {
+    const [accepted, reason] = classify(output, status, "neotales-dbapi-sqlite", VERSIONS);
+    assert.strictEquals(accepted, expected, `${label}: ${reason}`);
+  });
+}

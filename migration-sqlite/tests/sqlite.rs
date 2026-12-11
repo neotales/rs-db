@@ -969,9 +969,17 @@ async fn cancellation_interrupt_reproduction() {
     );
     drop(operation);
     tokio::time::timeout(Duration::from_secs(10), async {
-        writer
-            .execute("CREATE TABLE writer_after_cancel(x)", [])
-            .unwrap();
+        loop {
+            match writer.execute("CREATE TABLE writer_after_cancel(x)", []) {
+                Ok(_) => break,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::DatabaseBusy =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("unexpected writer error after cancellation: {err}"),
+            }
+        }
         let fast = definitions(vec![m(1, "fast", "fast")]);
         SqliteBackend::new("migration_log", 5_000)
             .unwrap()

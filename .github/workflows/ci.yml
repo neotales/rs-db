@@ -44,6 +44,8 @@ jobs:
         with:
           cache-key: ci
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Format
         run: >-
           cargo fmt
@@ -59,10 +61,10 @@ jobs:
           -- --check
 
       - name: Version consistency
-        run: python3 eng/version-consistency.py --verify
+        run: vjs eng/version-consistency.vts
 
       - name: Package preflight classifier
-        run: python3 eng/package-preflight.py --self-test
+        run: vjs test eng/package-preflight.test.vts
 
       - name: Clippy
         # Default features. The forks' optional upstream type features are an
@@ -125,8 +127,8 @@ jobs:
           cargo check -p neotales-dbapi -p neotales-dbapi-d1
           cargo check -p neotales-dbapi -p neotales-dbapi-d1 --all-features
           cargo check --target wasm32-unknown-unknown -p neotales-dbapi -p neotales-dbapi-d1
-          python3 eng/test-check-d1-wasm-blocking.py
-          python3 eng/check-d1-wasm-blocking.py
+          vjs test eng/check-d1-wasm-blocking.test.vts
+          vjs eng/check-d1-wasm-blocking.vts
           eng/test-dbapi-d1.sh
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -187,33 +189,12 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       # Every publishable manifest must declare the same minimum, not just the
       # first package cargo happens to list.
       - name: Check the declared minimum Rust version
-        run: |
-          cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  print(
-                      f"::error::{package['name']} must declare "
-                      f'rust-version = "1.100", found {declared or "<unset>"}.'
-                  )
-                  failed = True
-          sys.exit(1 if failed else 0)
-          PY
+        run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
         run: >-

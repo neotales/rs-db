@@ -116,7 +116,7 @@ async fn probe_allowlist_never_accepts_extra_bindings_or_full_prepare_type_error
             assert_eq!(
                 error.kind(),
                 if full_type_error {
-                    ErrorKind::Decode
+                    ErrorKind::WrongType
                 } else {
                     ErrorKind::InvalidArgument
                 }

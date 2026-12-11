@@ -1,0 +1,73 @@
+// Run `cargo publish --dry-run` for every released crate and classify failures.
+//
+// Usage:
+//     vjs eng/package-preflight.vts
+//     PREFLIGHT_ALLOW_DIRTY=1 vjs eng/package-preflight.vts
+//     PREFLIGHT_CLASSIFY_FILE=out.txt PREFLIGHT_PACKAGE=neotales-dbapi PREFLIGHT_STATUS=101 vjs eng/package-preflight.vts
+
+import { execSync } from "vael:exec";
+import { readFile } from "vael:fs";
+import { posix as path } from "vael:path";
+import { Buffer } from "node:buffer";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { classify, PACKAGES, workspaceVersions } from "./lib/package-preflight.vts";
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+function runDryRuns(allowDirty: boolean): number {
+  const versions = workspaceVersions(ROOT);
+  let failed = 0;
+  for (const pkg of PACKAGES) {
+    console.log(`::group::cargo publish --dry-run -p ${pkg}`);
+    const command = ["cargo", "publish", "-p", pkg, "--dry-run", "--locked"];
+    if (allowDirty) {
+      command.push("--allow-dirty");
+    }
+    const result = execSync(command, {
+      cwd: ROOT,
+      stdout: "piped",
+      stderr: "piped",
+    });
+    const output = result.text() + result.errorText();
+    if (output.length > 0) {
+      process.stdout.write(output);
+    }
+    console.log("::endgroup::");
+
+    const [accepted, reason] = classify(output, result.code, pkg, versions);
+    if (accepted) {
+      console.log(`ok: ${pkg}: ${reason}`);
+    } else {
+      console.log(`::error::${pkg} failed preflight: ${reason}`);
+      failed += 1;
+    }
+  }
+  return failed > 0 ? 1 : 0;
+}
+
+function main(): number {
+  const classifyFile = process.env.PREFLIGHT_CLASSIFY_FILE ?? "";
+  if (classifyFile.length > 0) {
+    const pkg = process.env.PREFLIGHT_PACKAGE ?? "";
+    if (!pkg) {
+      console.error("PREFLIGHT_CLASSIFY_FILE requires PREFLIGHT_PACKAGE");
+      return 2;
+    }
+    const statusRaw = process.env.PREFLIGHT_STATUS ?? "101";
+    const status = Number.parseInt(statusRaw, 10);
+    if (!Number.isFinite(status)) {
+      console.error(`invalid PREFLIGHT_STATUS: ${statusRaw}`);
+      return 2;
+    }
+    const output = Buffer.from(readFile(classifyFile)).toString("utf8");
+    const [accepted, reason] = classify(output, status, pkg, workspaceVersions(ROOT));
+    console.log(reason);
+    return accepted ? 0 : 1;
+  }
+
+  const allowDirty = process.env.PREFLIGHT_ALLOW_DIRTY === "1";
+  return runDryRuns(allowDirty);
+}
+
+process.exitCode = main();

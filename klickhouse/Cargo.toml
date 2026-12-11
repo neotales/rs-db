@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "neotales-klickhouse"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 authors = ["Protryon <max.bruce12@gmail.com>"]
 build = "build.rs"
 autolib = false

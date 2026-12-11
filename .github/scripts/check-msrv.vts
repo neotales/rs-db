@@ -1,0 +1,51 @@
+// Verify that every workspace member declares rust-version = "1.100".
+
+import { execSync } from "vael:exec";
+import process from "node:process";
+
+interface MetadataPackage {
+  readonly name?: unknown;
+  readonly rust_version?: unknown;
+}
+
+interface CargoMetadata {
+  readonly packages?: unknown;
+}
+
+const EXPECTED_MSRV = "1.100";
+
+function main(): number {
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    stdout: "piped",
+    stderr: "piped",
+  });
+  if (!output.success) {
+    const errText = output.errorText();
+    console.error(errText || "cargo metadata failed");
+    return 1;
+  }
+
+  const parsed = JSON.parse(output.text()) as CargoMetadata;
+  const packages = Array.isArray(parsed.packages) ? (parsed.packages as MetadataPackage[]) : [];
+  if (packages.length === 0) {
+    console.error("cargo metadata listed no packages");
+    return 1;
+  }
+
+  let failed = false;
+  for (const pkg of packages) {
+    const name = typeof pkg.name === "string" ? pkg.name : "<unknown>";
+    const declared = typeof pkg.rust_version === "string" ? pkg.rust_version : "";
+    console.log(`${name}: rust-version ${declared || "<unset>"}`);
+    if (declared !== EXPECTED_MSRV) {
+      console.log(
+        `::error::${name} must declare rust-version = "${EXPECTED_MSRV}", found ${declared || "<unset>"}.`,
+      );
+      failed = true;
+    }
+  }
+
+  return failed ? 1 : 0;
+}
+
+process.exitCode = main();

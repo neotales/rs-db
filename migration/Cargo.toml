@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration"
 description = "Driver-free validated SQL migration planning and orchestration"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ keywords = ["sql", "migration", "checksum"]
 categories = ["database"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.4" }
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 sha2 = "0.11"
 futures-util = "0.3"
 

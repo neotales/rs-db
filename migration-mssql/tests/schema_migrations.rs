@@ -19,8 +19,7 @@ use testcontainers::{
 };
 
 const IMAGE: &str = "mcr.microsoft.com/mssql/server";
-const TAG: &str =
-    "2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f";
+const TAG: &str = "2022-CU28-GDR1-ubuntu-22.04@sha256:f30bcdd9ede0bc9edcea5423ce88a9aa1d67dd9ff91d0fd69b137a902b27acbb";
 
 fn build_blog_suite() -> SchemaMigrations {
     let published_select = Select::new()

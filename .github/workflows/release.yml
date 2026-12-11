@@ -45,6 +45,8 @@ jobs:
         with:
           cache-key: release
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Format
         run: >-
           cargo fmt
@@ -60,7 +62,7 @@ jobs:
           -- --check
 
       - name: Version consistency
-        run: python3 eng/version-consistency.py --verify
+        run: vjs eng/version-consistency.vts
 
       - name: Clippy
         run: >-
@@ -101,10 +103,10 @@ jobs:
       # workspace sibling at the shared version; an unpublished external crate,
       # a wrong requirement, or a build/tarball failure fails this step.
       - name: Verify the package preflight classifier
-        run: python3 eng/package-preflight.py --self-test
+        run: vjs test eng/package-preflight.test.vts
 
       - name: Package without publishing
-        run: python3 eng/package-preflight.py
+        run: vjs eng/package-preflight.vts
 
   version:
     name: tag matches the crate version
@@ -114,72 +116,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with every publishable manifest
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          manifests = {
-              "neotales-klickhouse": "klickhouse/Cargo.toml",
-              "neotales-libsql": "libsql/Cargo.toml",
-              "neotales-tokio-postgres": "tokio-postgres/Cargo.toml",
-              "neotales-dbapi-macros": "dbapi-macros/Cargo.toml",
-              "neotales-dbapi": "dbapi/Cargo.toml",
-              "neotales-dbapi-resilience": "dbapi-resilience/Cargo.toml",
-              "neotales-dbapi-tls": "dbapi-tls/Cargo.toml",
-              "neotales-migration": "migration/Cargo.toml",
-              "neotales-mysql-wire": "mysql-wire/Cargo.toml",
-              "neotales-dbapi-d1": "dbapi-d1/Cargo.toml",
-              "neotales-dbapi-sqlite": "dbapi-sqlite/Cargo.toml",
-              "neotales-dbapi-libsql": "dbapi-libsql/Cargo.toml",
-              "neotales-dbapi-mysql": "dbapi-mysql/Cargo.toml",
-              "neotales-dbapi-mariadb": "dbapi-mariadb/Cargo.toml",
-              "neotales-dbapi-mssql": "dbapi-mssql/Cargo.toml",
-              "neotales-dbapi-clickhouse": "dbapi-clickhouse/Cargo.toml",
-              "neotales-dbapi-postgres": "dbapi-postgres/Cargo.toml",
-              "neotales-migration-sqlite": "migration-sqlite/Cargo.toml",
-              "neotales-migration-libsql": "migration-libsql/Cargo.toml",
-              "neotales-migration-mysql": "migration-mysql/Cargo.toml",
-              "neotales-migration-mariadb": "migration-mariadb/Cargo.toml",
-              "neotales-migration-mssql": "migration-mssql/Cargo.toml",
-              "neotales-migration-clickhouse": "migration-clickhouse/Cargo.toml",
-              "neotales-migration-postgres": "migration-postgres/Cargo.toml",
-          }
-
-          versions = {}
-          for name, path in manifests.items():
-              with open(path, "rb") as handle:
-                  package = tomllib.load(handle).get("package")
-              if not isinstance(package, dict):
-                  sys.exit(f"{path} has no [package] table")
-              version = package.get("version")
-              if not isinstance(version, str):
-                  sys.exit(
-                      f"{path} [package] version is not a literal string. "
-                      "Each crate must carry the published version."
-                  )
-              versions[name] = version
-
-          tag = os.environ["TAG"]
-          print(f"tag: {tag}")
-          for name, version in versions.items():
-              print(f"{name}: {version}")
-
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              print(f"::error::the crates carry different versions: {versions}")
-              sys.exit(1)
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected}")
-              sys.exit(1)
-          PY
+        run: vjs .github/scripts/check-release-tag.vts
 
   publish:
     name: publish to crates.io
@@ -202,6 +144,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
+
+      - uses: ./.github/actions/setup-vjs
 
       - name: Exchange the OIDC token for a crates.io token
         id: auth
@@ -275,15 +219,7 @@ jobs:
           }
 
           version_of() {
-            python3 - "$1" <<'PY'
-          import sys
-          import tomllib
-          with open(sys.argv[1], "rb") as handle:
-              version = tomllib.load(handle)["package"]["version"]
-          if not isinstance(version, str):
-              raise SystemExit(f"{sys.argv[1]} version is not a string")
-          print(version)
-          PY
+            MANIFEST_PATH="$1" vjs .github/scripts/manifest-version.vts
           }
 
           registry_has() {
@@ -321,8 +257,10 @@ jobs:
               # or a build/tarball failure must stop the run, not retry 20 times.
               classified=$(mktemp)
               printf '%s\n' "$output" > "$classified"
-              if python3 eng/package-preflight.py --classify "$classified" \
-                --package "$package" --status "$status"; then
+              if PREFLIGHT_CLASSIFY_FILE="$classified" \
+                PREFLIGHT_PACKAGE="$package" \
+                PREFLIGHT_STATUS="$status" \
+                vjs eng/package-preflight.vts; then
                 rm -f -- "$classified"
                 echo "retryable index lag for $package (attempt $attempt); waiting 20s"
                 sleep 20

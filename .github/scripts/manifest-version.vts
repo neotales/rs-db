@@ -1,0 +1,38 @@
+// Print package.version from the Cargo.toml specified by MANIFEST_PATH.
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
+
+function asTable(value: unknown): TomlTable | null {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as TomlTable;
+  }
+  return null;
+}
+
+function main(): number {
+  const manifestPath = process.env.MANIFEST_PATH ?? "";
+  if (!manifestPath) {
+    console.error("MANIFEST_PATH environment variable is not set");
+    return 1;
+  }
+
+  const parsed = parseToml(readTextFile(manifestPath));
+  const pkg = asTable(parsed["package"]);
+  if (!pkg) {
+    console.error(`${manifestPath} has no [package] table`);
+    return 1;
+  }
+
+  const version = pkg["version"];
+  if (typeof version !== "string") {
+    console.error(`${manifestPath} version is not a string`);
+    return 1;
+  }
+
+  console.log(version);
+  return 0;
+}
+
+process.exitCode = main();

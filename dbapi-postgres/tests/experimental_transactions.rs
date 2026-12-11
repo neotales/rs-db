@@ -207,7 +207,7 @@ async fn arity_savepoints_preserve_prior_writes_and_support_values_nulls_and_scr
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::Decode
+        ErrorKind::Missing
     );
     assert_eq!(
         tx.fetch("SELECT count(*) AS n FROM quiet_tx_values", &[], limit())
