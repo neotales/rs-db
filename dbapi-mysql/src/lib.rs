@@ -651,7 +651,17 @@ impl Drop for MySqlSession {
     }
 }
 
+impl neotales_dbapi::DiscardableSession for MySqlSession {
+    fn discard(&mut self) {
+        Self::discard(self);
+    }
+}
+
 impl Session for MySqlSession {
+    fn as_discardable(&mut self) -> Option<&mut dyn neotales_dbapi::DiscardableSession> {
+        Some(self)
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(self.dialect)
     }

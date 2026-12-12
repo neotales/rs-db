@@ -278,6 +278,182 @@ async fn mssql_sql_page_source_contract() {
 
 #[tokio::test]
 #[ignore = "requires Docker; run tests/live.sh"]
+#[allow(clippy::too_many_lines)] // One fixture proves the public renderer/provider contract.
+async fn wp2_merge_and_update_output_contract() {
+    use neotales_dbapi::query::{BuiltQuery, prelude::*};
+
+    async fn output(
+        pool: &MssqlPoolProvider,
+        query: BuiltQuery,
+    ) -> Result<Vec<Row>, neotales_dbapi::DbError> {
+        let (sql, options) = query.into_sql_and_options();
+        pool.fetch_all_async(&sql, options).await
+    }
+    fn insert(id: i64, value: &str, other: i64) -> Insert {
+        Insert::into(TableRef::with_schema("dbo", "wp2_items").unwrap())
+            .columns(["tenant", "id", "value", "other_key"])
+            .values((1_i64, id, value, other))
+    }
+    let password = disposable_password();
+    let container = start_mssql(&password).await;
+    assert_no_published_ports(&container);
+    let target = SocketAddr::new(container.get_bridge_ip_address().await.unwrap(), 1433);
+    let port = loopback_proxy(target).await;
+    let provider = connect(port, &password).await;
+    let mut session = provider.acquire_async().await.unwrap();
+    run(
+        session.as_mut(),
+        "CREATE TABLE dbo.wp2_items (tenant BIGINT NOT NULL, id BIGINT NOT NULL, \
+        value NVARCHAR(64) NOT NULL, other_key BIGINT NOT NULL UNIQUE, revoked BIGINT NULL, \
+        seq BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (tenant, id))",
+    )
+    .await;
+    let initial = insert(1, "initial", 10)
+        .on_conflict(["tenant", "id"])
+        .do_nothing()
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    let (sql, options) = initial.into_sql_and_options();
+    assert_eq!(session.execute_async(&sql, options).await.unwrap(), 1);
+
+    let update = Update::table(TableRef::with_schema("dbo", "wp2_items").unwrap())
+        .set("seq", col("seq") + 1_i64)
+        .where_eq("id", 1_i64)
+        .returning("seq")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    let (sql, options) = update.clone().into_sql_and_options();
+    assert_eq!(
+        session
+            .fetch_one_async(&sql, options)
+            .await
+            .unwrap()
+            .read::<i64>("seq")
+            .unwrap(),
+        1
+    );
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    let (sql, options) = update.into_sql_and_options();
+    assert_eq!(
+        tx.fetch_one_async(&sql, options)
+            .await
+            .unwrap()
+            .read::<i64>("seq")
+            .unwrap(),
+        2
+    );
+    tx.commit_async().await.unwrap();
+    drop(session);
+
+    let guarded = insert(1, "ignored", 10)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded_where(["value"], col("value").eq("wrong"))
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    assert!(output(&provider, guarded).await.unwrap().is_empty());
+    let unknown = insert(1, "ignored", 10)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded_where(["value"], col("revoked").eq(1_i64))
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    assert!(output(&provider, unknown).await.unwrap().is_empty());
+    let nullable = insert(1, "source", 10)
+        .on_conflict(["tenant", "id"])
+        .do_update_where(
+            [("value", val("assigned"))],
+            col("value")
+                .eq("initial")
+                .and(col("revoked").is_not_distinct_from(null())),
+        )
+        .returning("value")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    assert!(nullable.sql().contains("[t].[value] = @P5"));
+    assert!(nullable.sql().contains("[value] = @P6"));
+    assert_eq!(
+        output(&provider, nullable).await.unwrap()[0]
+            .read::<String>("value")
+            .unwrap(),
+        "assigned"
+    );
+
+    let mut session = provider.acquire_async().await.unwrap();
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    let query = insert(1, "transaction", 10)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded(["value"])
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    let (sql, options) = query.into_sql_and_options();
+    assert_eq!(
+        tx.fetch_one_async(&sql, options)
+            .await
+            .unwrap()
+            .read::<i64>("id")
+            .unwrap(),
+        1
+    );
+    tx.rollback_async().await.unwrap();
+    drop(session);
+
+    let collision = insert(2, "collision", 10)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded(["value"])
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    assert_eq!(
+        output(&provider, collision).await.unwrap_err().kind(),
+        ErrorKind::Constraint
+    );
+    let first = insert(3, "first", 30)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded(["value"])
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    let second = insert(3, "second", 30)
+        .on_conflict(["tenant", "id"])
+        .do_update_excluded(["value"])
+        .returning("id")
+        .render(neotales_dbapi::Dialect::Mssql)
+        .unwrap();
+    let (first, second) = tokio::join!(output(&provider, first), output(&provider, second));
+    assert_eq!(first.unwrap().len(), 1);
+    assert_eq!(second.unwrap().len(), 1);
+    let rows = provider
+        .fetch_all_async(
+            "SELECT COUNT(*) AS n FROM dbo.wp2_items WHERE id = 3",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].read::<i64>("n").unwrap(), 1);
+    let lock = neotales_dbapi::advisory::AdvisoryLock::new(
+        "dbapi-wp2-transaction",
+        111,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    lock.transaction(&provider, TxOptions::default(), |tx| {
+        Box::pin(async move {
+            tx.execute_async(
+                "UPDATE dbo.wp2_items SET seq = 3 WHERE id = 1",
+                QueryOptions::new(),
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run tests/live.sh"]
 #[allow(clippy::too_many_lines)]
 async fn mssql_provider_contract() {
     let password = disposable_password();

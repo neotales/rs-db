@@ -521,6 +521,10 @@ impl SqlDialect for MariaDbDialect {
 pub struct MssqlDialect;
 
 impl SqlDialect for MssqlDialect {
+    fn supports_update_returning(&self) -> bool {
+        true
+    }
+
     fn dialect(&self) -> Dialect {
         Dialect::Mssql
     }

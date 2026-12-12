@@ -10,13 +10,84 @@ use crate::{
 
 use super::{
     ast::{
-        BinOp, ConflictAction, Delete, Expr, FunctionName, Ident, Insert, JoinKind, OnConflict,
-        Select, SelectItem, SetOp, TableRef, UnaryOp, Update,
+        BinOp, CastType, ConflictAction, Delete, Expr, FunctionName, Ident, Insert, JoinKind,
+        OnConflict, Select, SelectItem, SetOp, TableRef, UnaryOp, Update,
     },
     dialect::{SqlDialect, dialect_for},
 };
 
 const MAX_RENDER_DEPTH: usize = 128;
+
+// Keep matched expressions inside the provider's restricted predicate grammar/depth.
+fn validate_merge_expression(expr: &Expr, predicate: bool) -> Result<(), DbError> {
+    let mut stack = vec![(expr, predicate, 0usize)];
+    while let Some((expr, predicate, depth)) = stack.pop() {
+        if depth >= 16 {
+            return Err(DbError::invalid(InvalidArgumentReason::ExpressionTooDeep));
+        }
+        match (predicate, expr) {
+            (_, Expr::Invalid(error)) => return Err(*error),
+            (false, Expr::Column(_) | Expr::Excluded(_) | Expr::Param(_) | Expr::Null) => {}
+            (
+                false,
+                Expr::Binary {
+                    left,
+                    op: BinOp::Add | BinOp::Sub,
+                    right,
+                },
+            )
+            | (
+                true,
+                Expr::Binary {
+                    left,
+                    op:
+                        BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::IsDistinctFrom
+                        | BinOp::IsNotDistinctFrom,
+                    right,
+                },
+            ) => {
+                stack.push((left, false, depth + 1));
+                stack.push((right, false, depth + 1));
+            }
+            (
+                true,
+                Expr::Binary {
+                    left,
+                    op: BinOp::And | BinOp::Or,
+                    right,
+                },
+            ) => {
+                stack.push((left, true, depth + 1));
+                stack.push((right, true, depth + 1));
+            }
+            (true, Expr::And(items) | Expr::Or(items)) if !items.is_empty() => {
+                stack.extend(items.iter().map(|expr| (expr, true, depth + 1)));
+            }
+            (
+                true,
+                Expr::Unary {
+                    op: UnaryOp::IsNull | UnaryOp::IsNotNull,
+                    expr,
+                },
+            ) => stack.push((expr, false, depth + 1)),
+            (
+                true,
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr,
+                },
+            ) => stack.push((expr, true, depth + 1)),
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
+        }
+    }
+    Ok(())
+}
 
 /// Rendered dialect-specific SQL text paired with detached ordered [`Parameter`] values.
 #[derive(Clone, PartialEq)]
@@ -170,7 +241,7 @@ fn is_simple_projection_item(expr: &Expr) -> bool {
                 stack.push(right);
             }
             Expr::And(items) | Expr::Or(items) => stack.extend(items),
-            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => stack.push(expr),
             Expr::InList { expr, list, .. } => {
                 stack.push(expr);
                 stack.extend(list);
@@ -439,6 +510,7 @@ struct RenderCtx<'d> {
     depth: usize,
     literal_mode: bool,
     allow_subquery: bool,
+    merge_table: Option<(TableRef, Vec<Ident>)>,
 }
 
 impl<'d> RenderCtx<'d> {
@@ -450,6 +522,7 @@ impl<'d> RenderCtx<'d> {
             depth: 0,
             literal_mode: false,
             allow_subquery: true,
+            merge_table: None,
         }
     }
 
@@ -461,6 +534,7 @@ impl<'d> RenderCtx<'d> {
             depth: 0,
             literal_mode: true,
             allow_subquery,
+            merge_table: None,
         }
     }
 
@@ -506,7 +580,14 @@ impl<'d> RenderCtx<'d> {
     }
 
     fn write_table_ref(&mut self, table: &TableRef) -> Result<(), DbError> {
-        if let Some(err) = table.error {
+        if table.indexed_by.is_some() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        self.write_select_table(table)
+    }
+
+    fn write_select_table(&mut self, table: &TableRef) -> Result<(), DbError> {
+        if let Some(err) = table.select_error() {
             return Err(err);
         }
         if let Some(schema) = &table.schema {
@@ -518,10 +599,25 @@ impl<'d> RenderCtx<'d> {
             self.sql.push_str(" AS ");
             self.write_ident(alias)?;
         }
+        if let Some(index) = &table.indexed_by {
+            if self.literal_mode
+                || !matches!(
+                    self.dialect.dialect(),
+                    Dialect::Sqlite | Dialect::LibSql | Dialect::D1
+                )
+            {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            self.sql.push_str(" INDEXED BY ");
+            self.write_ident(index)?;
+        }
         Ok(())
     }
 
     fn write_table_target(&mut self, table: &TableRef) -> Result<(), DbError> {
+        if table.indexed_by.is_some() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
         if let Some(err) = table.error {
             return Err(err);
         }
@@ -637,7 +733,7 @@ impl<'d> RenderCtx<'d> {
 
         if let Some(from) = &select.from {
             self.sql.push_str(" FROM ");
-            self.write_table_ref(from)?;
+            self.write_select_table(from)?;
         } else if !select.joins.is_empty() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
@@ -654,7 +750,7 @@ impl<'d> RenderCtx<'d> {
                 JoinKind::Cross => " CROSS JOIN ",
             };
             self.sql.push_str(kw);
-            self.write_table_ref(&join.table)?;
+            self.write_select_table(&join.table)?;
             match (join.kind, &join.on) {
                 (JoinKind::Cross, Some(_)) => {
                     return Err(DbError::new(ErrorKind::InvalidArgument));
@@ -786,6 +882,11 @@ impl<'d> RenderCtx<'d> {
         {
             return Err(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
         }
+        if self.dialect.dialect() == Dialect::Mssql
+            && let Some(conflict) = &insert.on_conflict
+        {
+            return self.render_mssql_merge(insert, conflict);
+        }
         let is_mssql_output = !insert.returning.is_empty()
             && self.dialect.dialect() == Dialect::Mssql
             && insert.on_conflict.is_none();
@@ -879,11 +980,147 @@ impl<'d> RenderCtx<'d> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn render_mssql_merge(
+        &mut self,
+        insert: &Insert,
+        conflict: &OnConflict,
+    ) -> Result<(), DbError> {
+        if conflict.mysql_untargeted
+            || conflict.target.is_empty()
+            || insert.rows.len() != 1
+            || insert.table.alias.is_some()
+            || insert.rows[0]
+                .iter()
+                .any(|expr| !matches!(expr, Expr::Param(_) | Expr::Null))
+        {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        if insert.columns.is_empty() {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        for (index, column) in insert.columns.iter().enumerate() {
+            if insert.columns[..index].contains(column) {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
+        for (index, column) in conflict.target.iter().enumerate() {
+            let Some(position) = insert.columns.iter().position(|item| item == column) else {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            };
+            if conflict.target[..index].contains(column)
+                || matches!(
+                    insert.rows[0][position],
+                    Expr::Null | Expr::Param(Value::Null(_))
+                )
+            {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
+        if insert.rows[0]
+            .iter()
+            .any(|expr| !matches!(expr, Expr::Param(_)))
+        {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        if let ConflictAction::DoUpdate {
+            assignments,
+            predicate,
+        } = &conflict.action
+        {
+            if assignments.is_empty() {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+            for (index, (column, expr)) in assignments.iter().enumerate() {
+                if assignments[..index]
+                    .iter()
+                    .any(|(other, _)| other == column)
+                {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                validate_merge_expression(expr, false)?;
+            }
+            if let Some(predicate) = predicate {
+                validate_merge_expression(predicate, true)?;
+            }
+        }
+        self.sql.push_str("MERGE INTO ");
+        self.write_table_target(&insert.table)?;
+        self.sql.push_str(" WITH (HOLDLOCK) AS [t] USING (VALUES (");
+        for (index, expr) in insert.rows[0].iter().enumerate() {
+            if index > 0 {
+                self.sql.push_str(", ");
+            }
+            self.render_expr(expr)?;
+        }
+        self.sql.push_str(")) AS [s] (");
+        self.render_ident_list(&insert.columns)?;
+        self.sql.push_str(") ON ");
+        for (index, column) in conflict.target.iter().enumerate() {
+            if index > 0 {
+                self.sql.push_str(" AND ");
+            }
+            self.sql.push_str("[t].");
+            self.write_ident(column)?;
+            self.sql.push_str(" = [s].");
+            self.write_ident(column)?;
+        }
+        self.merge_table = Some((insert.table.clone(), insert.columns.clone()));
+        if let ConflictAction::DoUpdate {
+            assignments,
+            predicate,
+        } = &conflict.action
+        {
+            self.sql.push_str(" WHEN MATCHED");
+            if let Some(predicate) = predicate {
+                self.sql.push_str(" AND ");
+                self.render_expr(predicate)?;
+            }
+            self.sql.push_str(" THEN UPDATE SET ");
+            self.render_assignments(assignments)?;
+        }
+        self.merge_table = None;
+        self.sql
+            .push_str(" WHEN NOT MATCHED BY TARGET THEN INSERT (");
+        self.render_ident_list(&insert.columns)?;
+        self.sql.push_str(") VALUES (");
+        for (index, column) in insert.columns.iter().enumerate() {
+            if index > 0 {
+                self.sql.push_str(", ");
+            }
+            self.sql.push_str("[s].");
+            self.write_ident(column)?;
+        }
+        self.sql.push(')');
+        if !insert.returning.is_empty() {
+            self.sql.push_str(" OUTPUT ");
+            self.render_mssql_output_inserted(&insert.returning)?;
+        }
+        self.sql.push(';');
+        Ok(())
+    }
+
+    fn render_ident_list(&mut self, columns: &[Ident]) -> Result<(), DbError> {
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                self.sql.push_str(", ");
+            }
+            self.write_ident(column)?;
+        }
+        Ok(())
+    }
+
     fn render_insert_conflict(&mut self, conflict: &OnConflict) -> Result<(), DbError> {
         if conflict.mysql_untargeted {
             match &conflict.action {
                 ConflictAction::DoNothing => Ok(()),
-                ConflictAction::DoUpdate(assignments) => {
+                ConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                } => {
+                    if predicate.is_some() {
+                        return Err(DbError::new(ErrorKind::Unsupported));
+                    }
                     if assignments.is_empty() {
                         return Err(DbError::new(ErrorKind::InvalidArgument));
                     }
@@ -908,12 +1145,20 @@ impl<'d> RenderCtx<'d> {
                     self.sql.push_str(" DO NOTHING");
                     Ok(())
                 }
-                ConflictAction::DoUpdate(assignments) => {
+                ConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                } => {
                     if conflict.target.is_empty() || assignments.is_empty() {
                         return Err(DbError::new(ErrorKind::InvalidArgument));
                     }
                     self.sql.push_str(" DO UPDATE SET ");
-                    self.render_assignments(assignments)
+                    self.render_assignments(assignments)?;
+                    if let Some(predicate) = predicate {
+                        self.sql.push_str(" WHERE ");
+                        self.render_expr(predicate)?;
+                    }
+                    Ok(())
                 }
             }
         }
@@ -950,11 +1195,16 @@ impl<'d> RenderCtx<'d> {
         self.write_table_ref(&update.table)?;
         self.sql.push_str(" SET ");
         self.render_assignments(&update.assignments)?;
+        let mssql_output = !update.returning.is_empty() && self.dialect.dialect() == Dialect::Mssql;
+        if mssql_output {
+            self.sql.push_str(" OUTPUT ");
+            self.render_mssql_output_inserted(&update.returning)?;
+        }
         if let Some(where_expr) = &update.where_expr {
             self.sql.push_str(" WHERE ");
             self.render_expr(where_expr)?;
         }
-        if !update.returning.is_empty() {
+        if !update.returning.is_empty() && !mssql_output {
             self.sql.push_str(" RETURNING ");
             self.render_select_items(&update.returning)?;
         }
@@ -1020,8 +1270,38 @@ impl<'d> RenderCtx<'d> {
     #[allow(clippy::too_many_lines)]
     fn render_expr_inner(&mut self, expr: &Expr) -> Result<(), DbError> {
         match expr {
+            Expr::Cast { expr, ty } => {
+                let name = match (self.dialect.dialect(), ty) {
+                    (Dialect::ClickHouse, _) => return Err(DbError::new(ErrorKind::Unsupported)),
+                    (Dialect::Mssql, CastType::Text) => "NVARCHAR(MAX)",
+                    (Dialect::MySql | Dialect::MariaDb, CastType::Text) => "CHAR",
+                    (Dialect::MySql | Dialect::MariaDb, CastType::BigInt) => "SIGNED",
+                    (Dialect::Sqlite | Dialect::LibSql | Dialect::D1, CastType::BigInt) => {
+                        "INTEGER"
+                    }
+                    (_, CastType::Text) => "TEXT",
+                    (_, CastType::BigInt) => "BIGINT",
+                };
+                self.sql.push_str("CAST(");
+                self.render_expr(expr)?;
+                self.sql.push_str(" AS ");
+                self.sql.push_str(name);
+                self.sql.push(')');
+                Ok(())
+            }
             Expr::Invalid(err) => Err(*err),
             Expr::Column(col_ref) => {
+                if let Some((table, _)) = &self.merge_table {
+                    if col_ref
+                        .table
+                        .as_ref()
+                        .is_some_and(|qualifier| qualifier != &table.table)
+                    {
+                        return Err(DbError::new(ErrorKind::Unsupported));
+                    }
+                    self.sql.push_str("[t].");
+                    return self.write_ident(&col_ref.column);
+                }
                 if let Some(tbl) = &col_ref.table {
                     self.write_ident(tbl)?;
                     self.sql.push('.');
@@ -1044,6 +1324,13 @@ impl<'d> RenderCtx<'d> {
                 Ok(())
             }
             Expr::Excluded(col) => {
+                if let Some((_, columns)) = &self.merge_table {
+                    if !columns.contains(col) {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                    self.sql.push_str("[s].");
+                    return self.write_ident(col);
+                }
                 if self.literal_mode {
                     return Err(DbError::new(ErrorKind::Unsupported));
                 }
@@ -1052,6 +1339,29 @@ impl<'d> RenderCtx<'d> {
                 }
                 self.dialect
                     .write_excluded_column(&mut self.sql, col.as_str())
+            }
+            Expr::Binary {
+                left,
+                op: op @ (BinOp::IsNotDistinctFrom | BinOp::IsDistinctFrom),
+                right,
+            } => {
+                if self.dialect.dialect() == Dialect::ClickHouse {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
+                let mysql = matches!(self.dialect.dialect(), Dialect::MySql | Dialect::MariaDb);
+                let negated = mysql && *op == BinOp::IsDistinctFrom;
+                self.sql.push_str(if negated { "(NOT (" } else { "(" });
+                self.render_expr(left)?;
+                self.sql.push_str(if mysql {
+                    " <=> "
+                } else if *op == BinOp::IsDistinctFrom {
+                    " IS DISTINCT FROM "
+                } else {
+                    " IS NOT DISTINCT FROM "
+                });
+                self.render_expr(right)?;
+                self.sql.push_str(if negated { "))" } else { ")" });
+                Ok(())
             }
             Expr::Binary {
                 left,
@@ -1118,6 +1428,8 @@ impl<'d> RenderCtx<'d> {
                     BinOp::Mul => " * ",
                     BinOp::Div => " / ",
                     BinOp::ILike
+                    | BinOp::IsDistinctFrom
+                    | BinOp::IsNotDistinctFrom
                     | BinOp::BitAnd
                     | BinOp::BitOr
                     | BinOp::BitXor

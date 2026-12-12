@@ -73,6 +73,7 @@ compile_error!(
     "neotales-dbapi's pool feature is unsupported on wasm32; disable it and consult your provider's supported APIs"
 );
 
+pub mod advisory;
 pub mod bind;
 #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
 pub mod blocking;
@@ -2907,8 +2908,31 @@ pub trait Pool: Send + Sync {
         })
     }
 }
-/// An exclusively borrowed database session.
+/// A session whose physical lease can be synchronously removed from reuse.
+pub trait DiscardableSession: Session {
+    /// Discards the physical connection, including any uncertain session-owned lock.
+    /// Must be synchronous, infallible and safe during unwinding.
+    fn discard(&mut self);
+}
+
+/// An exclusively leased asynchronous database session.
 pub trait Session: Send {
+    /// Returns synchronous lease disposal support, if provided.
+    fn as_discardable(&mut self) -> Option<&mut dyn DiscardableSession> {
+        None
+    }
+
+    /// Begins a transaction owning an exclusive SQL Server application lock.
+    /// Unsupported by default. Cancellation must roll back or discard the lease.
+    fn begin_app_locked_async<'a>(
+        &'a mut self,
+        _resource: &'a str,
+        _timeout: Duration,
+        _options: TxOptions,
+    ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+
     /// Returns the provider's SQL dialect, if known.
     fn dialect(&self) -> Option<Dialect> {
         None
@@ -4879,6 +4903,36 @@ struct PolicySession {
     dialect: Option<Dialect>,
 }
 impl Session for PolicySession {
+    fn as_discardable(&mut self) -> Option<&mut dyn DiscardableSession> {
+        if self.session.as_discardable().is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    fn begin_app_locked_async<'a>(
+        &'a mut self,
+        resource: &'a str,
+        timeout: Duration,
+        options: TxOptions,
+    ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+        let policy = Arc::clone(&self.policy);
+        let fallback_dialect = self.dialect;
+        Box::pin(async move {
+            let transaction = self
+                .session
+                .begin_app_locked_async(resource, timeout, options)
+                .await?;
+            let dialect = transaction.dialect().or(fallback_dialect);
+            Ok(Box::new(PolicyTransaction {
+                transaction,
+                policy,
+                dialect,
+            }) as Box<dyn Transaction<'a> + 'a>)
+        })
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         self.dialect
     }
@@ -4963,6 +5017,14 @@ impl Session for PolicySession {
                 dialect,
             }) as Box<dyn Transaction<'a> + 'a>)
         })
+    }
+}
+
+impl DiscardableSession for PolicySession {
+    fn discard(&mut self) {
+        if let Some(session) = self.session.as_discardable() {
+            session.discard();
+        }
     }
 }
 
