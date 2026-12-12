@@ -12,6 +12,10 @@ use neotales_migration::{FlattenManifest, Migration, Migrations};
 use neotales_migration_sqlite::{Error, SqliteBackend};
 use std::{path::PathBuf, time::Duration};
 
+#[path = "support/retained_pool.rs"]
+mod retained_pool;
+use retained_pool::RetainedPool;
+
 struct InspectPool {
     path: PathBuf,
 }
@@ -70,6 +74,96 @@ fn m(v: u64, n: &str, table: &str) -> Migration {
 }
 fn definitions(items: Vec<Migration>) -> Migrations {
     Migrations::new(items).unwrap()
+}
+
+#[tokio::test]
+async fn unchanged_up_does_not_rewrite_history_or_metadata_and_append_keeps_barrier() {
+    let (_dir, inspect, pool) = make_pool(1).await;
+    let backend = SqliteBackend::new("migration_log", 100).unwrap();
+    let baseline = m(5, "base", "base").into_baseline();
+    let initial = definitions(vec![baseline.clone()]);
+    backend
+        .up(&pool, "app", &initial, "fp", &["base"])
+        .await
+        .unwrap();
+    inspect.execute_batch(
+        "CREATE TRIGGER no_history_update BEFORE UPDATE ON migration_log BEGIN SELECT RAISE(ABORT,'history rewrite'); END;
+         CREATE TRIGGER no_meta_update BEFORE UPDATE ON migration_log_modules BEGIN SELECT RAISE(ABORT,'metadata rewrite'); END;"
+    );
+    backend
+        .up(&pool, "app", &initial, "fp", &["base"])
+        .await
+        .unwrap();
+    inspect.execute_batch("DROP TRIGGER no_meta_update;");
+    let next = definitions(vec![baseline, m(6, "next", "next")]);
+    backend
+        .up(&pool, "app", &next, "fp", &["base", "next"])
+        .await
+        .unwrap();
+    let persisted = backend.inspect(&pool, "app").await.unwrap().unwrap();
+    next.validate_persisted(&persisted).unwrap();
+    assert_eq!(persisted.barrier.unwrap().version, 5);
+    assert_eq!(
+        inspect.scalar_i64("SELECT count(*) FROM migration_log WHERE barrier=5"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn history_drift_uses_extra_row_probe_and_checks_metadata_before_loading() {
+    let (_dir, inspect, pool) = make_pool(1).await;
+    let backend = SqliteBackend::new("migration_log", 100).unwrap();
+    let ms = definitions(vec![m(1, "one", "one")]);
+    backend.up(&pool, "app", &ms, "fp", &["one"]).await.unwrap();
+    // The third row exceeds the entire byte ceiling; the extra-row probe must stop at row 2.
+    inspect.execute_batch(
+        "INSERT INTO migration_log VALUES ('app',2,'extra','fp',NULL,NULL);
+         INSERT INTO migration_log VALUES ('app',3,zeroblob(17000000),'fp',NULL,NULL);",
+    );
+    assert!(matches!(
+        backend.up(&pool, "app", &ms, "fp", &["one"]).await,
+        Err(Error::History)
+    ));
+    inspect.execute("UPDATE migration_log_modules SET applied_count=65537 WHERE module='app'");
+    assert!(matches!(
+        backend.inspect(&pool, "app").await,
+        Err(Error::History)
+    ));
+    inspect.execute("UPDATE migration_log_modules SET applied_count=2 WHERE module='app'");
+    assert!(matches!(
+        backend.up(&pool, "app", &ms, "fp", &["one"]).await,
+        Err(Error::History)
+    ));
+    assert_eq!(inspect.scalar_i64("SELECT count(*) FROM migration_log"), 3);
+}
+
+#[tokio::test]
+async fn metadata_query_failure_is_database_but_missing_metadata_is_history() {
+    let (_dir, inspect, pool) = make_pool(1).await;
+    let backend = SqliteBackend::new("migration_log", 100).unwrap();
+    let ms = definitions(vec![m(1, "one", "one")]);
+    backend.up(&pool, "app", &ms, "fp", &["one"]).await.unwrap();
+    inspect.execute_batch("ALTER TABLE migration_log_modules RENAME COLUMN fingerprint TO broken;");
+    assert!(matches!(
+        backend.inspect(&pool, "app").await,
+        Err(Error::Database)
+    ));
+    inspect.execute("DELETE FROM migration_log_modules WHERE module='app'");
+    assert!(matches!(
+        backend.inspect(&pool, "app").await,
+        Err(Error::History)
+    ));
+}
+
+#[tokio::test]
+async fn first_empty_registration_is_preserved_and_repeat_is_read_only() {
+    let (_dir, inspect, pool) = make_pool(1).await;
+    let backend = SqliteBackend::new("migration_log", 100).unwrap();
+    let ms = definitions(vec![]);
+    backend.up(&pool, "app", &ms, "fp", &[]).await.unwrap();
+    assert!(backend.inspect(&pool, "app").await.unwrap().is_some());
+    inspect.execute_batch("CREATE TRIGGER no_meta_update BEFORE UPDATE ON migration_log_modules BEGIN SELECT RAISE(ABORT,'rewrite'); END;");
+    backend.up(&pool, "app", &ms, "fp", &[]).await.unwrap();
 }
 
 fn observed_pool<P: DbSqlitePool + 'static>(
@@ -334,6 +428,7 @@ async fn direct_provider_rejects_untracked_main_objects_and_temp_shadows() {
         0
     );
 
+    let provider = RetainedPool::new(&provider).await;
     {
         let mut session = provider.acquire_sqlite().await.unwrap();
         session
@@ -371,8 +466,8 @@ async fn direct_provider_rejects_untracked_main_objects_and_temp_shadows() {
     );
 }
 
-async fn direct_scalar(provider: &DirectProvider, sql: &str) -> i64 {
-    let mut session = provider.acquire_sqlite().await.unwrap();
+async fn direct_scalar(provider: &dyn DbSqlitePool, sql: &str) -> i64 {
+    let mut session = provider.acquire_sqlite_async().await.unwrap();
     let rows = session
         .fetch_all_async(
             sql,
@@ -579,16 +674,16 @@ async fn migration_policy_observes_cancellation_as_unknown_after_dispatch() {
         .unwrap();
 }
 
-async fn provider_script(provider: &SqlitePoolProvider, sql: &str) {
-    let mut session = provider.acquire_sqlite().await.unwrap();
+async fn provider_script(provider: &dyn DbSqlitePool, sql: &str) {
+    let mut session = provider.acquire_sqlite_async().await.unwrap();
     session
         .execute_trusted_script_async(sql, QueryOptions::new())
         .await
         .unwrap();
 }
 
-async fn provider_i64(provider: &SqlitePoolProvider, sql: &str) -> i64 {
-    let mut session = provider.acquire_sqlite().await.unwrap();
+async fn provider_i64(provider: &dyn DbSqlitePool, sql: &str) -> i64 {
+    let mut session = provider.acquire_sqlite_async().await.unwrap();
     let rows = session
         .fetch_all_async(
             sql,
@@ -599,8 +694,8 @@ async fn provider_i64(provider: &SqlitePoolProvider, sql: &str) -> i64 {
     rows[0].get("value").unwrap()
 }
 
-async fn provider_text(provider: &SqlitePoolProvider, sql: &str) -> String {
-    let mut session = provider.acquire_sqlite().await.unwrap();
+async fn provider_text(provider: &dyn DbSqlitePool, sql: &str) -> String {
+    let mut session = provider.acquire_sqlite_async().await.unwrap();
     let rows = session
         .fetch_all_async(
             sql,
@@ -1244,6 +1339,7 @@ async fn concurrent_distinct_modules_initialize_shared_history() {
 #[tokio::test]
 async fn temp_ledger_shadows_do_not_capture_main_history() {
     let (_dir, pool, provider) = make_pool(1).await;
+    let provider = RetainedPool::new(&provider).await;
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let empty = definitions(vec![]);
     backend
@@ -1285,6 +1381,7 @@ async fn temp_ledger_shadows_do_not_capture_main_history() {
 #[tokio::test]
 async fn temp_managed_objects_are_rejected_and_preserved() {
     let (_dir, _pool, provider) = make_pool(1).await;
+    let provider = RetainedPool::new(&provider).await;
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     provider_script(
         &provider,
@@ -1318,6 +1415,7 @@ async fn temp_managed_objects_are_rejected_and_preserved() {
 #[tokio::test]
 async fn same_named_temp_table_and_trigger_are_rejected_without_discarding_connection() {
     let (_dir, pool, provider) = make_pool(1).await;
+    let provider = RetainedPool::new(&provider).await;
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let migrations = definitions(vec![m(1, "app", "app")]);
     backend
@@ -1418,6 +1516,7 @@ async fn same_named_main_table_and_trigger_are_rejected_as_untracked() {
 #[tokio::test]
 async fn registered_modules_reject_temp_managed_objects() {
     let (_dir, pool, provider) = make_pool(1).await;
+    let provider = RetainedPool::new(&provider).await;
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let old = m(1, "old", "old");
     let ms = definitions(vec![old.clone()]);
@@ -1452,6 +1551,7 @@ async fn registered_modules_reject_temp_managed_objects() {
 #[tokio::test]
 async fn fresh_main_ledger_is_created_despite_temp_shadow() {
     let (_dir, pool, provider) = make_pool(1).await;
+    let provider = RetainedPool::new(&provider).await;
     provider_script(&provider, "CREATE TEMP TABLE Migration_Log(value TEXT); INSERT INTO temp.Migration_Log VALUES ('keep'); CREATE TEMP TABLE Migration_Log_Modules(value TEXT); INSERT INTO temp.Migration_Log_Modules VALUES ('keep_meta')").await;
     let backend = SqliteBackend::new("migration_log", 100).unwrap();
     let ms = definitions(vec![m(1, "one", "one")]);
@@ -1479,6 +1579,7 @@ async fn fresh_main_ledger_is_created_despite_temp_shadow() {
 async fn down_rejects_temp_shadow_case_variants_and_preserves_all_data() {
     for spelling in ["app", "App", "APP"] {
         let (_dir, pool, provider) = make_pool(1).await;
+        let provider = RetainedPool::new(&provider).await;
         let backend = SqliteBackend::new("migration_log", 100).unwrap();
         let ms = definitions(vec![m(1, "app", "app")]);
         backend

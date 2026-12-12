@@ -9,6 +9,47 @@ const LOCK_SQL: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock($1) AS locke
 const VERSION_SQL: &str =
     "SELECT pg_catalog.current_setting('server_version_num')::bigint AS version";
 
+// Unit scope: definitions-aware inspection shares execution's private baseline reconstruction.
+#[test]
+fn inspected_baseline_and_normal_history_round_trip_separately() {
+    use neotales_migration::{Applied, Migration, Migrations, PersistedHistory};
+    for baseline in [false, true] {
+        let first = Migration::new(5, "first", "SELECT 1", None).unwrap();
+        let first = if baseline {
+            first.into_baseline()
+        } else {
+            first
+        };
+        let raw = PersistedHistory {
+            applied: vec![Applied {
+                version: 5,
+                checksum: first.checksum().into(),
+            }],
+            binding_fingerprint: "fp".into(),
+            barrier: None,
+        };
+        let definitions = Migrations::new(vec![first]).unwrap();
+        let validated = super::execution::validated_inspection(&definitions, raw.clone()).unwrap();
+        assert_eq!(validated.barrier.is_some(), baseline);
+        definitions.validate_persisted(&validated).unwrap();
+        let mut wrong = raw;
+        wrong.applied[0].checksum = "wrong".into();
+        assert!(super::execution::validated_inspection(&definitions, wrong).is_err());
+    }
+}
+
+// Unit scope: lock failure must precede version, table, head and history reads.
+#[tokio::test]
+async fn inspection_fails_at_lock_before_any_ledger_read() {
+    let backend = PostgresBackend::new("app", "history", Duration::from_secs(1)).unwrap();
+    let mut tx = ReplyTransaction(VecDeque::from([(LOCK_SQL, vec![])]));
+    assert!(matches!(
+        backend.inspect_locked(&mut tx, "app").await,
+        Err(Error::Lock(_))
+    ));
+    assert!(tx.0.is_empty());
+}
+
 struct ReplyTransaction(VecDeque<(&'static str, Vec<Row>)>);
 
 impl<'session> Transaction<'session> for ReplyTransaction {
@@ -127,6 +168,7 @@ async fn inspect_returns_none_when_ledger_absent_without_ddl() {
     }
     let backend = PostgresBackend::new("app", "history", Duration::from_secs(1)).unwrap();
     let mut tx = InspectTx(VecDeque::from([
+        (LOCK_SQL, vec![row("locked", Value::Bool(true))]),
         (VERSION_SQL, vec![row("version", Value::I64(160_008))]),
         (REL_SQL, vec![]),
         (REL_SQL, vec![]),

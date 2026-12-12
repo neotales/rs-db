@@ -16,6 +16,12 @@ cargo add neotales-migration neotales-migration-libsql
 
 ## What you can do 🔧
 
+Ledger reads are capped at 65,536 rows and 16 MiB of portable encoded row bytes, and
+bounded by the supplied definitions with a single-extra-row drift probe. Metadata
+reads have a 4 KiB ceiling; module identities and fingerprints are limited to 255 UTF-8
+bytes. Unchanged `up` validates without rewriting history or metadata. A first empty
+run still registers the module.
+
 **Apply Rust blueprint migrations inside remote `BEGIN IMMEDIATE` transactions.** Compile `SchemaMigrations` with `SchemaDialect::LibSql` and supply `.with_down_sql(...)` when rolling back `DROP COLUMN` statically.
 
 ```rust,no_run

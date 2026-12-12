@@ -565,6 +565,9 @@ impl MariaDbBackend {
     ) -> Result<ModuleState, Error> {
         validate_common(module, fingerprint, managed_objects)?;
         operation.validate()?;
+        if let Operation::Up(migrations) = &operation {
+            preflight_history(migrations, fingerprint)?;
+        }
         let mut session = pool
             .acquire_mariadb_session()
             .await
@@ -659,6 +662,7 @@ impl MariaDbBackend {
         managed_objects: &[&str],
         migrations: &Migrations,
     ) -> Result<ModuleState, Error> {
+        preflight_history(migrations, fingerprint)?;
         let state = if let Some(state) = ledger
             .read_module(session, module, Some(fingerprint))
             .await?
@@ -682,9 +686,9 @@ impl MariaDbBackend {
         let plans = migrations
             .plan_up(&history, fingerprint)
             .map_err(Error::Migration)?;
-        let mut applied = state.persisted.applied.clone();
-        for plan in plans {
-            let migration = definition(migrations, plan.version)?;
+        let barrier = baseline_identity(migrations, fingerprint);
+        for (index, plan) in plans.into_iter().enumerate() {
+            let migration = &migrations.as_slice()[history.applied().len() + index];
             let direction = DirtyDirection::Up;
             let dirty = DirtyState {
                 direction,
@@ -740,13 +744,11 @@ impl MariaDbBackend {
             ledger
                 .append(session, module, fingerprint, migration)
                 .await?;
-            applied.push(Applied {
-                version: migration.version(),
-                checksum: migration.checksum().to_owned(),
-            });
-            ledger
-                .ensure_barrier(session, module, fingerprint, migrations, &applied)
-                .await?;
+            if index == 0 && history.applied().is_empty() && barrier.is_some() {
+                ledger
+                    .ensure_barrier(session, module, barrier.as_ref())
+                    .await?;
+            }
             ledger
                 .clear_dirty(session, module, direction, plan.version)
                 .await?;
@@ -779,8 +781,8 @@ impl MariaDbBackend {
         let plans = migrations
             .plan_down(&history, fingerprint, count)
             .map_err(Error::Migration)?;
-        for plan in plans {
-            let migration = definition(migrations, plan.version)?;
+        for (index, plan) in plans.into_iter().enumerate() {
+            let migration = &migrations.as_slice()[history.applied().len() - index - 1];
             let direction = DirtyDirection::Down;
             let dirty = DirtyState {
                 direction,
@@ -862,7 +864,7 @@ impl MariaDbBackend {
         let Some(dirty) = state.dirty.clone() else {
             return Err(Error::History(HistoryReason::NotDirty));
         };
-        let history = validated_history(migrations, &state.persisted)?;
+        let history = reconciliation_history(migrations, &state.persisted, &dirty, fingerprint)?;
         let migration = definition(migrations, dirty.version)?;
         if migration.checksum() != dirty.checksum {
             return Err(Error::History(HistoryReason::InconsistentRows));
@@ -892,18 +894,17 @@ impl MariaDbBackend {
                 ledger
                     .append(session, module, fingerprint, migration)
                     .await?;
-                let mut applied = history.applied().to_vec();
-                applied.push(Applied {
-                    version: migration.version(),
-                    checksum: migration.checksum().to_owned(),
-                });
                 ledger
-                    .ensure_barrier(session, module, fingerprint, migrations, &applied)
+                    .ensure_barrier(
+                        session,
+                        module,
+                        baseline_identity(migrations, fingerprint).as_ref(),
+                    )
                     .await?;
             }
             (DirtyDirection::Up, ReconcileOutcome::Applied, true) => {
                 ledger
-                    .ensure_barrier(session, module, fingerprint, migrations, history.applied())
+                    .ensure_barrier(session, module, history.barrier())
                     .await?;
             }
             (DirtyDirection::Up, ReconcileOutcome::NotApplied, true) => {
@@ -1052,6 +1053,60 @@ fn definition(
         .ok_or(Error::History(HistoryReason::InconsistentRows))
 }
 
+// Critical bounds check: exactly the projection charged by Row::encoded_bytes.
+fn preflight_history(migrations: &Migrations, fingerprint: &str) -> Result<(), Error> {
+    let bytes = migrations.as_slice().iter().try_fold(0usize, |total, m| {
+        total.checked_add(7 + 8 + 8 + m.checksum().len() + 11 + fingerprint.len())
+    });
+    if migrations.as_slice().len() > 65_536 || bytes.is_none_or(|n| n > 16_777_216) {
+        return Err(Error::InvalidDefinitions);
+    }
+    Ok(())
+}
+
+fn baseline_identity(migrations: &Migrations, fingerprint: &str) -> Option<Applied> {
+    let first = migrations.as_slice().first()?;
+    let identity = Applied {
+        version: first.version(),
+        checksum: first.checksum().to_owned(),
+    };
+    migrations
+        .validate_state(
+            vec![identity.clone()],
+            fingerprint.to_owned(),
+            Some(identity.clone()),
+        )
+        .ok()
+        .map(|_| identity)
+}
+
+fn reconciliation_history(
+    migrations: &Migrations,
+    persisted: &PersistedHistory,
+    dirty: &DirtyState,
+    fingerprint: &str,
+) -> Result<HistoryState, Error> {
+    if persisted.binding_fingerprint != fingerprint {
+        return Err(Error::History(HistoryReason::BindingMismatch));
+    }
+    match validated_history(migrations, persisted) {
+        Ok(history) => Ok(history),
+        Err(error) => {
+            if dirty.direction != DirtyDirection::Up
+                || persisted.barrier.is_some()
+                || persisted.applied.len() != 1
+                || persisted.applied[0].version != dirty.version
+                || persisted.applied[0].checksum != dirty.checksum
+            {
+                return Err(error);
+            }
+            let mut candidate = persisted.clone();
+            candidate.barrier = candidate.applied.first().cloned();
+            validated_history(migrations, &candidate).map_err(|_| error)
+        }
+    }
+}
+
 fn valid_identifier(identifier: &str) -> bool {
     !identifier.is_empty()
         && identifier.len() <= 64
@@ -1134,6 +1189,9 @@ fn integer(value: i64) -> Parameter {
 fn limit(rows: usize, bytes: usize) -> RowLimit {
     RowLimit::new(rows, bytes).expect("positive static limits")
 }
+
+#[cfg(test)]
+mod reliability_tests;
 
 #[cfg(test)]
 mod tests {

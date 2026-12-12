@@ -3,6 +3,85 @@ use neotales_dbapi::{BufferedReader, DbFuture, QueryOptions, Reader, Row, Transa
 use std::collections::VecDeque;
 use std::time::Duration;
 
+// Unit scope: definitions-aware inspection's checksum-pinned reconstruction branch.
+#[test]
+fn inspected_baseline_and_normal_history_round_trip_separately() {
+    use neotales_migration::{Applied, Migration, Migrations, PersistedHistory};
+    for baseline in [false, true] {
+        let first = Migration::new(5, "first", "SELECT 1", None).unwrap();
+        let first = if baseline {
+            first.into_baseline()
+        } else {
+            first
+        };
+        let raw = PersistedHistory {
+            applied: vec![Applied {
+                version: 5,
+                checksum: first.checksum().into(),
+            }],
+            binding_fingerprint: "fp".into(),
+            barrier: None,
+        };
+        let definitions = Migrations::new(vec![first]).unwrap();
+        let validated = super::execution::validated_inspection(&definitions, raw.clone()).unwrap();
+        assert_eq!(validated.barrier.is_some(), baseline);
+        definitions.validate_persisted(&validated).unwrap();
+        let mut wrong = raw;
+        wrong.applied[0].checksum = "wrong".into();
+        assert!(super::execution::validated_inspection(&definitions, wrong).is_err());
+    }
+}
+
+// Unit scope: application-lock acquisition must precede every inspection read.
+#[tokio::test]
+async fn inspection_requires_the_cooperating_lock_before_reading() {
+    use neotales_dbapi::{DbError, ErrorKind, Session, TxOptions};
+    struct LockedSession(bool);
+    impl Session for LockedSession {
+        fn begin_app_locked_async<'a>(
+            &'a mut self,
+            resource: &'a str,
+            timeout: Duration,
+            _: TxOptions,
+        ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+            assert!(resource.starts_with("neotales-migration-mssql/lock/v1/"));
+            assert_eq!(timeout, Duration::from_secs(1));
+            self.0 = true;
+            Box::pin(async { Err(DbError::new(ErrorKind::Timeout)) })
+        }
+        fn begin_async<'a>(
+            &'a mut self,
+            _: TxOptions,
+        ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+            panic!("unlocked inspection is forbidden");
+        }
+        fn fetch_async<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+            panic!("no reads before lock");
+        }
+        fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+            panic!("no writes");
+        }
+        fn execute_trusted_script_async<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: QueryOptions,
+        ) -> DbFuture<'a, ()> {
+            panic!("no scripts");
+        }
+    }
+    let backend = SqlServerBackend::new("dbo", "history", Duration::from_secs(1)).unwrap();
+    let mut session = LockedSession(false);
+    assert!(matches!(
+        backend.inspect_session(&mut session, "app").await,
+        Err(Error::LockTimeout)
+    ));
+    assert!(session.0);
+}
+
 #[test]
 fn configuration_rejects_unsafe_or_oversized_names() {
     for schema in ["", "Upper", "has-dash", "sys", "information_schema", "x"] {

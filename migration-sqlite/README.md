@@ -16,6 +16,12 @@ cargo add neotales-migration neotales-migration-sqlite neotales-dbapi-sqlite
 
 ## What you can do 🔧
 
+Ledger reads are capped at 65,536 rows and 16 MiB of portable encoded row bytes.
+Definition-aware operations also bound history by the supplied definitions, with a
+single-extra-row drift probe. Metadata reads have a 4 KiB ceiling; module identities
+and fingerprints are limited to 255 UTF-8 bytes. Repeating an unchanged `up` validates
+the ledger without rewriting history or metadata; a first empty run still registers it.
+
 **Apply Rust blueprint migrations inside `BEGIN IMMEDIATE`.** Supply `.with_down_sql(...)` when rolling back `DROP COLUMN` statically because static SQLite compilation cannot inspect live indexes.
 
 ```rust,no_run

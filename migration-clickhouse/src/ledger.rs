@@ -406,6 +406,21 @@ impl Ledger {
         Ok(applied)
     }
 
+    // FINAL retains deleted versions. Include those tombstones in the projected readback,
+    // merging sorted definitions so a re-applied version replaces rather than adds a row.
+    pub(crate) async fn preflight_history(
+        &self,
+        session: &mut ClickHouseSession,
+        module: &str,
+        migrations: &Migrations,
+    ) -> Result<(), Error> {
+        let rows = session.fetch_all_async(
+            &format!("SELECT version, checksum, toInt64(is_deleted) AS is_deleted FROM {} FINAL WHERE module = {{p1:String}} ORDER BY version", self.history_sql),
+            QueryOptions::new().bind(text(module)).limit(limit(1_000_000, 16_777_216)),
+        ).await.map_err(Error::Database)?;
+        projected_budget(migrations, &rows)
+    }
+
     pub(crate) async fn register(
         &self,
         session: &mut ClickHouseSession,
@@ -603,27 +618,17 @@ impl Ledger {
         session: &mut ClickHouseSession,
         module: &str,
         fingerprint: &str,
-        migrations: &Migrations,
-        applied: &[Applied],
+        expected: Option<&Applied>,
     ) -> Result<(), Error> {
-        let expected = applied.first().cloned().filter(|first| {
-            migrations
-                .validate_state(
-                    applied.to_vec(),
-                    fingerprint.to_owned(),
-                    Some(first.clone()),
-                )
-                .is_ok()
-        });
         let mut meta = self
             .read_meta(session, module)
             .await?
             .ok_or(Error::History(HistoryReason::InconsistentRows))?;
-        match (&expected, &meta.barrier) {
+        match (expected, &meta.barrier) {
             (Some(expected), Some(current)) if expected == current => Ok(()),
             (None, None) => Ok(()),
             (Some(_), None) => {
-                meta.barrier = expected;
+                meta.barrier = expected.cloned();
                 meta.fingerprint = fingerprint.to_owned();
                 let revision = self.next_revision(session, module).await?;
                 self.write_meta(session, module, &meta, revision).await
@@ -739,6 +744,71 @@ impl Ledger {
             dirty: state.dirty.clone(),
         }
     }
+}
+
+fn projected_budget(migrations: &Migrations, rows: &[neotales_dbapi::Row]) -> Result<(), Error> {
+    let mut definitions = migrations.as_slice().iter().peekable();
+    let mut count = rows.len();
+    let mut bytes = 0usize;
+    for row in rows {
+        let version = positive(row.get::<i64>("version").map_err(Error::Database)?)?;
+        while definitions.peek().is_some_and(|m| m.version() < version) {
+            let m = definitions.next().expect("peeked definition");
+            count = count.checked_add(1).ok_or(Error::InvalidDefinitions)?;
+            bytes = bytes
+                .checked_add(41 + m.checksum().len())
+                .ok_or(Error::InvalidDefinitions)?;
+        }
+        let cost = if definitions.peek().is_some_and(|m| m.version() == version) {
+            41 + definitions
+                .next()
+                .expect("peeked definition")
+                .checksum()
+                .len()
+        } else {
+            row.encoded_bytes().map_err(Error::Database)?
+        };
+        bytes = bytes.checked_add(cost).ok_or(Error::InvalidDefinitions)?;
+    }
+    for m in definitions {
+        count = count.checked_add(1).ok_or(Error::InvalidDefinitions)?;
+        bytes = bytes
+            .checked_add(41 + m.checksum().len())
+            .ok_or(Error::InvalidDefinitions)?;
+    }
+    if count > 1_000_000 || bytes > 16_777_216 {
+        return Err(Error::InvalidDefinitions);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+// Unit scope: tombstones still consume FINAL readback rows and encoded bytes.
+#[test]
+fn tombstones_are_counted_and_reapplied_versions_replace_their_encoded_cost() {
+    use neotales_dbapi::Row;
+    let tombstone = Row::new(vec![
+        ("version".into(), Value::I64(1)),
+        ("checksum".into(), Value::Text("x".repeat(16_777_216 - 41))),
+        ("is_deleted".into(), Value::I64(1)),
+    ])
+    .unwrap();
+    assert_eq!(tombstone.encoded_bytes().unwrap(), 16_777_216);
+    projected_budget(
+        &Migrations::new(vec![]).unwrap(),
+        std::slice::from_ref(&tombstone),
+    )
+    .unwrap();
+    let added = Migrations::new(vec![Migration::new(2, "new", "SELECT 1", None).unwrap()]).unwrap();
+    assert!(matches!(
+        projected_budget(&added, std::slice::from_ref(&tombstone)),
+        Err(Error::InvalidDefinitions)
+    ));
+    let replaced = Migrations::new(vec![
+        Migration::new(1, "restore", "SELECT 1", None).unwrap(),
+    ])
+    .unwrap();
+    projected_budget(&replaced, &[tombstone]).unwrap();
 }
 
 fn positive(value: i64) -> Result<u64, Error> {

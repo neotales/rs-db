@@ -138,7 +138,7 @@ impl Query {
         transaction: &mut (dyn Transaction<'_> + '_),
     ) -> Result<Option<Row>, Error> {
         let parameters = self.parameters()?;
-        let limit = RowLimit::new(1, usize::MAX).map_err(|_| Error::Database)?;
+        let limit = RowLimit::new(1, 4096).map_err(|_| Error::Database)?;
         transaction
             .fetch_all_async(
                 &self.sql,
@@ -152,9 +152,10 @@ impl Query {
     async fn fetch_all(
         self,
         transaction: &mut (dyn Transaction<'_> + '_),
+        rows: usize,
     ) -> Result<Vec<Row>, Error> {
         let parameters = self.parameters()?;
-        let limit = RowLimit::new(usize::MAX, usize::MAX).map_err(|_| Error::Database)?;
+        let limit = RowLimit::new(rows, 16 * 1024 * 1024).map_err(|_| Error::Database)?;
         transaction
             .fetch_all_async(
                 &self.sql,
@@ -306,6 +307,16 @@ impl SqliteBackend {
         fp: &str,
         objects: &[&str],
     ) -> Result<(), Error> {
+        if module.is_empty()
+            || module.len() > 255
+            || module.contains('\0')
+            || fp.is_empty()
+            || fp.len() > 255
+            || fp.contains('\0')
+            || ms.as_slice().len() > 65_536
+        {
+            return Err(Error::Core);
+        }
         self.reject_temp(c, objects).await?;
         let table = self.quoted();
         let exists =
@@ -348,21 +359,12 @@ impl SqliteBackend {
                 .map_err(|_| Error::Core)?
         };
         let plans = ms.plan_up(&state, fp).map_err(|_| Error::Core)?;
+        if module_exists && plans.is_empty() {
+            return Ok(());
+        }
+        let count = state.applied().len() + plans.len();
         if plans.iter().any(|p| p.sql.contains('\0')) {
             return Err(Error::Core);
-        }
-        for p in plans {
-            execute_script(c, &p.sql).await?;
-        }
-        let next = ms.plan_up(&state, fp).map_err(|_| Error::Core)?;
-        let applied = state.applied().to_vec();
-        // Persist complete validated history after execution. The definitions provide the checksums.
-        let count = applied.len() + next.len();
-        let all = ms.as_slice();
-        for m in all.iter().take(count).skip(applied.len()) {
-            query(AssertSqlSafe(format!("INSERT INTO {table} (module,version,checksum,fingerprint,barrier,barrier_checksum) VALUES (?,?,?,?,NULL,NULL)")))
-                .bind(module).bind(i64::try_from(m.version()).map_err(|_| Error::Core)?).bind(m.checksum()).bind(fp)
-                .execute(&mut *c).await.map_err(|_| Error::Database)?;
         }
         let persisted_rows: Vec<_> = ms
             .as_slice()
@@ -384,15 +386,17 @@ impl SqliteBackend {
                 .is_ok()
             })
             .cloned();
-        query(AssertSqlSafe(format!(
-            "UPDATE {table} SET barrier=?,barrier_checksum=? WHERE module=?"
-        )))
-        .bind(barrier.as_ref().and_then(|a| i64::try_from(a.version).ok()))
-        .bind(barrier.as_ref().map(|a| a.checksum.as_str()))
-        .bind(module)
-        .execute(&mut *c)
-        .await
-        .map_err(|_| Error::Database)?;
+        check_history_budget(&persisted_rows, fp, barrier.as_ref())?;
+        for p in plans {
+            execute_script(c, &p.sql).await?;
+        }
+        for m in ms.as_slice().iter().take(count).skip(state.applied().len()) {
+            query(AssertSqlSafe(format!("INSERT INTO {table} (module,version,checksum,fingerprint,barrier,barrier_checksum) VALUES (?,?,?,?,?,?)")))
+                .bind(module).bind(i64::try_from(m.version()).map_err(|_| Error::Core)?).bind(m.checksum()).bind(fp)
+                .bind(barrier.as_ref().and_then(|a| i64::try_from(a.version).ok()))
+                .bind(barrier.as_ref().map(|a| a.checksum.as_str()))
+                .execute(&mut *c).await.map_err(|_| Error::Database)?;
+        }
         self.write_meta(c, module, fp, barrier.as_ref(), &persisted_rows)
             .await?;
         Ok(())
@@ -590,7 +594,9 @@ impl SqliteBackend {
                 self.reject_untracked(&mut *tx, managed_objects).await?;
                 return Err(Error::Core);
             }
-            let history = self.read_persisted(&mut *tx, module).await?;
+            let history = self
+                .read_persisted_bounded(&mut *tx, module, manifest.legacy().as_slice().len())
+                .await?;
             let assessment = manifest
                 .assess(Some(&history), fingerprint.clone())
                 .map_err(|_| Error::Core)?;
@@ -792,7 +798,9 @@ impl SqliteBackend {
         ms: &Migrations,
         fp: &str,
     ) -> Result<HistoryState, Error> {
-        let history = self.read_persisted(c, module).await?;
+        let history = self
+            .read_persisted_bounded(c, module, ms.as_slice().len())
+            .await?;
         if history.binding_fingerprint != fp {
             return Err(Error::History);
         }
@@ -803,6 +811,18 @@ impl SqliteBackend {
         c: &mut (dyn Transaction<'_> + '_),
         module: &str,
     ) -> Result<PersistedHistory, Error> {
+        self.read_persisted_bounded(c, module, 65_536).await
+    }
+
+    async fn read_persisted_bounded(
+        &self,
+        c: &mut (dyn Transaction<'_> + '_),
+        module: &str,
+        definitions: usize,
+    ) -> Result<PersistedHistory, Error> {
+        if module.is_empty() || module.len() > 255 || module.contains('\0') {
+            return Err(Error::History);
+        }
         let table = self.quoted();
         let meta = self.meta();
         let metadata = query(AssertSqlSafe(format!(
@@ -811,7 +831,7 @@ impl SqliteBackend {
         .bind(module)
         .fetch_optional(&mut *c)
         .await
-        .map_err(|_| Error::History)?
+        .map_err(|_| Error::Database)?
         .ok_or(Error::History)?;
         let binding_fingerprint: String =
             metadata.get("fingerprint").map_err(|_| Error::History)?;
@@ -820,9 +840,21 @@ impl SqliteBackend {
             .get("barrier_checksum")
             .map_err(|_| Error::History)?;
         let expected_count: i64 = metadata.get("applied_count").map_err(|_| Error::History)?;
+        let count = usize::try_from(expected_count).map_err(|_| Error::History)?;
+        if count > definitions.min(65_536)
+            || binding_fingerprint.is_empty()
+            || binding_fingerprint.len() > 255
+            || binding_fingerprint.contains('\0')
+            || barrier_checksum.as_ref().is_some_and(|s| s.len() > 255)
+        {
+            return Err(Error::History);
+        }
         let head_version: Option<i64> = metadata.get("head_version").map_err(|_| Error::History)?;
         let head_checksum: Option<String> =
             metadata.get("head_checksum").map_err(|_| Error::History)?;
+        if head_checksum.as_ref().is_some_and(|s| s.len() > 255) {
+            return Err(Error::History);
+        }
         if barrier_version.is_some() != barrier_checksum.is_some() {
             return Err(Error::History);
         }
@@ -833,7 +865,12 @@ impl SqliteBackend {
             }),
             _ => None,
         };
-        let rows=query(AssertSqlSafe(format!("SELECT version,checksum,fingerprint,barrier,barrier_checksum FROM {table} WHERE module=? ORDER BY version"))).bind(module).fetch_all(c).await.map_err(|_| Error::Database)?;
+        // The SQL probe and collector both admit only one row beyond the validated count.
+        let probe = count.checked_add(1).ok_or(Error::History)?;
+        let rows=query(AssertSqlSafe(format!("SELECT version,checksum,fingerprint,barrier,barrier_checksum FROM {table} WHERE module=? ORDER BY version LIMIT {probe}"))).bind(module).fetch_all(c, probe).await?;
+        if rows.len() != count {
+            return Err(Error::History);
+        }
         let mut applied = Vec::new();
         for row in rows {
             let version: i64 = row.get("version").map_err(|_| Error::History)?;
@@ -841,6 +878,9 @@ impl SqliteBackend {
                 version: u64::try_from(version).map_err(|_| Error::History)?,
                 checksum: row.get("checksum").map_err(|_| Error::History)?,
             };
+            if a.checksum.len() > 255 {
+                return Err(Error::History);
+            }
             applied.push(a);
             let f: String = row.get("fingerprint").map_err(|_| Error::History)?;
             if binding_fingerprint != f {
@@ -867,4 +907,20 @@ impl SqliteBackend {
             barrier,
         })
     }
+}
+
+fn check_history_budget(
+    rows: &[Applied],
+    fp: &str,
+    barrier: Option<&Applied>,
+) -> Result<(), Error> {
+    let bytes = rows.iter().try_fold(0usize, |total, row| {
+        total.checked_add(
+            49 + 8 + row.checksum.len() + fp.len() + barrier.map_or(0, |b| 8 + b.checksum.len()),
+        )
+    });
+    if rows.len() > 65_536 || bytes.is_none_or(|bytes| bytes > 16 * 1024 * 1024) {
+        return Err(Error::Core);
+    }
+    Ok(())
 }

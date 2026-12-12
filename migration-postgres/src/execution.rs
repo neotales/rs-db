@@ -178,3 +178,11 @@ pub(super) fn validated_state(
         result => result.map_err(Error::Migration),
     }
 }
+
+pub(super) fn validated_inspection(
+    migrations: &Migrations,
+    raw: neotales_migration::PersistedHistory,
+) -> Result<neotales_migration::PersistedHistory, Error> {
+    validated_state(migrations, raw.applied, &raw.binding_fingerprint)
+        .map(|state| state.persisted())
+}

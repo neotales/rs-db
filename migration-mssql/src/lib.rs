@@ -5,8 +5,8 @@ mod ledger;
 
 use execution::Operation;
 use neotales_dbapi::{
-    DbError, DbType, ErrorKind, IsolationLevel, Parameter, QueryOptions, RowLimit, Session as _,
-    Transaction, TxOptions, Value,
+    DbError, DbType, ErrorKind, IsolationLevel, Parameter, QueryOptions, RowLimit, Transaction,
+    TxOptions, Value,
 };
 use neotales_dbapi_mssql::MssqlPoolProvider;
 use neotales_migration::{Migrations, PersistedHistory};
@@ -366,8 +366,9 @@ impl SqlServerBackend {
             .await
     }
 
-    /// Inspects applied ledger history for `module` without acquiring an app write lock or creating
-    /// or mutating ledger tables.
+    /// Inspects raw applied history under the writer's application lock without creating
+    /// or mutating ledger tables. V1 cannot infer baselines without definitions;
+    /// use [`Self::inspect_for_definitions`] for a core-validatable snapshot.
     ///
     /// Returns `Ok(None)` when the ledger tables do not exist yet or when `module` is not yet
     /// registered; verifies ledger structure and consistency when tables exist.
@@ -386,13 +387,31 @@ impl SqlServerBackend {
             .acquire_mssql_session()
             .await
             .map_err(Error::Acquire)?;
+        self.inspect_session(&mut session, module).await
+    }
+
+    async fn inspect_session(
+        &self,
+        session: &mut dyn neotales_dbapi::Session,
+        module: &str,
+    ) -> Result<Option<PersistedHistory>, Error> {
         let mut transaction = session
-            .begin_async(TxOptions {
-                isolation: Some(IsolationLevel::ReadCommitted),
-                read_only: None,
-            })
+            .begin_app_locked_async(
+                &self.lock_resource,
+                self.lock_timeout,
+                TxOptions {
+                    isolation: Some(IsolationLevel::ReadCommitted),
+                    read_only: Some(false),
+                },
+            )
             .await
-            .map_err(Error::Begin)?;
+            .map_err(|error| {
+                if error.kind() == ErrorKind::Timeout {
+                    Error::LockTimeout
+                } else {
+                    Error::Begin(error)
+                }
+            })?;
         let result = self.inspect_locked(&mut *transaction, module).await;
         let _ = transaction.rollback_async().await;
         result
@@ -406,6 +425,23 @@ impl SqlServerBackend {
         ensure_supported_version(transaction).await?;
         let ledger = ledger::Ledger::new(&self.schema, &self.table);
         ledger.inspect_persisted(transaction, module).await
+    }
+
+    /// Inspects one application-locked ledger generation, reconstructing the baseline with
+    /// execution's checksum-pinned definition validation. Does not mutate ledger storage.
+    ///
+    /// # Errors
+    /// Returns inspection errors or migration errors for definition/history drift.
+    pub async fn inspect_for_definitions(
+        &self,
+        provider: &MssqlPoolProvider,
+        module: &str,
+        migrations: &Migrations,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        self.inspect(provider, module)
+            .await?
+            .map(|raw| execution::validated_inspection(migrations, raw))
+            .transpose()
     }
 }
 

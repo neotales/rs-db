@@ -1,5 +1,5 @@
 use neotales_dbapi::{DbType, Parameter, QueryOptions, RowLimit, Session, Value};
-use neotales_migration::{Applied, Migration, Migrations, PersistedHistory};
+use neotales_migration::{Applied, Migration, PersistedHistory};
 
 use crate::{DirtyDirection, DirtyStage, DirtyState, Error, HistoryReason, LedgerState};
 
@@ -719,19 +719,8 @@ impl Ledger {
         &self,
         session: &mut (dyn Session + '_),
         module: &str,
-        fingerprint: &str,
-        migrations: &Migrations,
-        applied: &[Applied],
+        expected: Option<&Applied>,
     ) -> Result<(), Error> {
-        let expected = applied.first().cloned().filter(|first| {
-            migrations
-                .validate_state(
-                    applied.to_vec(),
-                    fingerprint.to_owned(),
-                    Some(first.clone()),
-                )
-                .is_ok()
-        });
         let rows = session
             .fetch_all_async(
                 &format!(
@@ -782,7 +771,7 @@ impl Ledger {
                     .map_err(Error::Database)?;
                 require_one(affected)
             }
-            (Some(expected), Some(current)) if expected == current => Ok(()),
+            (Some(expected), Some(current)) if *expected == current => Ok(()),
             (None, None) => Ok(()),
             _ => Err(Error::History(HistoryReason::InconsistentRows)),
         }

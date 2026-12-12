@@ -50,6 +50,11 @@ async fn migrate_blueprints(pool: &MySqlPoolProvider) -> Result<(), Box<dyn std:
 
 **Roll back or reconcile dirty markers explicitly.** MySQL commits most DDL implicitly, so an interrupted migration records a dirty marker that blocks `up` and `down` until you inspect state and call `reconcile`.
 
+Before acquiring a session, `up` checks the complete projected history against the
+65,536-row / 16 MiB encoded readback ceiling. Reconciliation can repair the narrow
+baseline-insert/barrier-write interval only for a matching dirty up and sole matching
+baseline row; confirmed application persists and validates the barrier before clearing.
+
 ```rust,no_run
 use neotales_dbapi_mysql::MySqlPoolProvider;
 use neotales_migration::Migrations;

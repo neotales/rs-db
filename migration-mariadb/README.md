@@ -51,6 +51,11 @@ async fn migrate_blueprints(
 
 **Roll back or reconcile dirty markers explicitly.** MariaDB commits most DDL implicitly, so an interrupted migration records a dirty marker until you inspect the schema and call `reconcile`.
 
+Before acquiring a session, `up` checks projected history against the 65,536-row /
+16 MiB encoded readback ceiling. A matching dirty up with a sole checksum-pinned baseline
+row can recover an interrupted barrier write: confirmed application persists and
+revalidates the barrier before clearing the dirty marker.
+
 ```rust,no_run
 use neotales_dbapi_mariadb::MariaDbPoolProvider;
 use neotales_migration::Migrations;

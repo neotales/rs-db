@@ -561,6 +561,9 @@ impl ClickHouseBackend {
     ) -> Result<ModuleState, Error> {
         validate_common(module, fingerprint, managed_objects)?;
         operation.validate()?;
+        if let Operation::Up(migrations) = &operation {
+            preflight_history(migrations)?;
+        }
         if !native_migrations_enabled() {
             return Err(Error::Database(DbError::new(ErrorKind::Unsupported)));
         }
@@ -653,6 +656,9 @@ impl ClickHouseBackend {
         managed_objects: &[&str],
         migrations: &Migrations,
     ) -> Result<ModuleState, Error> {
+        ledger
+            .preflight_history(session, module, migrations)
+            .await?;
         let state = if let Some(state) = ledger
             .read_module(session, module, Some(fingerprint))
             .await?
@@ -676,9 +682,9 @@ impl ClickHouseBackend {
         let plans = migrations
             .plan_up(&history, fingerprint)
             .map_err(Error::Migration)?;
-        let mut applied = state.persisted.applied.clone();
-        for plan in plans {
-            let migration = definition(migrations, plan.version)?;
+        let barrier = baseline_identity(migrations, fingerprint);
+        for (index, plan) in plans.into_iter().enumerate() {
+            let migration = &migrations.as_slice()[history.applied().len() + index];
             let direction = DirtyDirection::Up;
             let dirty = DirtyState {
                 direction,
@@ -741,13 +747,11 @@ impl ClickHouseBackend {
             ledger
                 .append(session, module, fingerprint, migration)
                 .await?;
-            applied.push(Applied {
-                version: migration.version(),
-                checksum: migration.checksum().to_owned(),
-            });
-            ledger
-                .ensure_barrier(session, module, fingerprint, migrations, &applied)
-                .await?;
+            if index == 0 && history.applied().is_empty() && barrier.is_some() {
+                ledger
+                    .ensure_barrier(session, module, fingerprint, barrier.as_ref())
+                    .await?;
+            }
             ledger
                 .clear_dirty(session, module, fingerprint, direction, plan.version)
                 .await?;
@@ -780,8 +784,8 @@ impl ClickHouseBackend {
         let plans = migrations
             .plan_down(&history, fingerprint, count)
             .map_err(Error::Migration)?;
-        for plan in plans {
-            let migration = definition(migrations, plan.version)?;
+        for (index, plan) in plans.into_iter().enumerate() {
+            let migration = &migrations.as_slice()[history.applied().len() - index - 1];
             let direction = DirtyDirection::Down;
             let dirty = DirtyState {
                 direction,
@@ -899,18 +903,18 @@ impl ClickHouseBackend {
                 ledger
                     .append(session, module, fingerprint, migration)
                     .await?;
-                let mut applied = history.applied().to_vec();
-                applied.push(Applied {
-                    version: migration.version(),
-                    checksum: migration.checksum().to_owned(),
-                });
                 ledger
-                    .ensure_barrier(session, module, fingerprint, migrations, &applied)
+                    .ensure_barrier(
+                        session,
+                        module,
+                        fingerprint,
+                        baseline_identity(migrations, fingerprint).as_ref(),
+                    )
                     .await?;
             }
             (DirtyDirection::Up, ReconcileOutcome::Applied, true) => {
                 ledger
-                    .ensure_barrier(session, module, fingerprint, migrations, history.applied())
+                    .ensure_barrier(session, module, fingerprint, history.barrier())
                     .await?;
             }
             (DirtyDirection::Up, ReconcileOutcome::NotApplied, true) => {
@@ -1147,6 +1151,59 @@ fn definition(
         .iter()
         .find(|migration| migration.version() == version)
         .ok_or(Error::History(HistoryReason::InconsistentRows))
+}
+
+fn preflight_history(migrations: &Migrations) -> Result<(), Error> {
+    // version (I64), checksum (text), is_deleted (I64), including column names.
+    let bytes = migrations.as_slice().iter().try_fold(0usize, |total, m| {
+        total.checked_add(7 + 8 + 8 + m.checksum().len() + 10 + 8)
+    });
+    if migrations.as_slice().len() > 1_000_000 || bytes.is_none_or(|n| n > 16_777_216) {
+        return Err(Error::InvalidDefinitions);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+// Unit scope: critical exact readback bounds, independent of the native feature.
+#[test]
+fn projected_history_exact_byte_boundary() {
+    use neotales_migration::Migration;
+    let first = Migration::new(1, "m1", "SELECT 1", None).unwrap();
+    let row = Row::new(vec![
+        ("version".into(), Value::I64(1)),
+        ("checksum".into(), Value::Text(first.checksum().into())),
+        ("is_deleted".into(), Value::I64(0)),
+    ])
+    .unwrap();
+    assert_eq!(row.encoded_bytes().unwrap(), 41 + first.checksum().len());
+    let max = 16_777_216 / row.encoded_bytes().unwrap();
+    let mut definitions: Vec<_> = (1..=u64::try_from(max).unwrap())
+        .map(|n| Migration::new(n, format!("m{n}"), "SELECT 1", None).unwrap())
+        .collect();
+    assert!(preflight_history(&Migrations::new(definitions.clone()).unwrap()).is_ok());
+    definitions
+        .push(Migration::new(u64::try_from(max + 1).unwrap(), "extra", "SELECT 1", None).unwrap());
+    assert!(matches!(
+        preflight_history(&Migrations::new(definitions).unwrap()),
+        Err(Error::InvalidDefinitions)
+    ));
+}
+
+fn baseline_identity(migrations: &Migrations, fingerprint: &str) -> Option<Applied> {
+    let first = migrations.as_slice().first()?;
+    let identity = Applied {
+        version: first.version(),
+        checksum: first.checksum().to_owned(),
+    };
+    migrations
+        .validate_state(
+            vec![identity.clone()],
+            fingerprint.to_owned(),
+            Some(identity.clone()),
+        )
+        .ok()
+        .map(|_| identity)
 }
 
 fn valid_identifier(identifier: &str) -> bool {

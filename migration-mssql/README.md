@@ -16,6 +16,10 @@ cargo add neotales-migration neotales-migration-mssql
 
 ## What you can do 🔧
 
+`inspect` takes the same transaction-owned application lock as writers and returns raw
+history. Use `inspect_for_definitions(provider, module, &migrations)` to reconstruct a
+checksum-validated baseline suitable for `Migrations::validate_persisted`.
+
 **Apply Rust blueprint migrations under a transaction-owned `sp_getapplock`.** Keep `ADD COLUMN`, `CREATE INDEX`, and `CREATE VIEW` in separate migrations so each T-SQL batch compiles against the updated column list.
 
 ```rust,no_run

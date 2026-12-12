@@ -53,6 +53,10 @@ async fn migrate_blueprints(
 
 **Roll back steps or flatten legacy history to a baseline.** `flatten` updates only the ledger without executing the baseline SQL, and an unconfirmed `COMMIT` reports `Error::CommitOutcomeUnknown` instead of claiming rollback.
 
+`inspect` takes the same transaction advisory lock as writers and returns raw history.
+Use `inspect_for_definitions(pool, module, &migrations)` when passing the result to
+`Migrations::validate_persisted`: it reconstructs a baseline only after checksum validation.
+
 ```rust,no_run
 use neotales_migration::{Dialect, FlattenManifest, Migrations};
 use neotales_migration::schema::SchemaMigration;

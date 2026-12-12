@@ -52,6 +52,10 @@ async fn migrate_blueprints(pool: &ClickHousePoolProvider) -> Result<(), Box<dyn
 
 **Roll back or reconcile dirty markers explicitly.** ClickHouse has no transactions, so an interrupted migration records a dirty marker that blocks automated runs until you inspect the schema and call `reconcile`.
 
+`up` preflights the complete projected FINAL history against the one-million-row /
+16 MiB encoded readback ceiling before any script or dirty marker. Deleted versions
+still consume this budget; restoring a deleted version replaces its encoded row cost.
+
 ```rust,no_run
 use neotales_dbapi_clickhouse::ClickHousePoolProvider;
 use neotales_migration::Migrations;

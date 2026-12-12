@@ -420,6 +420,8 @@ impl PostgresBackend {
     ///
     /// Returns `Ok(None)` when the ledger tables do not exist yet or when `module` is not yet
     /// registered; verifies ledger structure and consistency when tables exist.
+    /// This is raw history: V1 storage cannot infer a baseline without definitions.
+    /// Use [`Self::inspect_for_definitions`] for a core-validatable baseline snapshot.
     ///
     /// # Errors
     /// Returns configuration, version, corrupted/partial history, or sanitized database errors.
@@ -449,6 +451,12 @@ impl PostgresBackend {
         transaction: &mut (dyn Transaction<'_> + '_),
         module: &str,
     ) -> Result<Option<PersistedHistory>, Error> {
+        tokio::time::timeout(
+            self.lock_timeout,
+            acquire_lock(transaction, self.advisory_lock_key()),
+        )
+        .await
+        .map_err(|_| Error::LockTimeout)??;
         ensure_supported_version(transaction).await?;
         transaction
             .execute_trusted_script_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
@@ -456,6 +464,23 @@ impl PostgresBackend {
             .map_err(Error::Database)?;
         let ledger = ledger::Ledger::new(&self.schema, &self.table);
         ledger.inspect_persisted(transaction, module).await
+    }
+
+    /// Inspects one locked ledger generation and reconstructs its checksum-pinned baseline
+    /// using the same definition validation as execution. Does not change ledger storage.
+    ///
+    /// # Errors
+    /// Returns inspection errors or migration errors for definition/history drift.
+    pub async fn inspect_for_definitions(
+        &self,
+        pool: &dyn Pool,
+        module: &str,
+        migrations: &Migrations,
+    ) -> Result<Option<PersistedHistory>, Error> {
+        self.inspect(pool, module)
+            .await?
+            .map(|raw| execution::validated_inspection(migrations, raw))
+            .transpose()
     }
 }
 
