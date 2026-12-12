@@ -155,6 +155,7 @@ fn expand_named_field_parts(
     field_idx: usize,
     field: &syn::Field,
     crate_path: &Path,
+    model: bool,
 ) -> syn::Result<Option<(TokenStream, TokenStream, TokenStream, TokenStream)>> {
     let field_ident = field
         .ident
@@ -162,6 +163,19 @@ fn expand_named_field_parts(
         .ok_or_else(|| syn::Error::new_spanned(field, "expected named field"))?;
     let field_ty = &field.ty;
     let args = parse_field_args(&field.attrs)?;
+    if model
+        && field
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("__model_skip"))
+    {
+        return Ok(Some((
+            quote! { #field_ident: ::core::default::Default::default() },
+            quote! { ::core::option::Option::None },
+            quote! { #field_ident: ::core::default::Default::default() },
+            quote! { 1 },
+        )));
+    }
 
     if args.flatten && (args.rename.is_some() || args.try_from.is_some()) {
         return Err(syn::Error::new_spanned(
@@ -245,6 +259,7 @@ fn expand_named_field_parts(
 fn expand_named_fields(
     fields: &syn::FieldsNamed,
     crate_path: &Path,
+    model: bool,
 ) -> syn::Result<(TokenStream, Option<TokenStream>)> {
     let mut inits = Vec::with_capacity(fields.named.len());
     let mut resolve_exprs = Vec::with_capacity(fields.named.len());
@@ -253,7 +268,7 @@ fn expand_named_fields(
 
     for (field_idx, field) in fields.named.iter().enumerate() {
         let Some((init, resolve, cached, flag)) =
-            expand_named_field_parts(field_idx, field, crate_path)?
+            expand_named_field_parts(field_idx, field, crate_path, model)?
         else {
             continue;
         };
@@ -346,6 +361,10 @@ fn expand_unnamed_fields(
 }
 
 pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
+    expand_mode(input, false)
+}
+
+pub(crate) fn expand_mode(input: &DeriveInput, model: bool) -> syn::Result<TokenStream> {
     let container = parse_container_args(&input.attrs)?;
     let crate_path = &container.crate_path;
     let struct_ident = &input.ident;
@@ -359,7 +378,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     };
 
     let (body, extra_methods) = match &data_struct.fields {
-        Fields::Named(fields) => expand_named_fields(fields, crate_path)?,
+        Fields::Named(fields) => expand_named_fields(fields, crate_path, model)?,
         Fields::Unnamed(fields) => (expand_unnamed_fields(fields, crate_path)?, None),
         Fields::Unit => {
             return Err(syn::Error::new_spanned(

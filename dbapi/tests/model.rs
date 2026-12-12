@@ -1,0 +1,576 @@
+//! Driver-free model contracts, including `model` without procedural macros.
+#![cfg(feature = "model")]
+
+use neotales_dbapi::{
+    DbError, DbFuture, Dialect, ErrorKind, Executor, FromRow, FromValue, QueryOptions, Row, Value,
+    model::{
+        BelongsTo, BelongsToMany, Field, Fill, HasMany, HasOne, Model, ModelError, ModelFactory,
+        ModelHooks, Scope, load_belongs_to, load_belongs_to_many, load_has_many, load_has_one,
+    },
+    query::{ColumnValue, Expr, NamedRow, ToRow, TypedCol},
+};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    future::Future,
+    task::{Context, Poll},
+};
+
+fn run<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("fixture unexpectedly yielded"),
+    }
+}
+thread_local! {
+    static HOOKS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static FAIL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+}
+fn hook(name: &'static str) -> Result<(), DbError> {
+    HOOKS.with(|events| events.borrow_mut().push(name));
+    if FAIL.with(|fail| *fail.borrow() == Some(name)) {
+        Err(DbError::new(ErrorKind::Server))
+    } else {
+        Ok(())
+    }
+}
+#[derive(Clone, Debug)]
+struct Record {
+    id: i64,
+    name: String,
+    deleted: Option<String>,
+}
+const ID: TypedCol<i64> = TypedCol::new("records", "id");
+const NAME: TypedCol<String> = TypedCol::new("records", "name");
+const SECRET: TypedCol<String> = TypedCol::new("records", "secret");
+const DELETED: TypedCol<Option<String>> = TypedCol::new("records", "deleted");
+impl FromRow for Record {
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: row.read("id")?,
+            name: row.read("name")?,
+            deleted: row.read("deleted")?,
+        })
+    }
+}
+impl ToRow for Record {
+    fn to_named_row(&self) -> NamedRow {
+        NamedRow::new()
+            .set("id", self.id)
+            .set("name", self.name.clone())
+            .set("secret", "hidden")
+            .set("deleted", self.deleted.clone())
+    }
+}
+impl ModelHooks for Record {
+    fn creating(_: &Fill<Self>) -> Result<(), DbError> {
+        hook("creating")
+    }
+    fn created(_: &Fill<Self>) -> Result<(), DbError> {
+        hook("created")
+    }
+    fn updating(_: &i64, _: &Fill<Self>) -> Result<(), DbError> {
+        hook("updating")
+    }
+    fn updated(_: &i64, _: &Fill<Self>) -> Result<(), DbError> {
+        hook("updated")
+    }
+    fn deleting(_: &i64) -> Result<(), DbError> {
+        hook("deleting")
+    }
+    fn deleted(_: &i64) -> Result<(), DbError> {
+        hook("deleted")
+    }
+}
+impl Model for Record {
+    type Key = i64;
+    const TABLE: &'static str = "records";
+    const DELETED_AT: Option<&'static str> = Some("deleted");
+    const FIELDS: &'static [Field] = &[
+        Field {
+            column: "id",
+            fillable: false,
+            hidden: false,
+            required: false,
+            validate: |v| i64::from_value(v).map(|_| ()),
+        },
+        Field {
+            column: "name",
+            fillable: true,
+            hidden: false,
+            required: true,
+            validate: |v| String::from_value(v).map(|_| ()),
+        },
+        Field {
+            column: "secret",
+            fillable: false,
+            hidden: true,
+            required: false,
+            validate: |v| String::from_value(v).map(|_| ()),
+        },
+        Field {
+            column: "deleted",
+            fillable: false,
+            hidden: false,
+            required: false,
+            validate: |v| Option::<String>::from_value(v).map(|_| ()),
+        },
+    ];
+    fn key(&self) -> &i64 {
+        &self.id
+    }
+}
+
+#[derive(Debug)]
+struct Plain(Record);
+impl FromRow for Plain {
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Record::from_row(row).map(Self)
+    }
+}
+impl ToRow for Plain {
+    fn to_named_row(&self) -> NamedRow {
+        self.0.to_named_row()
+    }
+}
+impl ModelHooks for Plain {}
+impl Model for Plain {
+    type Key = i64;
+    const TABLE: &'static str = Record::TABLE;
+    const FIELDS: &'static [Field] = Record::FIELDS;
+    fn key(&self) -> &i64 {
+        &self.0.id
+    }
+}
+#[derive(Debug, Default)]
+struct Counting {
+    sql: Vec<String>,
+    params: Vec<usize>,
+    rows: Vec<Row>,
+    count: u64,
+    unknown: bool,
+    target: Option<Dialect>,
+    failure: bool,
+    batches: VecDeque<Vec<Row>>,
+}
+impl Executor for Counting {
+    fn dialect(&self) -> Option<Dialect> {
+        if self.unknown {
+            None
+        } else {
+            Some(self.target.unwrap_or(Dialect::Sqlite))
+        }
+    }
+    fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        self.sql.push(sql.to_owned());
+        Box::pin(async {
+            if self.failure {
+                Err(DbError::new(ErrorKind::Server))
+            } else {
+                Ok(self.count)
+            }
+        })
+    }
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        self.sql.push(sql.to_owned());
+        self.params.push(options.parameters.len());
+        let rows = self
+            .batches
+            .pop_front()
+            .unwrap_or_else(|| self.rows.clone());
+        Box::pin(async { Ok(rows) })
+    }
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        self.sql.push(sql.to_owned());
+        Box::pin(async { Ok(self.rows.first().cloned()) })
+    }
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, Row> {
+        self.sql.push(sql.to_owned());
+        Box::pin(async {
+            self.rows
+                .first()
+                .cloned()
+                .ok_or_else(|| DbError::new(ErrorKind::Missing))
+        })
+    }
+}
+fn row(id: i64) -> Row {
+    Row::new(vec![
+        ("id".into(), Value::I64(id)),
+        ("name".into(), Value::Text("Ada".into())),
+        ("deleted".into(), Value::Null(neotales_dbapi::DbType::Text)),
+    ])
+    .unwrap()
+}
+fn reset() {
+    HOOKS.with(|events| events.borrow_mut().clear());
+    FAIL.with(|fail| *fail.borrow_mut() = None);
+}
+fn events() -> Vec<&'static str> {
+    HOOKS.with(|events| events.borrow().clone())
+}
+fn is_invalid(result: Result<u64, ModelError>) {
+    assert!(
+        matches!(result.unwrap_err(), ModelError::Db(error) if error.kind() == ErrorKind::InvalidArgument)
+    );
+}
+struct Malicious;
+impl ColumnValue<String> for Malicious {
+    fn into_column_value_expr(self) -> Expr {
+        Expr::raw("CURRENT_TIMESTAMP", vec![])
+    }
+}
+#[test]
+fn assignments_are_checked_and_first_error_is_sticky() {
+    reset();
+    let mut exec = Counting::default();
+    assert!(matches!(
+        run(Record::create(&mut exec).execute()),
+        Err(ModelError::MissingField { column: "name" })
+    ));
+    for fill in [
+        Fill::new().set(ID, 1_i64),
+        Fill::new().set(SECRET, "secret"),
+        Fill::new().set(DELETED, None::<String>),
+    ] {
+        assert!(matches!(
+            run(Record::create(&mut exec).fill(fill).execute()),
+            Err(ModelError::Guarded { .. })
+        ));
+    }
+    let fill = Fill::new()
+        .set(NAME, "Ada")
+        .set(NAME, "duplicate")
+        .set(ID, 1_i64);
+    is_invalid(run(Record::create(&mut exec).fill(fill).execute()));
+    is_invalid(run(Record::create(&mut exec)
+        .set(TypedCol::<String>::new("other", "name"), "x")
+        .execute()));
+    is_invalid(run(Record::create(&mut exec)
+        .set(TypedCol::<String>::new("records", "unknown"), "x")
+        .execute()));
+    is_invalid(run(Record::create(&mut exec)
+        .set(NAME, Malicious)
+        .execute()));
+    assert!(
+        matches!(run(Record::create(&mut exec).set(TypedCol::<i64>::new("records", "name"), 1_i64).execute()),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::WrongType)
+    );
+    is_invalid(run(Record::query(&mut exec).update(1).execute()));
+    assert!(matches!(
+        run(Record::query(&mut exec).update(1).set(ID, 2_i64).execute()),
+        Err(ModelError::Guarded { .. })
+    ));
+    assert!(exec.sql.is_empty());
+    assert!(events().is_empty());
+    let fill = Fill::<Record>::new().set(NAME, "Ada");
+    assert_eq!(fill.get("name"), Some(&Value::Text("Ada".into())));
+}
+#[test]
+fn hooks_validation_dispatch_and_after_failure() {
+    reset();
+    let mut exec = Counting {
+        count: 1,
+        ..Counting::default()
+    };
+    run(Record::create(&mut exec)
+        .set(ID, 7_i64)
+        .set(NAME, "Ada")
+        .set(SECRET, "x")
+        .execute())
+    .unwrap();
+    assert_eq!(events(), ["creating", "created"]);
+    reset();
+    FAIL.with(|fail| *fail.borrow_mut() = Some("creating"));
+    assert!(run(Record::create(&mut exec).set(NAME, "Ada").execute()).is_err());
+    assert_eq!(exec.sql.len(), 1);
+    reset();
+    FAIL.with(|fail| *fail.borrow_mut() = Some("created"));
+    assert!(matches!(
+        run(Record::create(&mut exec).set(NAME, "Ada").execute()),
+        Err(ModelError::AfterHook(_))
+    ));
+    assert_eq!(exec.sql.len(), 2);
+    reset();
+    run(Record::create(&mut exec)
+        .set(NAME, "Ada")
+        .quietly()
+        .execute())
+    .unwrap();
+    assert!(events().is_empty());
+    exec.count = 0;
+    run(Record::query(&mut exec).update(1).set(NAME, "x").execute()).unwrap();
+    assert_eq!(events(), ["updating"]);
+    reset();
+    exec.count = 1;
+    exec.failure = true;
+    assert!(run(Record::query(&mut exec).delete(1)).is_err());
+    assert_eq!(events(), ["deleting"]);
+}
+struct Named;
+impl Scope<Record> for Named {
+    fn predicate(&self) -> Expr {
+        NAME.eq("Ada").or(ID.eq(2_i64))
+    }
+}
+#[test]
+fn reads_scopes_keyed_writes_and_soft_delete_constraints() {
+    reset();
+    let mut exec = Counting {
+        count: 1,
+        ..Counting::default()
+    };
+    assert!(
+        run(Record::query(&mut exec).scope(Named).find(1))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        run(Record::query(&mut exec).find_or_fail(1)),
+        Err(ModelError::NotFound { .. })
+    ));
+    exec.rows = vec![row(1)];
+    assert_eq!(run(Record::query(&mut exec).get()).unwrap().len(), 1);
+    assert_eq!(
+        run(Record::query(&mut exec).first()).unwrap().unwrap().id,
+        1
+    );
+    run(Record::query(&mut exec)
+        .scope(Named)
+        .update(1)
+        .set(NAME, "new")
+        .execute())
+    .unwrap();
+    let sql = exec.sql.last().unwrap();
+    assert!(sql.contains(" OR ") && sql.contains(" AND ") && sql.contains("IS NULL"));
+    is_invalid(run(Record::query(&mut exec).order_by(ID).delete(1)));
+    is_invalid(run(Record::query(&mut exec).only_trashed().delete(1)));
+    reset();
+    run(Record::query(&mut exec).with_trashed().delete(1)).unwrap();
+    assert!(exec.sql.last().unwrap().contains("CURRENT_TIMESTAMP"));
+    assert!(exec.sql.last().unwrap().contains("IS NULL"));
+    assert_eq!(events(), ["deleting", "deleted"]);
+    reset();
+    run(Record::query(&mut exec).restore(1)).unwrap();
+    assert!(exec.sql.last().unwrap().contains("IS NOT NULL"));
+    assert_eq!(events(), ["updating", "updated"]);
+    run(Record::query(&mut exec)
+        .with_trashed()
+        .quietly()
+        .force_delete(1))
+    .unwrap();
+    assert!(exec.sql.last().unwrap().starts_with("DELETE"));
+    assert!(!exec.sql.last().unwrap().contains("IS NULL"));
+    exec.unknown = true;
+    assert!(
+        matches!(run(Record::query(&mut exec).get()), Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported)
+    );
+}
+struct Factory(i64);
+impl ModelFactory<Record> for Factory {
+    fn make(&mut self) -> Result<Fill<Record>, ModelError> {
+        self.0 += 1;
+        Ok(Fill::new().set(NAME, format!("record{}", self.0)))
+    }
+}
+#[test]
+fn factory_and_visible_attributes_and_redacted_errors() {
+    let mut factory = Factory(0);
+    let mut exec = Counting {
+        count: 1,
+        ..Counting::default()
+    };
+    run(Record::create(&mut exec)
+        .fill(factory.make().unwrap())
+        .execute())
+    .unwrap();
+    assert_eq!(factory.0, 1);
+    let record = Record::from_row(&row(1)).unwrap();
+    assert!(
+        !record
+            .visible_attributes()
+            .iter()
+            .any(|(column, _)| *column == "secret")
+    );
+    let error = ModelError::Guarded {
+        column: "sensitive-column",
+    };
+    assert!(!format!("{error:?} {error}").contains("sensitive"));
+    let error = ModelError::Db(DbError::new(ErrorKind::Server));
+    assert!(std::error::Error::source(&error).is_some());
+}
+
+#[test]
+fn non_soft_models_reject_deleted_scopes_and_only_absence_is_not_found() {
+    let mut exec = Counting::default();
+    assert!(matches!(run(Plain::query(&mut exec).only_trashed().get()),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported));
+    assert!(matches!(run(Plain::query(&mut exec).restore(1)),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported));
+    assert!(exec.sql.is_empty());
+    assert!(
+        run(Plain::query(&mut exec).with_trashed().get())
+            .unwrap()
+            .is_empty()
+    );
+    run(Plain::query(&mut exec).delete(1)).unwrap();
+    assert!(exec.sql.last().unwrap().starts_with("DELETE"));
+    exec.rows = vec![Row::new(vec![("id".into(), Value::I64(1))]).unwrap()];
+    assert!(matches!(run(Plain::query(&mut exec).find_or_fail(1)),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::Missing));
+}
+
+#[test]
+fn returning_confirms_write_before_decode_and_never_retries() {
+    reset();
+    let mut exec = Counting {
+        rows: vec![row(1)],
+        ..Counting::default()
+    };
+    let record = run(Record::create(&mut exec).set(NAME, "Ada").returning()).unwrap();
+    assert_eq!(record.id, 1);
+    assert_eq!(events(), ["creating", "created"]);
+    assert_eq!(exec.sql.len(), 1);
+    reset();
+    exec.rows = vec![Row::new(vec![("id".into(), Value::I64(2))]).unwrap()];
+    assert!(
+        matches!(run(Record::create(&mut exec).set(NAME, "Ada").returning()),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::Missing)
+    );
+    assert_eq!(events(), ["creating", "created"]);
+    assert_eq!(exec.sql.len(), 2);
+    reset();
+    exec.target = Some(Dialect::MySql);
+    assert!(
+        matches!(run(Record::create(&mut exec).set(NAME, "Ada").returning()),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported)
+    );
+    assert!(events().is_empty());
+    assert_eq!(exec.sql.len(), 2);
+    exec.unknown = true;
+    assert!(run(Record::create(&mut exec).set(NAME, "Ada").returning()).is_err());
+    assert!(events().is_empty());
+    assert_eq!(exec.sql.len(), 2);
+}
+#[test]
+fn loaders_deduplicate_chunk_and_never_query_per_parent() {
+    let mut exec = Counting::default();
+    let mut parents = (0..1001)
+        .map(|id| Record {
+            id,
+            name: String::new(),
+            deleted: None,
+        })
+        .collect::<Vec<_>>();
+    parents.push(parents[0].clone());
+    assert!(
+        run(load_has_many(
+            &mut exec,
+            &parents,
+            HasMany::<Record, Record>::new("id")
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(exec.sql.len(), 3);
+    assert_eq!(exec.params, [500, 500, 1]);
+    assert!(exec.sql.iter().all(|sql| sql.contains("IS NULL")));
+    exec.sql.clear();
+    let relation = BelongsTo::<Record, Record> {
+        foreign_key: |child| Some(child.id),
+    };
+    assert!(
+        run(load_belongs_to(&mut exec, &parents, relation))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(exec.sql.len(), 3);
+    exec.sql.clear();
+    run(load_has_one(
+        &mut exec,
+        &[] as &[Record],
+        HasOne::<Record, Record>::new("id"),
+    ))
+    .unwrap();
+    assert!(exec.sql.is_empty());
+    exec.rows = vec![row(1), row(1)];
+    assert!(
+        matches!(run(load_has_one(&mut exec, &parents[..1], HasOne::<Record, Record>::new("id"))),
+        Err(ModelError::Db(error)) if error.kind() == ErrorKind::TooManyRows)
+    );
+    exec.rows.clear();
+    exec.sql.clear();
+    run(load_belongs_to_many(
+        &mut exec,
+        &parents,
+        BelongsToMany::<Record, Record>::new("edges", "parent", "related"),
+    ))
+    .unwrap();
+    assert_eq!(exec.sql.len(), 3);
+}
+
+#[test]
+fn pivot_loads_unique_edges_and_related_ids_in_separate_chunks() {
+    let parents = (0..501)
+        .map(|id| Record {
+            id,
+            name: String::new(),
+            deleted: None,
+        })
+        .collect::<Vec<_>>();
+    let edges = |range: std::ops::Range<i64>| {
+        range
+            .map(|id| {
+                Row::new(vec![
+                    ("parent".into(), Value::I64(id)),
+                    ("related".into(), Value::I64(id)),
+                ])
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut first = edges(0..500);
+    first.push(first[0].clone());
+    let mut exec = Counting {
+        batches: [
+            first,
+            edges(500..501),
+            (0..500).map(row).collect(),
+            vec![row(500)],
+        ]
+        .into(),
+        ..Counting::default()
+    };
+    let loaded = run(load_belongs_to_many(
+        &mut exec,
+        &parents,
+        BelongsToMany::<Record, Record>::new("edges", "parent", "related"),
+    ))
+    .unwrap();
+    assert_eq!(loaded.len(), 501);
+    assert_eq!(loaded[&0].len(), 1);
+    assert_eq!(exec.params, [500, 1, 500, 1]);
+    assert_eq!(exec.sql.len(), 4);
+    assert!(exec.sql[2..].iter().all(|sql| sql.contains("IS NULL")));
+    exec.sql.clear();
+    let loaded = run(load_belongs_to(
+        &mut exec,
+        &parents,
+        BelongsTo::<Record, Record> {
+            foreign_key: |_| None,
+        },
+    ))
+    .unwrap();
+    assert!(loaded.is_empty());
+    assert!(exec.sql.is_empty());
+}

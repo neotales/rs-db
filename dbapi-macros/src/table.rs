@@ -16,7 +16,7 @@ struct FieldArgs {
     skip: bool,
 }
 
-fn validate_sql_ident_str(value: &str, span: proc_macro2::Span) -> syn::Result<()> {
+pub(crate) fn validate_sql_ident_str(value: &str, span: proc_macro2::Span) -> syn::Result<()> {
     if value.is_empty()
         || value.len() > 128
         || value.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
@@ -29,7 +29,7 @@ fn validate_sql_ident_str(value: &str, span: proc_macro2::Span) -> syn::Result<(
     Ok(())
 }
 
-fn to_snake_case(name: &str) -> String {
+pub(crate) fn to_snake_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (idx, ch) in name.char_indices() {
         if ch.is_uppercase() {
