@@ -1,0 +1,13 @@
+{
+  "name": "rs-db-vet-build-only",
+  "main": "index.js",
+  "compatibility_date": "2025-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "send_metrics": false,
+  "observability": { "enabled": false },
+  "routes": [],
+  "triggers": { "crons": [] },
+  "d1_databases": [],
+  "vars": {}
+}

@@ -1,0 +1,19 @@
+// Bounded filesystem effects shared by preparation and integrity verification.
+import { openSync, closeSync } from "node:fs";
+import { execSync } from "vael:exec";
+
+/** Coreutils streams large files; pinned VaelJS caps BOTH readFile and cumulative Hash input. */
+export function hashFile(path: string): string {
+  const result = execSync(["sha256sum", "--", path], {
+    stdout: "piped", stderr: "piped", stdin: "null", timeout: 10000,
+  });
+  const match = /^([a-f0-9]{64})\s/.exec(result.text());
+  if (!result.success || !match) throw new Error("artifact-hash");
+  return match[1]!;
+}
+
+/** Atomic exclusive claim. An abandoned lock requires operator reconciliation. */
+export function claimLock(path: string): void {
+  const fd = openSync(path, "wx", 0o600);
+  closeSync(fd);
+}

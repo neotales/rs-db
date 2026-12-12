@@ -67,6 +67,9 @@ jobs:
       - name: Package preflight classifier
         run: vjs test eng/package-preflight.test.vts
 
+      - name: Hosted vetting offline policy
+        run: vjs test eng/live-cloud.test.vts
+
       - name: Clippy
         # Default features. The forks' optional upstream type features are an
         # explicit opt-in in the conformance harness, not part of this surface.

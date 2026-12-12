@@ -1,0 +1,304 @@
+// Effects live here; policy is separately tested without cloud access.
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync,
+  lstatSync, readdirSync, existsSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { execSync } from "vael:exec";
+import { fetch, type FetchOptions, type FetchResponse } from "vael:fetch";
+import { hashFile, claimLock } from "./lib/live-cloud-files.vts";
+import { target, snapshotEnv, preparePolicy, contextPolicy, identity, approvalPolicy, artifactPolicy,
+  requirePolicy, digest, cleanupPolicy, dispatchPolicy, type Journal } from "./lib/live-cloud.vts";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const env = snapshotEnv(process.env);
+const vendor = env.LIVE_CLOUD_TARGET === "d1" ? "d1" : "turso";
+const phase = env.LIVE_CLOUD_PHASE;
+const DIR = join(ROOT, "target", `live-cloud-${vendor}`);
+const STAGE = join(DIR, "stage");
+const MANIFEST = join(DIR, "manifest.json");
+const JOURNAL = join(DIR, "journal.json");
+const started = Date.now();
+let revision = "";
+let phaseLock: string | null = null;
+function errorClass(error: unknown): string {
+  const safe = ["artifact-hash", "artifact-integrity", "artifact-link", "artifact-selection",
+    "test-selection", "worker-size", "wrangler-contract", "bindgen-version", "run-id",
+    "subprocess", "deadline", "probe-result", "probe-marker", "probe-budget", "worker-probe",
+    "worker-result", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
+    "approval", "approval-binding", "approval-expiry", "spend-policy", "scope", "endpoint",
+    "prepare-secrets", "outstanding-run", "dirty-revision", "confirmation", "manual-context",
+    "operator-terminal", "cleanup-quarantine", "probe-quarantine", "approved-revision", "run-binding"];
+  return error instanceof Error && safe.includes(error.message) ? error.message : "dependency-or-policy";
+}
+function emit(stage: string, cleanup: string, error?: string): void {
+  console.log(JSON.stringify({ stage, revision: revision.slice(0, 12),
+    elapsed_ms: Date.now() - started, cleanup, ...(error ? { error } : {}) }));
+}
+function command(args: string[], cwd = ROOT, extra: Record<string, string> = {}, timeout = 600000): string {
+  const result = execSync(args, { cwd, stdout: "piped", stderr: "piped", stdin: "null",
+    timeout, env: { CARGO_BUILD_JOBS: "2", CARGO_TARGET_DIR: join(ROOT, "target"),
+      WRANGLER_SEND_METRICS: "false", WRANGLER_LOG: "none", WRANGLER_WRITE_LOGS: "false", ...extra } });
+  requirePolicy(!result.timedOut, "deadline");
+  requirePolicy(result.success, "subprocess");
+  return result.text();
+}
+function git(...args: string[]): string { return command(["git", ...args]).trim(); }
+function cleanRevision(): string {
+  requirePolicy(git("branch", "--show-current") === "dev"
+    // Actions uses a detached checked-out event SHA.
+    || (env.GITHUB_ACTIONS === "true" && env.GITHUB_REF === "refs/heads/dev"), "branch");
+  requirePolicy(git("status", "--porcelain") === "", "dirty-revision");
+  const sha = git("rev-parse", "HEAD");
+  requirePolicy(/^[a-f0-9]{40}$/.test(sha)
+    && (!env.GITHUB_ACTIONS || env.GITHUB_SHA === sha), "revision");
+  return sha;
+}
+function privateDir(path: string): void {
+  const st = lstatSync(path);
+  requirePolicy(st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o077) === 0
+    && st.uid === process.getuid!(), "private-directory");
+}
+function write(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value));
+  chmodSync(path, 0o600);
+}
+function hashes(): Record<string, string> {
+  const result: Record<string, string> = {};
+  function walk(dir: string): void {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      const st = lstatSync(path);
+      // npm executable links are not dispatched. Hash their link targets through
+      // real files; forbid all other symlinks in the immutable staged payload.
+      if (st.isSymbolicLink()) {
+        requirePolicy(relative(STAGE, path).includes("node_modules/.bin/"), "artifact-link");
+        continue;
+      }
+      if (st.isDirectory()) walk(path);
+      else {
+        requirePolicy(st.isFile(), "artifact-type");
+        result[relative(STAGE, path)] = hashFile(path);
+      }
+    }
+  }
+  walk(STAGE);
+  return result;
+}
+interface Manifest { sha: string; run: string; target: string; hashes: Record<string, string> }
+function journal(): Journal | null {
+  return existsSync(JOURNAL) ? JSON.parse(readFileSync(JOURNAL, "utf8")) as Journal : null;
+}
+function stageFile(source: string, dest: string): void {
+  copyFileSync(join(ROOT, source), join(STAGE, dest));
+}
+
+function prepare(): void {
+  preparePolicy(env);
+  revision = cleanRevision();
+  requirePolicy(!existsSync(DIR), "outstanding-run");
+  mkdirSync(DIR, { mode: 0o700 });
+  chmodSync(DIR, 0o700);
+  mkdirSync(STAGE, { mode: 0o700 });
+  chmodSync(STAGE, 0o700);
+  if (vendor === "turso") {
+    const output = command(["cargo", "test", "--locked", "-p", "neotales-dbapi-libsql",
+      "--features", "cloud-vetting", "--test", "turso_cloud", "--no-run", "--message-format=json"]);
+    const artifacts = output.split("\n").filter(line => line.startsWith("{"))
+      .map(line => JSON.parse(line)).filter(a => a.reason === "compiler-artifact"
+        && a.target?.name === "turso_cloud" && a.profile?.test && a.executable);
+    requirePolicy(artifacts.length === 1, "artifact-selection");
+    copyFileSync(artifacts[0].executable, join(STAGE, "turso_cloud"));
+    chmodSync(join(STAGE, "turso_cloud"), 0o700);
+    const list = command([join(STAGE, "turso_cloud"), "--ignored", "--list"]);
+    requirePolicy(list.includes("turso_cloud_smoke: test") && list.includes("1 test"), "test-selection");
+  } else {
+    const worker = "dbapi-d1/hosted-vetting";
+    command(["cargo", "build", "--locked", "--release", "--manifest-path", `${worker}/Cargo.toml`,
+      "--target", "wasm32-unknown-unknown"]);
+    requirePolicy(command(["wasm-bindgen", "--version"]) .trim() === "wasm-bindgen 0.2.130", "bindgen-version");
+    command(["wasm-bindgen", "--target", "web", "--out-dir", join(STAGE, "glue"),
+      join(ROOT, "target/wasm32-unknown-unknown/release/d1_hosted_vetting.wasm")]);
+    for (const name of ["index.js", "package.json", "package-lock.json"]) stageFile(`${worker}/${name}`, name);
+    stageFile(`${worker}/wrangler.jsonc.template`, "wrangler.json");
+    command(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], STAGE);
+    const cli = join(STAGE, "node_modules/wrangler/bin/wrangler.js");
+    const help = command(["node", cli, "deploy", "--help"], STAGE);
+    requirePolicy(help.includes("--secrets-file") && help.includes("--no-bundle"), "wrangler-contract");
+    command(["node", cli, "deploy", "--dry-run", "--config", "wrangler.json", "--outdir", "bundle"], STAGE);
+    const preparedConfig = JSON.parse(readFileSync(join(STAGE, "wrangler.json"), "utf8"));
+    preparedConfig.main = "bundle/index.js";
+    write(join(STAGE, "wrangler.json"), preparedConfig);
+    command(["node", cli, "deploy", "--dry-run", "--no-bundle", "--config", "wrangler.json"], STAGE);
+    const sizes = readdirSync(join(STAGE, "bundle")).reduce((n, name) =>
+      n + lstatSync(join(STAGE, "bundle", name)).size, 0);
+    requirePolicy(sizes < 3 * 1024 * 1024, "worker-size");
+  }
+  const run = env.GITHUB_ACTIONS === "true" ? env.GITHUB_RUN_ID : randomBytes(16).toString("hex");
+  requirePolicy(run && /^[a-zA-Z0-9-]{1,64}$/.test(run), "run-id");
+  write(MANIFEST, { sha: revision, run, target: vendor, hashes: hashes() });
+  emit("prepared", "not-needed");
+}
+
+async function http(url: string, options: FetchOptions): Promise<FetchResponse> {
+  return fetch(url, { ...options, maxRedirects: 0, timeoutMs: 10000, maxResponseBytes: 8192 });
+}
+function scriptName(run: string): string {
+  return `rs-db-vet-${digest(run).slice(0, 24)}`;
+}
+// Script-only management operation. Never call `wrangler delete`: it can delete
+// associated resources. No force flag, no database management endpoint.
+async function removeWorker(run: string): Promise<void> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${scriptName(run)}`;
+  const headers = { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` };
+  const deleted = await http(url, { method: "DELETE", headers });
+  requirePolicy(deleted.ok || deleted.status === 404, "worker-delete");
+  const absent = await http(url, { method: "GET", headers });
+  requirePolicy(absent.status === 404, "worker-absence");
+}
+async function invokeWorker(m: Manifest, secret: string, phase: string): Promise<void> {
+  const response = await http(`https://${scriptName(m.run)}.${env.VET_WORKERS_SUBDOMAIN}.workers.dev/`, {
+    method: "POST", headers: { "x-vet-secret": secret, "x-vet-run": m.run,
+      "x-vet-sha": m.sha, "x-vet-phase": phase },
+  });
+  requirePolicy(response.ok, "worker-probe");
+  const body = response.json<Record<string, unknown>>();
+  requirePolicy(body.complete === true && body.revision === m.sha && body.stage === phase
+    && Number.isSafeInteger(body.statements) && body.statements > 0
+    && body.statements <= (phase === "run" ? 12 : 4), "worker-result");
+  // Copy only explicitly allowed numeric metadata. Missing raw-read metrics stay unknown.
+  console.log(JSON.stringify({ stage: phase, revision: m.sha.slice(0, 12), statements: body.statements,
+    rows_read: Number.isSafeInteger(body.rows_read) ? body.rows_read : null,
+    rows_written: Number.isSafeInteger(body.rows_written) ? body.rows_written : null }));
+}
+function turso(m: Manifest, phase: string, timeout: number): void {
+  const output = command([join(STAGE, "turso_cloud"), "--ignored", "--exact", "turso_cloud_smoke",
+    "--test-threads=1", "--nocapture"], STAGE, {
+    LIVE_CLOUD_SHA: m.sha, LIVE_CLOUD_RUN: m.run, LIVE_CLOUD_PHASE: phase,
+  }, timeout);
+  requirePolicy(output.includes("1 passed") && output.includes('"cleanup":"complete"'), "probe-result");
+  // Do not forward test-runner output, even when it seems harmless.
+  const marker = output.split("\n").find(line => line.includes('{"stage":"complete"'));
+  requirePolicy(marker, "probe-marker");
+  const result = JSON.parse(marker.slice(marker.indexOf("{")));
+  requirePolicy(Number.isInteger(result.statements) && result.statements <= (phase === "run" ? 18 : 6), "probe-budget");
+  console.log(JSON.stringify({ stage: phase, revision: m.sha.slice(0, 12), statements: result.statements }));
+}
+
+async function execute(): Promise<void> {
+  target(env.LIVE_CLOUD_TARGET);
+  requirePolicy(process.platform === "linux" && env.TMPDIR && env.CARGO_BUILD_JOBS === "2", "operator-platform");
+  requirePolicy(!env.CARGO_TARGET_DIR || env.CARGO_TARGET_DIR === join(ROOT, "target"), "target-directory");
+  requirePolicy(phase === "prepare" || phase === "run" || phase === "cleanup", "phase");
+  if (phase === "prepare") { prepare(); return; }
+  // A backstop following failed preparation must not manufacture owned resources.
+  if (phase === "cleanup" && !existsSync(JOURNAL)) { emit("cleanup", "no-op"); return; }
+  privateDir(DIR);
+  const lock = join(DIR, "phase.lock");
+  claimLock(lock);
+  phaseLock = lock;
+  const m = JSON.parse(readFileSync(MANIFEST, "utf8")) as Manifest;
+  revision = cleanRevision();
+  requirePolicy(m.sha === revision && m.target === vendor, "approved-revision");
+  requirePolicy(env.GITHUB_ACTIONS !== "true" || env.GITHUB_RUN_ID === m.run, "run-binding");
+  contextPolicy(env, Boolean(process.stdin.isTTY));
+  const a = approvalPolicy(env.VET_APPROVAL, { target: vendor, sha: revision, run: m.run,
+    identity: identity(vendor, env), now: Math.floor(Date.now() / 1000) });
+  artifactPolicy(m.hashes, hashes());
+  let j = journal();
+  if (j) requirePolicy(j.target === vendor && j.sha === m.sha && j.run === m.run, "journal-binding");
+  if (phase === "cleanup") {
+    if (cleanupPolicy(j) === "no-op") {
+      emit("cleanup", "no-op"); return;
+    }
+    j!.cleanupAttempted = true; write(JOURNAL, j);
+    try {
+      if (vendor === "turso") turso(m, "cleanup", 20000);
+      else {
+        // Invocation credentials are intentionally not retained after process exit.
+        // Remove the owned Worker, but require independent DB reconciliation.
+        await removeWorker(m.run);
+        throw new Error("database-reconciliation");
+      }
+      j!.cleanup = "complete";
+    } catch { j!.cleanup = "failed"; }
+    write(JOURNAL, j);
+    requirePolicy(j!.cleanup === "complete", "cleanup-quarantine");
+    emit("cleanup", "complete"); return;
+  }
+  dispatchPolicy(j);
+  j = { target: vendor, sha: m.sha, run: m.run, state: "intent",
+    resourceOwned: vendor === "turso", cleanupAttempted: false, cleanup: "pending" };
+  // Durable intent precedes deploy, invocation or SQL. An interrupted run is never replayed.
+  write(JOURNAL, j);
+  let primary: string | null = null;
+  let fixtureClean = false;
+  const invocation = randomBytes(32).toString("hex");
+  try {
+    if (vendor === "turso") turso(m, "run", 70000);
+    else {
+      // Journal already exists, but claim no script ownership until absence is
+      // verified. Never overwrite or delete a pre-existing unrelated script.
+      const absent = await http(
+        `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${scriptName(m.run)}`,
+        { method: "GET", headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` } });
+      requirePolicy(absent.status === 404, "worker-preexists");
+      j.resourceOwned = true; write(JOURNAL, j);
+      const config = JSON.parse(readFileSync(join(STAGE, "wrangler.json"), "utf8"));
+      config.name = scriptName(m.run);
+      config.main = join(STAGE, "bundle/index.js");
+      config.account_id = env.CLOUDFLARE_ACCOUNT_ID;
+      config.d1_databases = [{ binding: "DB", database_name: "rs-db-exclusive", database_id: env.D1_DATABASE_ID }];
+      config.vars = { RUN_ID: m.run, BUILD_SHA: m.sha, EXPIRES: String(a.expires) };
+      const cfg = join(DIR, "private-config.json");
+      const secrets = join(DIR, "invocation.json");
+      try {
+        write(cfg, config);
+        write(secrets, { INVOCATION_SECRET: invocation });
+        command(["node", join(STAGE, "node_modules/wrangler/bin/wrangler.js"), "deploy",
+          "--no-bundle", "--config", cfg, "--secrets-file", secrets], DIR, {}, 45000);
+      } finally {
+        if (existsSync(secrets)) unlinkSync(secrets);
+        if (existsSync(cfg)) unlinkSync(cfg);
+      }
+      await invokeWorker(m, invocation, "run");
+    }
+    fixtureClean = true;
+  } catch (error) { primary = errorClass(error); }
+  finally {
+    j.cleanupAttempted = true; write(JOURNAL, j);
+    let failed = false;
+    if (!j.resourceOwned) fixtureClean = true;
+    if (!fixtureClean) {
+      try {
+        if (vendor === "turso") turso(m, "cleanup", Math.max(1, 90000 - (Date.now() - started)));
+        else await invokeWorker(m, invocation, "cleanup");
+        fixtureClean = true;
+      } catch { failed = true; }
+    }
+    if (vendor === "d1" && j.resourceOwned) {
+      try { await removeWorker(m.run); } catch { failed = true; }
+    }
+    j.cleanup = failed || !fixtureClean ? "failed" : "complete";
+    j.state = primary || failed ? "quarantine" : "complete";
+    if (primary) j.primaryError = primary;
+    j.cleanupError = failed;
+    write(JOURNAL, j);
+  }
+  emit(j.state, j.cleanup, primary ?? (j.cleanupError ? "cleanup" : undefined));
+  requirePolicy(!primary && j.cleanup === "complete", "probe-quarantine");
+}
+
+try { await execute(); }
+catch (error) {
+  // Never emit error.message: any dependency may include URLs, SQL or input paths.
+  emit("refused", "inspect-journal", errorClass(error));
+  process.exitCode = 1;
+}
+finally {
+  if (phaseLock) {
+    try { unlinkSync(phaseLock); }
+    catch { emit("refused", "inspect-journal", "phase-lock"); process.exitCode = 1; }
+  }
+}

@@ -9,6 +9,13 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+cloud-vetting = []
+
+[[test]]
+name = "turso_cloud"
+required-features = ["cloud-vetting"]
+
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 libsql = { package = "neotales-libsql", path = "../libsql", version = "=0.0.0-alpha.5", default-features = false, features = ["remote", "tls"] }

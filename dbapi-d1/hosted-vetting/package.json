@@ -1,0 +1,6 @@
+{
+  "name": "rs-db-hosted-vetting",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "wrangler": "4.97.0" }
+}

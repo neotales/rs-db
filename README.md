@@ -119,6 +119,8 @@ eng/test-doctests.sh all
 cargo doc -p neotales-dbapi --no-deps
 ```
 
+Manual hosted evidence is separate from CI: [cloud vetting runbook](docs/live-cloud-testing.md).
+
 ## Licence 📜
 
 [MIT](LICENSE.md). Retained fork licences: `neotales-klickhouse` and `neotales-tokio-postgres` are MIT OR Apache-2.0, and `neotales-libsql` is MIT.

@@ -1,0 +1,19 @@
+[package]
+name = "d1-hosted-vetting"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["x0craft"]
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+neotales-dbapi = { path = "../../dbapi", features = ["model-macros"] }
+neotales-dbapi-d1 = { path = ".." }
+worker = { version = "=0.9.0", default-features = false, features = ["d1"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"

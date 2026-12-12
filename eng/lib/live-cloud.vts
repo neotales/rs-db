@@ -1,0 +1,106 @@
+// Pure authorization/state transitions. No provider calls or environment reads.
+import { createHash } from "node:crypto";
+import { URL } from "node:url";
+
+export type Target = "turso" | "d1";
+export type Env = Record<string, string | undefined>;
+// alpha.13's process.env getter returns null for absent keys; alpha.15 returns
+// undefined. Snapshot only enumerable, present keys before applying policy.
+export function snapshotEnv(source: Env): Env { return { ...source }; }
+export const SECRET_KEYS = ["TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "CLOUDFLARE_API_TOKEN",
+  "CLOUDFLARE_ACCOUNT_ID", "D1_DATABASE_ID"];
+export const CONFIRM = "VET-FREE-SCRATCH";
+export function requirePolicy(ok: unknown, code: string): asserts ok {
+  if (!ok) throw new Error(code);
+}
+export function digest(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+export function target(value: unknown): Target {
+  requirePolicy(value === "turso" || value === "d1", "target");
+  return value;
+}
+export function preparePolicy(env: Env): void {
+  requirePolicy(SECRET_KEYS.every(key => env[key] === undefined), "prepare-secrets");
+}
+export function contextPolicy(env: Env, terminal: boolean): void {
+  requirePolicy(env.VET_CONFIRM === CONFIRM, "confirmation");
+  if (env.GITHUB_ACTIONS !== undefined || env.CI !== undefined) {
+    requirePolicy(env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "workflow_dispatch"
+      && env.GITHUB_REF === "refs/heads/dev" && env.GITHUB_RUN_ATTEMPT === "1", "manual-context");
+    requirePolicy(env.GITHUB_ACTOR && !env.GITHUB_ACTOR.endsWith("[bot]")
+      && env.GITHUB_TRIGGERING_ACTOR === env.GITHUB_ACTOR, "manual-context");
+  } else requirePolicy(terminal, "operator-terminal");
+}
+export function tursoHost(value: string): string {
+  requirePolicy(/^(libsql|https):\/\/[a-z0-9.-]+(?::443)?\/?$/.test(value), "endpoint");
+  const url = new URL(value.replace(/^libsql:/, "https:"));
+  requirePolicy(url.hostname.endsWith(".turso.io")
+    && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.turso\.io$/.test(url.hostname), "endpoint");
+  return url.hostname;
+}
+export function identity(target: Target, env: Env): string {
+  if (target === "turso") {
+    requirePolicy(["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "D1_DATABASE_ID"]
+      .every(key => env[key] === undefined), "scope");
+    requirePolicy(env.TURSO_AUTH_TOKEN && env.TURSO_AUTH_TOKEN.length <= 8192
+      && !/[\x00-\x20\x7f]/.test(env.TURSO_AUTH_TOKEN), "scope");
+    return digest(`turso\n${tursoHost(env.TURSO_DATABASE_URL ?? "")}`);
+  }
+  requirePolicy(["TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"].every(key => env[key] === undefined), "scope");
+  requirePolicy(/^[a-f0-9]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID ?? "")
+    && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(env.D1_DATABASE_ID ?? "")
+    && /^[a-z0-9][a-z0-9-]{0,62}$/.test(env.VET_WORKERS_SUBDOMAIN ?? "")
+    && env.CLOUDFLARE_API_TOKEN && !/[\x00-\x20\x7f]/.test(env.CLOUDFLARE_API_TOKEN), "scope");
+  return digest(`d1\n${env.CLOUDFLARE_ACCOUNT_ID}\n${env.D1_DATABASE_ID}\n${env.VET_WORKERS_SUBDOMAIN}`);
+}
+export interface Approval {
+  target: Target; sha: string; run: string; issued: number; expires: number; identity: string;
+  free: boolean; overages: boolean; headroom: boolean; scratchExclusive: boolean;
+  leaseExclusive: boolean; unresolved: boolean;
+}
+export function approvalPolicy(raw: string | undefined, expected: {
+  target: Target; sha: string; run: string; identity: string; now: number;
+}): Approval {
+  let a: Approval;
+  try { a = JSON.parse(raw ?? "") as Approval; } catch { throw new Error("approval"); }
+  requirePolicy(a && a.target === expected.target && a.sha === expected.sha
+    && a.run === expected.run && a.identity === expected.identity, "approval-binding");
+  requirePolicy(Number.isSafeInteger(a.issued) && Number.isSafeInteger(a.expires)
+    && a.issued <= expected.now && a.expires > expected.now && a.expires - a.issued <= 3600
+    && a.expires > a.issued, "approval-expiry");
+  requirePolicy(a.free === true && a.overages === false && a.headroom === true
+    && a.scratchExclusive === true && a.leaseExclusive === true && a.unresolved === false, "spend-policy");
+  return a;
+}
+export function artifactPolicy(expected: Record<string, string>, actual: Record<string, string>): void {
+  const names = Object.keys(expected).sort();
+  requirePolicy(names.length > 0 && JSON.stringify(names) === JSON.stringify(Object.keys(actual).sort())
+    && names.every(name => expected[name] === actual[name]), "artifact-integrity");
+}
+export interface Journal {
+  target: Target; sha: string; run: string; state: "intent" | "complete" | "quarantine";
+  resourceOwned: boolean; cleanupAttempted: boolean; cleanup: "pending" | "complete" | "failed";
+  primaryError?: string; cleanupError?: boolean;
+}
+export function cleanupNeeded(journal: Journal | null): boolean {
+  return journal !== null && journal.resourceOwned === true
+    && journal.cleanup !== "complete" && !journal.cleanupAttempted;
+}
+export function cleanupPolicy(journal: Journal | null): "dispatch" | "no-op" {
+  if (cleanupNeeded(journal)) return "dispatch";
+  requirePolicy(journal === null || !journal.resourceOwned || journal.cleanup === "complete", "cleanup-quarantine");
+  return "no-op";
+}
+export function dispatchPolicy(journal: Journal | null): void {
+  requirePolicy(journal === null, "no-replay");
+}
+export function budget(used: number, charge: number, total: number, reserve: number, cleanup: boolean): number {
+  requirePolicy(Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(charge) && charge > 0
+    && Number.isSafeInteger(total) && Number.isSafeInteger(reserve) && reserve >= 0 && reserve <= total
+    && used + charge <= total - (cleanup ? 0 : reserve), "budget");
+  return used + charge;
+}
+export function resultPolicy(ok: boolean, uncertain: boolean, timedOut: boolean, cleanup: boolean): void {
+  requirePolicy(!uncertain && !timedOut && ok && cleanup, "quarantine");
+}

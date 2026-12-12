@@ -1,0 +1,123 @@
+name: Live cloud vetting
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        required: true
+        options: [turso, d1, both]
+      confirm:
+        type: string
+        required: true
+        description: Type VET-FREE-SCRATCH after verifying free plan and headroom
+
+permissions:
+  contents: read
+concurrency:
+  group: rs-db-live-cloud-vetting
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  TMPDIR: ${{ github.workspace }}/target/live-cloud-tmp
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require fresh manual dispatch on dev
+        env:
+          TARGET: ${{ inputs.target }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/dev
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          case "$GITHUB_ACTOR" in *"[bot]") exit 1 ;; esac
+          test "$GITHUB_TRIGGERING_ACTOR" = "$GITHUB_ACTOR"
+          test "$CONFIRM" = VET-FREE-SCRATCH
+          case "$TARGET" in turso|d1|both) ;; *) exit 1 ;; esac
+  turso:
+    needs: gate
+    if: inputs.target == 'turso' || inputs.target == 'both'
+    environment: rs-db-vet-turso
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install checksum-pinned runtime without cloud secrets
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$TMPDIR/vjs"
+          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.13/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz
+          echo "087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
+          tar -xzf "$TMPDIR/vjs/archive.tar.gz" -C "$TMPDIR/vjs" vjs
+          echo "$TMPDIR/vjs" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.0 --profile minimal
+      - name: Prepare without secrets
+        run: eng/live-turso-cloud.sh prepare
+      - name: Vet approved Turso scratch
+        id: probe
+        env:
+          VET_CONFIRM: ${{ inputs.confirm }}
+          VET_APPROVAL: ${{ vars.VET_APPROVAL }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: eng/live-turso-cloud.sh run
+      - name: Cleanup only, never replay
+        if: always() && steps.probe.outcome != 'skipped'
+        env:
+          VET_CONFIRM: ${{ inputs.confirm }}
+          VET_APPROVAL: ${{ vars.VET_APPROVAL }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: eng/live-turso-cloud.sh cleanup
+  d1:
+    needs: gate
+    if: inputs.target == 'd1' || inputs.target == 'both'
+    environment: rs-db-vet-d1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install checksum-pinned runtime without cloud secrets
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$TMPDIR/vjs"
+          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.13/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz
+          echo "087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
+          tar -xzf "$TMPDIR/vjs/archive.tar.gz" -C "$TMPDIR/vjs" vjs
+          echo "$TMPDIR/vjs" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Prepare without secrets
+        run: eng/live-d1-hosted.sh prepare
+      - name: Vet approved D1 scratch
+        id: probe
+        env:
+          VET_CONFIRM: ${{ inputs.confirm }}
+          VET_APPROVAL: ${{ vars.VET_APPROVAL }}
+          VET_WORKERS_SUBDOMAIN: ${{ vars.VET_WORKERS_SUBDOMAIN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: eng/live-d1-hosted.sh run
+      - name: Cleanup only, never replay
+        if: always() && steps.probe.outcome != 'skipped'
+        env:
+          VET_CONFIRM: ${{ inputs.confirm }}
+          VET_APPROVAL: ${{ vars.VET_APPROVAL }}
+          VET_WORKERS_SUBDOMAIN: ${{ vars.VET_WORKERS_SUBDOMAIN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: eng/live-d1-hosted.sh cleanup
