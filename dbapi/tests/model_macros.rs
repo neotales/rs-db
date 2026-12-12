@@ -7,6 +7,49 @@ use renamed::{
     query::{Insert, Query, ToRow},
 };
 
+#[renamed::model(table = "credentials")]
+#[derive(Clone, ::core::fmt::Debug)]
+struct SecretRecord {
+    id: i64,
+    #[hidden]
+    password_hash: String,
+    #[hidden]
+    api_token: String,
+}
+
+#[renamed::model(table = "ordinary")]
+#[derive(Debug)]
+struct OrdinaryRecord {
+    id: i64,
+    name: String,
+}
+
+#[test]
+fn model_debug_redacts_hidden_fields_only() {
+    let output = format!(
+        "{:?}",
+        SecretRecord {
+            id: 7,
+            password_hash: "unique-secret-marker".into(),
+            api_token: "unique-token-marker".into(),
+        }
+        .clone()
+    );
+    assert!(output.contains("id: 7"));
+    assert!(output.contains("password_hash: \"[hidden]\""));
+    assert!(!output.contains("unique-secret-marker"));
+    assert!(!output.contains("unique-token-marker"));
+    assert!(output.contains("api_token: \"[hidden]\""));
+    let output = format!(
+        "{:?}",
+        OrdinaryRecord {
+            id: 1,
+            name: "visible".into()
+        }
+    );
+    assert!(output.contains("name: \"visible\""));
+}
+
 #[allow(dead_code)]
 mod shadowed_prelude {
     enum Option {}
@@ -24,6 +67,27 @@ mod shadowed_prelude {
     trait Debug {}
     trait PartialEq {}
     trait Eq {}
+
+    #[neotales_dbapi::model(table = "shadowed_debug")]
+    #[derive(::core::fmt::Debug)]
+    struct DebugRecord {
+        id: i64,
+        #[hidden]
+        secret: ::std::string::String,
+    }
+
+    #[test]
+    fn hidden_debug_is_fully_hygienic() {
+        let debug = ::std::format!(
+            "{:?}",
+            DebugRecord {
+                id: 1,
+                secret: "hidden-marker".into()
+            }
+        );
+        assert!(debug.contains("[hidden]"));
+        assert!(!debug.contains("hidden-marker"));
+    }
 
     #[derive(::core::clone::Clone)]
     struct Level(i64);

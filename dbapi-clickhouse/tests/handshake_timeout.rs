@@ -173,7 +173,8 @@ fn tls_server() -> (String, rustls::ServerConfig) {
     let mut params = CertificateParams::new(vec!["clickhouse.test".to_string()]).unwrap();
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.signed_by(&server_key, &issuer).unwrap();
-    let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[allow(deprecated)] // Match the production ring provider explicitly.
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(crypto)
         .with_safe_default_protocol_versions()
         .unwrap()

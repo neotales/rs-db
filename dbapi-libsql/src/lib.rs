@@ -100,7 +100,7 @@ impl LibsqlConfig {
         if self.endpoint.is_empty()
             || self.endpoint.len() > 2048
             || self.endpoint.as_bytes().contains(&0)
-            || self.token.as_bytes().contains(&0)
+            || self.token.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
             || self.token.len() > 8192
             || self.max_connections == 0
             || self.max_connections > 1024
@@ -1236,6 +1236,19 @@ impl Drop for Flight {
 
 #[cfg(test)]
 mod tests {
+    // Public configuration contract: reject malformed HTTP auth before connecting.
+    #[test]
+    fn token_controls_are_invalid_arguments() {
+        for token in ["a\r\nInjected: value", "a\n", "\t", "a\u{7f}", "a\0"] {
+            assert_eq!(
+                super::LibsqlConfig::remote("https://example.invalid", token)
+                    .validate()
+                    .unwrap_err()
+                    .kind(),
+                neotales_dbapi::ErrorKind::InvalidArgument
+            );
+        }
+    }
     use super::{
         LibsqlConfig, budget, check_arity, check_one_statement, check_tx_options, map_error,
         map_write_error, silent,

@@ -18,6 +18,81 @@ const WP1_DIALECTS: [Dialect; 8] = [
 ];
 
 #[test]
+fn schema_boundary_clauses_reject_malformed_sql() {
+    for raw in [
+        "MergeTree(); DROP TABLE t",
+        "MergeTree() --",
+        "MergeTree() /*x*/",
+        "MergeTree(\0)",
+        "MergeTree(",
+        "ReplicatedMergeTree('unclosed)",
+    ] {
+        let table = CreateTable::new("t", |t| {
+            t.integer("id");
+            t.clickhouse_engine(raw);
+        });
+        assert!(table.to_sql(Dialect::ClickHouse).is_err(), "{raw:?}");
+    }
+    for raw in [
+        "id; DROP TABLE t",
+        "id --",
+        "id /*x*/",
+        "id\0",
+        "(id",
+        "'unclosed",
+    ] {
+        let table = CreateTable::new("t", |t| {
+            t.integer("id");
+            t.clickhouse_partition_by(raw);
+        });
+        assert!(table.to_sql(Dialect::ClickHouse).is_err(), "{raw:?}");
+    }
+    for engine in [
+        "MergeTree()",
+        "ReplacingMergeTree(updated_at)",
+        "ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')",
+    ] {
+        let table = CreateTable::new("t", |t| {
+            t.integer("id");
+            t.clickhouse_engine(engine);
+        });
+        assert!(table.to_sql(Dialect::ClickHouse).is_ok(), "{engine}");
+    }
+    for name in ["bad\0name", "bad\nname", ""] {
+        let table = CreateTable::new("t", |t| {
+            t.string("x").collation(name);
+        });
+        assert!(table.to_sql(Dialect::Postgres).is_err());
+        let change = AlterTable::new("t", |t| {
+            t.string("x").collation(name).change();
+        });
+        assert!(change.to_sql(Dialect::Postgres).is_err());
+    }
+    let oversized = "a".repeat(129);
+    assert!(
+        CreateTable::new("t", |t| {
+            t.string("x").collation(&oversized);
+        })
+        .to_sql(Dialect::Postgres)
+        .is_err()
+    );
+    assert!(
+        CreateTable::new("t", |t| {
+            t.string("x").collation("C");
+        })
+        .to_sql(Dialect::Postgres)
+        .is_ok()
+    );
+    assert!(
+        SchemaBuilder::new()
+            .raw("SELECT\0 1")
+            .build()
+            .to_sql(Dialect::Postgres)
+            .is_err()
+    );
+}
+
+#[test]
 fn temporary_creates_have_no_automatic_permanent_table_teardown() {
     use neotales_dbapi::query::Ident;
     let create = CreateTable::new("entries", |t| {

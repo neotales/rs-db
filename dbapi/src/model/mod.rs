@@ -21,6 +21,20 @@
 //! # }
 //! ```
 //!
+//! Put `#[model]` before `#[derive(Debug)]` so it can generate redacted formatting for
+//! `#[hidden]` fields. An independently implemented (or earlier derived) `Debug` on a model
+//! with hidden fields is rejected rather than risking disclosure:
+//! ```compile_fail
+//! #[derive(Debug)]
+//! #[neotales_dbapi::model]
+//! struct MisorderedDebug {
+//!     id: i64,
+//!     #[hidden]
+//!     password_hash: String,
+//! }
+//! ```
+//! Models without hidden fields keep their ordinary derived `Debug`.
+//!
 //! Model attributes cannot be mixed with the legacy derive/helper namespace:
 //! ```compile_fail
 //! #[neotales_dbapi::model]

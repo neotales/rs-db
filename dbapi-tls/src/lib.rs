@@ -391,6 +391,19 @@ fn load_root_store(roots: &TrustRoots) -> Result<RootCertStore, TlsError> {
 }
 
 fn read_pem_file_bounded(path: &Path) -> Result<Vec<u8>, TlsError> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?,
+        )
+    };
+    #[cfg(not(unix))]
     let file = File::open(path).map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
     let metadata = file
         .metadata()
@@ -488,6 +501,24 @@ fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    // CA open must not block before the regular-file metadata guard.
+    #[cfg(unix)]
+    #[test]
+    fn ca_fifo_is_rejected_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        assert!(super::read_pem_file_bounded(&path).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
     use super::*;
 
     #[test]

@@ -138,6 +138,32 @@ fn policy() -> PoolOptions {
     .expect("pool options")
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (digest-pinned PostgreSQL container)"]
+async fn postgres_rejects_nonstandard_strings_at_checkout() {
+    let password = disposable_password();
+    let container = start_postgres(&password).await;
+    assert_no_published_ports(&container);
+    let port = loopback_proxy(bridge_address(&container).await).await;
+    for (setting, allowed) in [("on", true), ("off", false)] {
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .dbname("postgres")
+            .password(&password)
+            .options(format!("-c standard_conforming_strings={setting}"));
+        let pool = PostgresPool::loopback_plaintext_for_tests(config, policy()).unwrap();
+        let result = pool.acquire_async().await;
+        assert_eq!(result.is_ok(), allowed, "startup string mode {setting}");
+        drop(result);
+        pool.wait_for_cleanup().await.unwrap();
+        pool.close();
+    }
+    container.rm().await.unwrap();
+}
+
 async fn connect(port: u16, password: &str) -> PostgresPool {
     let mut last = ErrorKind::Connection;
     for _ in 0..60 {

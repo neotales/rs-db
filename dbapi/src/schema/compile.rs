@@ -173,7 +173,7 @@ impl Compiler {
             SchemaOp::DropSchema(drop) => self.compile_drop_schema(drop),
             SchemaOp::EnsureExtension(ext) => self.compile_ensure_extension(ext),
             SchemaOp::RawSql(sql) => {
-                if sql.trim().is_empty() {
+                if sql.trim().is_empty() || sql.contains('\0') {
                     return Err(DbError::new(ErrorKind::InvalidArgument));
                 }
                 self.sql(sql.clone());
@@ -366,9 +366,10 @@ impl Compiler {
             Some(custom) => custom.clone(),
             None => "MergeTree()".to_owned(),
         };
-        if engine.contains('\0') {
+        if engine.contains("--") || engine.contains("/*") {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
+        let (engine, _) = crate::bind::compile_raw_fragment(&engine, &[], Dialect::ClickHouse, 1)?;
 
         let temp_kw = if opts.temporary { "temporary " } else { "" };
         let if_not_exists = if opts.if_not_exists {
@@ -381,9 +382,11 @@ impl Compiler {
             defs.join(", ")
         );
         if let Some(partition_by) = &opts.clickhouse_partition_by {
-            if partition_by.contains('\0') {
+            if partition_by.contains("--") || partition_by.contains("/*") {
                 return Err(DbError::new(ErrorKind::InvalidArgument));
             }
+            let (partition_by, _) =
+                crate::bind::compile_raw_fragment(partition_by, &[], Dialect::ClickHouse, 1)?;
             let _ = write!(sql, " partition by {partition_by}");
         }
         if order_cols.is_empty() {
@@ -718,6 +721,7 @@ impl Compiler {
         let change_ty = self.postgres_change_type(col)?;
         let mut clauses = vec![format!("alter column {col_q} type {change_ty}")];
         if let Some(collation) = &col.collation {
+            validate_name(collation)?;
             let _ = write!(clauses[0], " collate {}", self.quote(collation));
         }
         if let Some(using) = &col.using {
@@ -1792,6 +1796,7 @@ impl Compiler {
         match self.dialect {
             Dialect::Postgres => {
                 if let Some(collation) = &col.collation {
+                    validate_name(collation)?;
                     let _ = write!(sql, " collate {}", self.quote(collation));
                 }
                 if !generated {

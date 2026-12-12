@@ -16,6 +16,10 @@ grep -Fq 'test codec::tests::d1_cell_conversion_keeps_number_outcomes_explicit .
   <<<"$host_output"
 grep -Fq 'test codec::tests::decode_raw_requires_one_value_per_column_and_keeps_bytes ... ok' \
   <<<"$host_output"
+grep -Fq 'test codec::tests::sparse_array_lengths_are_rejected_before_allocation ... ok' \
+  <<<"$host_output"
+grep -Fq 'test codec::tests::cells_consume_the_remaining_row_budget ... ok' \
+  <<<"$host_output"
 grep -Fq 'test paging::tests::requery_terminates_after_a_short_final_page_without_looping ... ok' \
   <<<"$host_output"
 grep -Fq 'test paging::tests::stopping_on_a_short_page_avoids_the_budget_exhausting_empty_probe ... ok' \
@@ -35,6 +39,8 @@ printf '%s\n' "$wasm_output"
 grep -Fq 'test codec::tests::actual_js_number_representation_is_checked_before_conversion ... ok' \
   <<<"$wasm_output"
 grep -Fq 'test codec::tests::d1_cell_decodes_actual_javascript_values ... ok' \
+  <<<"$wasm_output"
+grep -Fq 'test codec::tests::d1_blob_lengths_are_bounded_before_allocation ... ok' \
   <<<"$wasm_output"
 if grep -Eq '[1-9][0-9]* failed' <<<"$wasm_output"; then
   echo 'a wasm test failed; refusing to report a pass' >&2

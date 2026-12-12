@@ -170,6 +170,8 @@ features = [
 [dependencies.tokio-rustls]
 version = "0.26"
 optional = true
+default-features = false
+features = ["ring", "tls12"]
 
 [dependencies.tokio-stream]
 version = "0.1"

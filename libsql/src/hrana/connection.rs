@@ -9,7 +9,6 @@ pub struct HttpConnection<T>(Arc<InnerClient<T>>)
 where
     T: HttpSend;
 
-#[derive(Debug)]
 struct InnerClient<T>
 where
     T: HttpSend,
@@ -23,7 +22,15 @@ where
     /// URL of a cursor API: `{base_url}/v3/cursor`.
     cursor_url: Arc<str>,
     /// Authentication token.
-    auth: Arc<str>,
+    auth: Arc<zeroize::Zeroizing<String>>,
+}
+
+impl<T: HttpSend> std::fmt::Debug for InnerClient<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InnerClient")
+            .field("auth", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> HttpConnection<T>
@@ -31,10 +38,11 @@ where
     T: HttpSend + Send + Sync + 'static,
 {
     pub fn new(url: String, token: String, inner: T) -> Self {
+        let token = zeroize::Zeroizing::new(token);
         // The `libsql://` protocol is an alias for `https://`.
         let base_url = coerce_url_scheme(url);
         let (pipeline_url, cursor_url) = parse_hrana_urls(&base_url);
-        let auth: Arc<str> = Arc::from(format!("Bearer {token}"));
+        let auth = Arc::new(zeroize::Zeroizing::new(format!("Bearer {}", token.as_str())));
         let conn_stream = HranaStream::open(
             inner.clone(),
             pipeline_url.clone(),

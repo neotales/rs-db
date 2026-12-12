@@ -66,7 +66,7 @@ impl D1Pool {
     /// # Errors
     /// Rejects unsupported values or placeholder mismatches before dispatch. A rejected promise
     /// returns `WriteOutcomeUnknown`, never proof that the statement did not execute.
-    #[must_use]
+    #[must_use = "the returned future must be polled to execute the D1 operation"]
     pub fn execute_uncertain_async<'a>(
         &'a self,
         sql: &'a str,
@@ -96,7 +96,7 @@ impl D1Pool {
     /// Returns `WriteOutcomeUnknown` if the dispatched batch rejects without an authoritative
     /// result, `InvalidArgument` for a placeholder/parameter mismatch before dispatch, or a
     /// sanitized D1 result error.
-    #[must_use]
+    #[must_use = "the returned future must be polled to execute the D1 batch"]
     pub fn batch_uncertain_async(
         &self,
         statements: Vec<D1BatchStatement>,
@@ -206,7 +206,7 @@ impl D1Pager {
     /// `WriteOutcomeUnknown`; it is never reported as a safe-to-retry transport error. A cell that
     /// cannot be represented is `Decode` or `Unsupported`, a page larger than `page_size` is
     /// `Decode`, and a page over an aggregate row or byte bound is `Overflow`.
-    #[must_use]
+    #[must_use = "the returned future must be polled to fetch the D1 page"]
     pub fn fetch_page_async<'a>(
         &'a self,
         parameters: &'a [Parameter],
@@ -285,6 +285,7 @@ async fn fetch_rows(
         page_size.get(),
         budget.rows(),
         RowLimit::default().max_columns(),
+        budget.bytes(),
     )
     .await?;
     decode_raw(&columns, cells)

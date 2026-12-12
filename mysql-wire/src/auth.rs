@@ -129,11 +129,13 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
         state[4] = state[4].wrapping_add(e);
     }
     msg.zeroize();
+    schedule.zeroize();
 
     let mut out = [0u8; 20];
     for (idx, word) in state.iter().enumerate() {
         out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
+    state.zeroize();
     out
 }
 
@@ -385,7 +387,7 @@ fn mgf1_sha1(seed: &[u8], out_len: usize) -> Zeroizing<Vec<u8>> {
     let mut counter = 0u32;
     while out.len() < out_len {
         buf[seed.len()..].copy_from_slice(&counter.to_be_bytes());
-        let digest = sha1_digest(&buf);
+        let digest = Zeroizing::new(sha1_digest(&buf));
         let take = (out_len - out.len()).min(digest.len());
         out.extend_from_slice(&digest[..take]);
         counter = counter.wrapping_add(1);
@@ -397,6 +399,12 @@ fn mgf1_sha1(seed: &[u8], out_len: usize) -> Zeroizing<Vec<u8>> {
 #[derive(Clone, Eq, PartialEq)]
 struct BigUint {
     limbs: Vec<u64>,
+}
+
+impl Drop for BigUint {
+    fn drop(&mut self) {
+        self.limbs.zeroize();
+    }
 }
 
 impl BigUint {
@@ -425,7 +433,7 @@ impl BigUint {
     fn to_be_bytes_padded(&self, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         for (i, &limb) in self.limbs.iter().enumerate() {
-            let be = limb.to_be_bytes();
+            let be = Zeroizing::new(limb.to_be_bytes());
             let base_end = len.saturating_sub(i * 8);
             if base_end == 0 {
                 break;

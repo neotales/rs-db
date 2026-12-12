@@ -1620,8 +1620,10 @@ impl<'d> RenderCtx<'d> {
                     if !params.is_empty() {
                         return Err(DbError::new(ErrorKind::Unsupported));
                     }
+                    let (validated, _) =
+                        crate::bind::compile_raw_fragment(sql, &[], self.dialect.dialect(), 1)?;
                     self.sql.push('(');
-                    self.sql.push_str(sql);
+                    self.sql.push_str(&validated);
                     self.sql.push(')');
                     return Ok(());
                 }

@@ -73,10 +73,13 @@ with-uuid-1 = ["postgres-types/with-uuid-1"]
 [lib]
 name = "neotales_tokio_postgres"
 path = "src/lib.rs"
-test = false
+test = true
 
 [dependencies.async-trait]
 version = "0.1"
+
+[dependencies.zeroize]
+workspace = true
 
 [dependencies.byteorder]
 version = "1.0"

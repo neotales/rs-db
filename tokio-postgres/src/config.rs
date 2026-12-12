@@ -218,7 +218,7 @@ pub enum Host {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub(crate) user: Option<String>,
-    pub(crate) password: Option<Vec<u8>>,
+    pub(crate) password: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) dbname: Option<String>,
     pub(crate) options: Option<String>,
     pub(crate) application_name: Option<String>,
@@ -291,14 +291,14 @@ impl Config {
     where
         T: AsRef<[u8]>,
     {
-        self.password = Some(password.as_ref().to_vec());
+        self.password = Some(zeroize::Zeroizing::new(password.as_ref().to_vec()));
         self
     }
 
     /// Gets the password to authenticate with, if one has been configured with
     /// the `password` method.
     pub fn get_password(&self) -> Option<&[u8]> {
-        self.password.as_deref()
+        self.password.as_ref().map(|value| value.as_slice())
     }
 
     /// Sets the name of the database to connect to.
@@ -772,15 +772,15 @@ impl fmt::Debug for Config {
 
         let mut config_dbg = &mut f.debug_struct("Config");
         config_dbg = config_dbg
-            .field("user", &self.user)
+            .field("user", &Redaction {})
             .field("password", &self.password.as_ref().map(|_| Redaction {}))
-            .field("dbname", &self.dbname)
-            .field("options", &self.options)
-            .field("application_name", &self.application_name)
+            .field("dbname", &Redaction {})
+            .field("options", &Redaction {})
+            .field("application_name", &Redaction {})
             .field("ssl_mode", &self.ssl_mode)
-            .field("host", &self.host)
-            .field("hostaddr", &self.hostaddr)
-            .field("port", &self.port)
+            .field("host", &Redaction {})
+            .field("hostaddr", &Redaction {})
+            .field("port", &Redaction {})
             .field("connect_timeout", &self.connect_timeout)
             .field("tcp_user_timeout", &self.tcp_user_timeout)
             .field("keepalives", &self.keepalives);
@@ -1171,6 +1171,37 @@ mod tests {
     use std::net::IpAddr;
 
     use crate::{Config, config::Host};
+
+    #[test]
+    fn config_debug_redacts_connection_identity_and_password() {
+        let mut config = Config::new();
+        config
+            .user("unique-user")
+            .password("unique-password")
+            .dbname("unique-db")
+            .options("unique-options")
+            .application_name("unique-app")
+            .host("unique-host")
+            .hostaddr("192.0.2.87".parse().unwrap())
+            .port(54321);
+        let debug = format!("{config:?}");
+        for secret in [
+            "unique-user",
+            "unique-password",
+            "unique-db",
+            "unique-options",
+            "unique-app",
+            "unique-host",
+            "192.0.2.87",
+            "54321",
+        ] {
+            assert!(!debug.contains(secret), "connection identity leaked");
+        }
+        assert_eq!(config.get_password(), Some(b"unique-password".as_slice()));
+        assert_eq!(config.clone().get_password(), config.get_password());
+        config.password("replacement");
+        assert_eq!(config.get_password(), Some(b"replacement".as_slice()));
+    }
 
     #[test]
     fn test_simple_parsing() {

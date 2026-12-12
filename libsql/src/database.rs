@@ -107,7 +107,7 @@ enum DbType {
     #[cfg(feature = "remote")]
     Remote {
         url: String,
-        auth_token: String,
+        auth_token: zeroize::Zeroizing<String>,
         connector: crate::util::ConnectorService,
         version: Option<String>,
         namespace: Option<String>,
@@ -544,7 +544,7 @@ cfg_remote! {
             Ok(Database {
                 db_type: DbType::Remote {
                     url: url.into(),
-                    auth_token: auth_token.into(),
+                    auth_token: zeroize::Zeroizing::new(auth_token.into()),
                     connector: crate::util::ConnectorService::new(svc),
                     version,
                     namespace: None,
@@ -732,12 +732,12 @@ impl Database {
                 let conn = std::sync::Arc::new(
                     crate::hrana::connection::HttpConnection::new_with_connector(
                         url,
-                        auth_token,
+                        auth_token.as_str(),
                         connector.clone(),
                         version.as_ref().map(|s| s.as_str()),
                         namespace.as_ref().map(|s| s.as_str()),
                         remote_encryption.clone(),
-                    ),
+                    )?,
                 );
 
                 Ok(Connection { conn })

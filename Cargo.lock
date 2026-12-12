@@ -1989,7 +1989,9 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "neotales-dbapi",
+ "rustix",
  "rustls",
+ "tempfile",
  "testcontainers",
  "tiberius",
  "tokio",
@@ -2063,6 +2065,7 @@ version = "0.0.0-alpha.5"
 dependencies = [
  "neotales-dbapi",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "sha2",
@@ -2138,6 +2141,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2290,6 +2294,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whoami",
+ "zeroize",
 ]
 
 [[package]]

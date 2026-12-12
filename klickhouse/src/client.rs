@@ -3002,8 +3002,8 @@ impl Client {
         name: rustls_pki_types::ServerName<'static>,
         roots: tokio_rustls::rustls::RootCertStore,
     ) -> Result<Self> {
-        let provider =
-            std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        #[allow(deprecated)] // Explicit workspace ring policy.
+        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
         let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| KlickhouseError::ProtocolError(format!("invalid TLS configuration: {e}")))?

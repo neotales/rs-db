@@ -48,6 +48,24 @@ mod origin_tests {
     use tower::ServiceExt;
     use url::Url;
 
+    #[tokio::test]
+    async fn header_configuration_errors_are_fallible_not_panics() {
+        fn connector() -> ConnectorService {
+            ConnectorService::new(
+                hyper_util::client::legacy::connect::HttpConnector::new()
+                    .map_err(|e| e.into())
+                    .map_response(|socket| Box::new(socket) as Box<dyn Socket>)
+            )
+        }
+        for bad in ["bad\r\nInjected: value", "bad\n", "bad\0"] {
+            assert!(HttpSender::new(connector(), "https://example.invalid", Some(bad), None, None).is_err());
+            assert!(HttpSender::new(connector(), "https://example.invalid", None, Some(bad), None).is_err());
+            assert!(super::HttpConnection::new_with_connector(
+                "https://example.invalid", bad, connector(), None, None, None
+            ).is_err());
+        }
+    }
+
     #[test]
     fn destinations_must_match_original_origin() {
         let original = Url::parse("https://example.test:443").unwrap();
@@ -102,12 +120,12 @@ mod origin_tests {
         let connector = hyper_util::client::legacy::connect::HttpConnector::new()
             .map_err(|e| e.into())
             .map_response(|socket| Box::new(socket) as Box<dyn Socket>);
-        let sender = HttpSender::new(ConnectorService::new(connector), &origin, None, None, None);
+        let sender = HttpSender::new(ConnectorService::new(connector), &origin, None, None, None).unwrap();
         assert!(sender
             .clone()
             .send(
                 Arc::from(format!("{origin}/v3/pipeline")),
-                Arc::from("Bearer test-token"),
+                Arc::new(zeroize::Zeroizing::new("Bearer test-token".into())),
                 "{}".into()
             )
             .await
@@ -115,7 +133,7 @@ mod origin_tests {
         assert!(sender
             .send(
                 Arc::from(format!("{target}/v3/pipeline")),
-                Arc::from("Bearer test-token"),
+                Arc::new(zeroize::Zeroizing::new("Bearer test-token".into())),
                 r#"{"baton":"test-baton"}"#.into()
             )
             .await
@@ -146,12 +164,12 @@ mod origin_tests {
         let connector = hyper_util::client::legacy::connect::HttpConnector::new()
             .map_err(|e| e.into())
             .map_response(|socket| Box::new(socket) as Box<dyn Socket>);
-        let sender = HttpSender::new(ConnectorService::new(connector), &origin, None, None, None);
+        let sender = HttpSender::new(ConnectorService::new(connector), &origin, None, None, None).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             sender.send(
                 Arc::from(format!("{origin}/v3/pipeline")),
-                Arc::from("Bearer test"),
+                Arc::new(zeroize::Zeroizing::new("Bearer test".into())),
                 "{}".into(),
             ),
         )
@@ -232,12 +250,12 @@ mod origin_tests {
             };
             let origin = format!("https://{host}:{port}");
             let sender =
-                HttpSender::new(ConnectorService::new(connector), &origin, None, None, None);
+                HttpSender::new(ConnectorService::new(connector), &origin, None, None, None).unwrap();
             let result = tokio::time::timeout(
                 Duration::from_secs(3),
                 sender.send(
                     Arc::from(format!("{origin}/v3/pipeline")),
-                    Arc::from("Bearer synthetic"),
+                    Arc::new(zeroize::Zeroizing::new("Bearer synthetic".into())),
                     "{}".into(),
                 ),
             )
@@ -294,12 +312,12 @@ mod origin_tests {
                 .map_err(|e| e.into())
                 .map_response(|socket| Box::new(socket) as Box<dyn Socket>);
             let sender =
-                HttpSender::new(ConnectorService::new(connector), &origin, None, None, None);
+                HttpSender::new(ConnectorService::new(connector), &origin, None, None, None).unwrap();
             let stream = HranaStream::open(
                 sender,
                 Arc::from(format!("{origin}/v3/pipeline")),
                 Arc::from(format!("{origin}/v3/cursor")),
-                Arc::from("Bearer test-token"),
+                Arc::new(zeroize::Zeroizing::new("Bearer test-token".into())),
             );
             if cursor {
                 assert!(stream
@@ -340,27 +358,29 @@ impl HttpSender {
         #[cfg(any(feature = "remote", feature = "sync"))] remote_encryption: Option<
             crate::database::EncryptionContext,
         >,
-    ) -> Self {
+    ) -> Result<Self> {
         let ver = version.unwrap_or(env!("CARGO_PKG_VERSION"));
 
-        let version = HeaderValue::try_from(format!("libsql-remote-{ver}")).unwrap();
-        let namespace = namespace.map(|v| HeaderValue::try_from(v).unwrap());
+        let version = HeaderValue::try_from(format!("libsql-remote-{ver}"))
+            .map_err(|_| HranaError::Http("invalid client version".into()))?;
+        let namespace = namespace.map(HeaderValue::try_from).transpose()
+            .map_err(|_| HranaError::Http("invalid namespace".into()))?;
 
         let inner = Client::builder(TokioExecutor::new()).build(connector);
-        Self {
+        Ok(Self {
             inner,
             origin: url::Url::parse(&crate::util::coerce_url_scheme(base_url.to_owned())).ok(),
             version,
             namespace,
             #[cfg(any(feature = "remote", feature = "sync"))]
             remote_encryption,
-        }
+        })
     }
 
     async fn send(
         self,
         url: Arc<str>,
-        auth: Arc<str>,
+        auth: Arc<zeroize::Zeroizing<String>>,
         body: String,
     ) -> Result<super::HttpBody<ByteStream>> {
         // Hrana responses can supply a new base_url. Never send the bearer token
@@ -377,7 +397,7 @@ impl HttpSender {
         // Send the parsed, canonical URL that was checked above, rather than
         // allowing the URL and HTTP URI parsers to interpret different strings.
         let mut req_builder = hyper::Request::post(target.as_str())
-            .header(AUTHORIZATION, auth.as_ref())
+            .header(AUTHORIZATION, auth.as_str())
             .header("x-libsql-client-version", self.version.clone());
 
         if let Some(namespace) = self.namespace {
@@ -431,12 +451,12 @@ impl HttpSend for HttpSender {
     type Stream = super::HttpBody<ByteStream>;
     type Result = BoxFuture<'static, Result<Self::Stream>>;
 
-    fn http_send(&self, url: Arc<str>, auth: Arc<str>, body: String) -> Self::Result {
+    fn http_send(&self, url: Arc<str>, auth: Arc<zeroize::Zeroizing<String>>, body: String) -> Self::Result {
         let fut = self.clone().send(url, auth, body);
         Box::pin(fut)
     }
 
-    fn oneshot(self, url: Arc<str>, auth: Arc<str>, body: String) {
+    fn oneshot(self, url: Arc<str>, auth: Arc<zeroize::Zeroizing<String>>, body: String) {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(self.send(url, auth, body));
         } else {
@@ -461,8 +481,14 @@ impl HttpConnection<HttpSender> {
         #[cfg(any(feature = "remote", feature = "sync"))] remote_encryption: Option<
             crate::database::EncryptionContext,
         >,
-    ) -> Self {
+    ) -> crate::Result<Self> {
         let url = url.into();
+        let token = zeroize::Zeroizing::new(token.into());
+        if token.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+            || HeaderValue::try_from(token.as_str()).is_err()
+        {
+            return Err(HranaError::Http("invalid authentication header".into()).into());
+        }
         let inner = HttpSender::new(
             connector,
             &url,
@@ -470,8 +496,8 @@ impl HttpConnection<HttpSender> {
             namespace,
             #[cfg(any(feature = "remote", feature = "sync"))]
             remote_encryption,
-        );
-        Self::new(url, token.into(), inner)
+        )?;
+        Ok(Self::new(url, token.as_str().to_owned(), inner))
     }
 }
 

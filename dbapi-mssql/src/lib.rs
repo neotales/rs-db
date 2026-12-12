@@ -119,7 +119,7 @@ pub enum MssqlTls {
     /// This accepts an attacker who can intercept the connection and is an explicit downgrade.
     Insecure,
     /// Connect without TLS transport encryption only when the configured host is loopback
-    /// (`localhost`, `127.0.0.0/8`, or `::1`).
+    /// (`127.0.0.0/8` or `::1`), never a DNS hostname such as `localhost`.
     ///
     /// Sets `EncryptionLevel::NotSupported` in Tiberius. Validation rejects non-loopback hosts.
     PlaintextLoopbackOnly,
@@ -261,15 +261,17 @@ impl MssqlConfig {
     }
 }
 
+#[cfg(test)]
+mod security_tests;
+
 fn is_loopback_host(host: &str) -> bool {
     let stripped = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    stripped.eq_ignore_ascii_case("localhost")
-        || stripped
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|addr| addr.is_loopback())
+    stripped
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback())
 }
 
 impl fmt::Debug for MssqlConfig {
@@ -294,6 +296,19 @@ fn valid_text(value: &str, maximum: usize) -> bool {
 }
 
 fn read_ca_bundle_bounded(path: &Path) -> Result<Vec<u8>, DbError> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| invalid())?,
+        )
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path).map_err(|_| invalid())?;
     let metadata = file.metadata().map_err(|_| invalid())?;
     if !metadata.is_file() || metadata.len() > MAX_CA_FILE_BYTES {
@@ -1058,6 +1073,9 @@ impl Session for MssqlSession {
             check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
+            if scan.statements.len() != 1 {
+                return Err(invalid());
+            }
             check_fetch_statement(&resolved_sql, &scan)?;
             check_batch_start(&resolved_sql, &scan)?;
             self.ensure_live()?;
@@ -1193,6 +1211,9 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
             check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
+            if scan.statements.len() != 1 {
+                return Err(invalid());
+            }
             check_fetch_statement(&resolved_sql, &scan)?;
             check_batch_start(&resolved_sql, &scan)?;
             self.session.ensure_live()?;
@@ -1619,10 +1640,13 @@ fn scan_sql(sql: &str) -> Result<Scan, DbError> {
 }
 
 fn check_batch_start(sql: &str, scan: &Scan) -> Result<(), DbError> {
-    let Some(statement) = scan.statements.first() else {
+    if scan.statements.is_empty() {
         return Err(invalid());
-    };
-    check_statement_start(sql, statement.start)
+    }
+    for statement in &scan.statements {
+        check_statement_start(sql, statement.start)?;
+    }
+    Ok(())
 }
 
 fn check_statement_start(sql: &str, start: usize) -> Result<(), DbError> {
@@ -1689,6 +1713,7 @@ fn check_single_insert(sql: &str) -> Result<(), DbError> {
         }
         parser.expect(RestrictedToken::Close)?;
     }
+    let _ = parser.output_inserted()?;
     if parser.take_word("default") {
         if !parser.take_word("values") {
             return Err(unsupported());
@@ -2390,6 +2415,9 @@ fn parse_update(sql: &str) -> Result<bool, DbError> {
 // This parser is deliberately narrower than T-SQL. Never admit SET-bearing fetches
 // merely because the token stream contains OUTPUT.
 fn check_fetch_statement(sql: &str, scan: &Scan) -> Result<(), DbError> {
+    if scan.statements.len() != 1 {
+        return Err(invalid());
+    }
     let statement = scan.statements.first().ok_or_else(invalid)?;
     let word = sql[statement.start..]
         .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
@@ -2410,7 +2438,48 @@ fn check_fetch_statement(sql: &str, scan: &Scan) -> Result<(), DbError> {
                 Err(unsupported())
             }
         }
-        _ => check_no_caller_set(scan),
+        _ => check_read_fetch(sql, scan),
+    }
+}
+
+fn check_read_fetch(sql: &str, scan: &Scan) -> Result<(), DbError> {
+    check_no_caller_set(scan)?;
+    let tokens = restricted_tokens(sql)?;
+    let Some(RestrictedToken::Word(first)) = tokens.first() else {
+        return Err(unsupported());
+    };
+    if first.eq_ignore_ascii_case("insert") {
+        return parse_insert_fetch(sql);
+    }
+    if !["select", "with", "values"]
+        .iter()
+        .any(|allowed| first.eq_ignore_ascii_case(allowed))
+    {
+        return Err(unsupported());
+    }
+    for token in &tokens {
+        if let RestrictedToken::Word(word) = token
+            && (is_forbidden_ddl_word(word) && !word.eq_ignore_ascii_case("select")
+                || ["create", "drop", "alter", "truncate"]
+                    .iter()
+                    .any(|denied| word.eq_ignore_ascii_case(denied)))
+        {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
+}
+
+fn parse_insert_fetch(sql: &str) -> Result<(), DbError> {
+    check_single_insert(sql)?;
+    let tokens = restricted_tokens(sql)?;
+    if tokens
+        .iter()
+        .any(|token| matches!(token, RestrictedToken::Word(w) if w.eq_ignore_ascii_case("output")))
+    {
+        Ok(())
+    } else {
+        Err(unsupported())
     }
 }
 
@@ -2560,6 +2629,32 @@ fn is_forbidden_ddl_word(word: &str) -> bool {
             | "begin"
             | "commit"
             | "rollback"
+            | "delete"
+            | "update"
+            | "set"
+            | "grant"
+            | "revoke"
+            | "deny"
+            | "bulk"
+            | "dbcc"
+            | "backup"
+            | "restore"
+            | "kill"
+            | "print"
+            | "use"
+            | "raiserror"
+            | "throw"
+            | "return"
+            | "while"
+            | "checkpoint"
+            | "readtext"
+            | "writetext"
+            | "updatetext"
+            | "receive"
+            | "send"
+            | "revert"
+            | "goto"
+            | "deallocate"
     ) || lower.starts_with("xp_")
         || lower.starts_with("sp_")
 }
@@ -2582,6 +2677,37 @@ fn check_ddl_tokens_safe(tokens: &[RestrictedToken<'_>]) -> Result<(), DbError> 
             RestrictedToken::Close => {
                 depth = depth.checked_sub(1).ok_or_else(unsupported)?;
             }
+            RestrictedToken::Word(w)
+                if w.eq_ignore_ascii_case("delete") || w.eq_ignore_ascii_case("update") =>
+            {
+                if !matches!(tokens.get(idx.wrapping_sub(1)), Some(RestrictedToken::Word(on)) if on.eq_ignore_ascii_case("on"))
+                {
+                    return Err(unsupported());
+                }
+                let valid = match tokens.get(idx + 1) {
+                    Some(RestrictedToken::Word(action))
+                        if action.eq_ignore_ascii_case("cascade") =>
+                    {
+                        true
+                    }
+                    Some(RestrictedToken::Word(action)) if action.eq_ignore_ascii_case("no") => {
+                        matches!(tokens.get(idx + 2), Some(RestrictedToken::Word(w)) if w.eq_ignore_ascii_case("action"))
+                    }
+                    Some(RestrictedToken::Word(action)) if action.eq_ignore_ascii_case("set") => {
+                        matches!(tokens.get(idx + 2), Some(RestrictedToken::Word(w)) if w.eq_ignore_ascii_case("null") || w.eq_ignore_ascii_case("default"))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(unsupported());
+                }
+            }
+            RestrictedToken::Word(w)
+                if w.eq_ignore_ascii_case("set")
+                    && idx >= 2
+                    && matches!(tokens[idx - 1], RestrictedToken::Word(action) if action.eq_ignore_ascii_case("delete") || action.eq_ignore_ascii_case("update"))
+                    && matches!(tokens[idx - 2], RestrictedToken::Word(on) if on.eq_ignore_ascii_case("on")) =>
+                {}
             RestrictedToken::Word(w) if is_forbidden_ddl_word(w) => {
                 return Err(unsupported());
             }
@@ -4077,7 +4203,7 @@ mod tests {
                 .validate()
                 .is_err()
         );
-        for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+        for host in ["127.0.0.1", "::1", "[::1]"] {
             assert!(
                 MssqlConfig::new(host, 1433, "sa", "", "app")
                     .tls(MssqlTls::PlaintextLoopbackOnly)
@@ -4086,6 +4212,12 @@ mod tests {
                 "{host} must be allowed for PlaintextLoopbackOnly"
             );
         }
+        assert!(
+            MssqlConfig::new("localhost", 1433, "sa", "", "app")
+                .tls(MssqlTls::PlaintextLoopbackOnly)
+                .validate()
+                .is_err()
+        );
         assert!(
             MssqlConfig::new("db.example", 1433, "sa", "", "app")
                 .tls(MssqlTls::PlaintextLoopbackOnly)

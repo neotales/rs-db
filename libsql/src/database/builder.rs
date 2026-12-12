@@ -110,7 +110,7 @@ impl Builder<()> {
             Builder {
                 inner: Remote {
                     url,
-                    auth_token,
+                    auth_token: zeroize::Zeroizing::new(auth_token),
                     connector: None,
                     version: None,
                     namespace: None,
@@ -125,7 +125,7 @@ cfg_replication_or_remote_or_sync! {
     /// Remote configuration type used in [`Builder`].
     pub struct Remote {
         url: String,
-        auth_token: String,
+        auth_token: zeroize::Zeroizing<String>,
         connector: Option<crate::util::ConnectorService>,
         version: Option<String>,
         namespace: Option<String>,

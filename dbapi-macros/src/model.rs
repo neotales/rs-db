@@ -336,6 +336,66 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .iter_mut()
         .map(parse_field)
         .collect::<syn::Result<Vec<_>>>()?;
+    let mut redacted_debug = false;
+    if fields.iter().any(|field| field.hidden) {
+        for attr in &mut input.attrs {
+            if attr.path().is_ident("derive") {
+                let mut derives =
+                    attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)?;
+                derives = derives
+                    .into_iter()
+                    .filter(|path| {
+                        let debug = path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Debug");
+                        redacted_debug |= debug;
+                        !debug
+                    })
+                    .collect();
+                *attr = syn::parse_quote!(#[derive(#derives)]);
+            }
+        }
+    }
+    let debug_impl = redacted_debug.then(|| {
+        let ident = &input.ident;
+        let debug_fields = fields.iter().map(|field| {
+            let member = &field.ident;
+            let label = member.to_string();
+            if field.hidden {
+                quote! { builder.field(#label, &"[hidden]"); }
+            } else {
+                quote! { builder.field(#label, &self.#member); }
+            }
+        });
+        quote! {
+            impl ::core::fmt::Debug for #ident {
+                fn fmt(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    let mut builder = formatter.debug_struct(::core::stringify!(#ident));
+                    #(#debug_fields)*
+                    builder.finish()
+                }
+            }
+        }
+    });
+    // Rust expands derives above an attribute macro before passing it the item.
+    // In that order we cannot replace Debug, so fail closed instead of retaining
+    // an already-generated implementation that exposes hidden fields. Ambiguous
+    // trait selection rejects an independently implemented Debug without imposing
+    // Debug bounds on a hidden-field model that did not request the derive.
+    let debug_guard = (fields.iter().any(|field| field.hidden) && !redacted_debug).then(|| {
+        let ident = &input.ident;
+        quote! {
+            const _: fn() = || {
+                trait ModelDebugMustBeGeneratedByModel<A> { fn check() {} }
+                impl<T: ?::core::marker::Sized> ModelDebugMustBeGeneratedByModel<()> for T {}
+                struct IndependentlyImplementedDebug;
+                impl<T: ?::core::marker::Sized + ::core::fmt::Debug>
+                    ModelDebugMustBeGeneratedByModel<IndependentlyImplementedDebug> for T {}
+                let _ = <#ident as ModelDebugMustBeGeneratedByModel<_>>::check;
+            };
+        }
+    });
     let keys: Vec<_> = fields.iter().filter(|field| field.key).collect();
     if keys.len() > 1 || (options.primary_key.is_some() && !keys.is_empty()) {
         return Err(error(&input, "conflicting primary key declarations"));
@@ -523,6 +583,8 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
     let hooks = (!options.hooks).then(|| quote!(impl #krate::model::ModelHooks for #ident {}));
     Ok(quote! {
         #input
+        #debug_impl
+        #debug_guard
         #from_row
         #table_impl
         #to_row

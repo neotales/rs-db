@@ -31,19 +31,25 @@ pub(crate) type Result<T> = std::result::Result<T, HranaError>;
 
 /// Information about the current session: the server-generated cookie
 /// and the URL that should be used for further communication.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct Cookie {
     baton: Option<String>,
     base_url: Option<String>,
 }
 
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cookie").field("baton", &"[redacted]").finish_non_exhaustive()
+    }
+}
+
 pub trait HttpSend: Clone {
     type Stream: Stream<Item = std::io::Result<Bytes>> + Unpin;
     type Result: Future<Output = Result<Self::Stream>>;
-    fn http_send(&self, url: Arc<str>, auth: Arc<str>, body: String) -> Self::Result;
+    fn http_send(&self, url: Arc<str>, auth: Arc<zeroize::Zeroizing<String>>, body: String) -> Self::Result;
 
     /// Schedule sending a HTTP post request without waiting for the completion.
-    fn oneshot(self, url: Arc<str>, auth: Arc<str>, body: String);
+    fn oneshot(self, url: Arc<str>, auth: Arc<zeroize::Zeroizing<String>>, body: String);
 }
 
 pub enum HttpBody<S> {

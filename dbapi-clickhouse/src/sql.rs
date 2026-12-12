@@ -307,6 +307,24 @@ pub(crate) fn check_fetch(sql: &str, scan: &Scan) -> Result<(), DbError> {
     if scan.starts.len() != 1 {
         return Err(invalid());
     }
+    if scan.has_settings {
+        return Err(unsupported());
+    }
+    if !leading_token(sql, scan.starts[0]).is_some_and(|token| {
+        [
+            b"SELECT".as_slice(),
+            b"WITH",
+            b"SHOW",
+            b"DESCRIBE",
+            b"DESC",
+            b"EXPLAIN",
+            b"EXISTS",
+        ]
+        .iter()
+        .any(|allowed| token.eq_ignore_ascii_case(allowed))
+    }) {
+        return Err(unsupported());
+    }
     let start = scan.starts[0];
     let token = leading_token(sql, start);
     if token.is_some_and(|token| {
@@ -350,6 +368,34 @@ pub(crate) fn check_write(sql: &str, scan: &Scan) -> Result<(), DbError> {
 mod tests {
     use super::{Scan, check_fetch, check_write, scan};
     use neotales_dbapi::ErrorKind;
+
+    // Critical statement-policy parser boundary.
+    #[test]
+    fn fetch_rejects_settings_and_non_read_verbs() {
+        for sql in [
+            "SELECT 1 SETTINGS max_block_size = 1000000",
+            "DROP TABLE t",
+            "ALTER TABLE t ADD COLUMN x Int64",
+            "SYSTEM RELOAD CONFIG",
+            "KILL QUERY WHERE 1",
+        ] {
+            assert_eq!(
+                check_fetch(sql, &scan(sql).unwrap()).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+        for sql in [
+            "SELECT 1",
+            "WITH 1 AS n SELECT n",
+            "SHOW TABLES",
+            "DESCRIBE t",
+            "DESC t",
+            "EXPLAIN SELECT 1",
+            "EXISTS TABLE t",
+        ] {
+            assert!(check_fetch(sql, &scan(sql).unwrap()).is_ok(), "{sql}");
+        }
+    }
 
     #[test]
     fn lexical_bypasses_fail_closed() {

@@ -13,6 +13,8 @@ use proc_macro::TokenStream;
 ///
 /// Put this attribute before derives. `table`, `schema`, `primary_key` and `crate` take
 /// strings; `timestamps`, `soft_deletes` and `hooks` are flags. Keys are never mass assignable.
+/// `Debug` derives below this attribute redact `#[hidden]` fields. With hidden fields,
+/// independently implemented or earlier derived `Debug` is rejected.
 ///
 /// ```compile_fail
 /// #[neotales_dbapi_macros::model(unknown)]

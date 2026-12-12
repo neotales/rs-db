@@ -43,7 +43,9 @@ pub(crate) async fn build_tls_config(
     let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
         .await
         .map_err(|_| connection())??;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // Explicit ring policy matches the other first-party transports.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| connection())?
@@ -176,7 +178,8 @@ async fn connect_tls(
         let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
             .await
             .map_err(|_| connection())??;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        #[allow(deprecated)] // Explicit workspace ring policy.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let built = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| connection())?

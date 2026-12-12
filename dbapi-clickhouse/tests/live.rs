@@ -1990,7 +1990,7 @@ async fn timeouts_poison_after_dispatch(provider: &ClickHousePoolProvider) {
     let slow = session
         .fetch_all_async(
             "SELECT toInt64(number) AS n FROM numbers(1000) \
-             WHERE sleepEachRow(0.01) = 0 SETTINGS max_block_size=1",
+             WHERE sleepEachRow(0.01) = 0",
             QueryOptions::new()
                 .timeout(Duration::from_millis(100))
                 .limit(limit(2000, 1_000_000)),
@@ -2022,9 +2022,9 @@ async fn late_server_errors_are_unknown(provider: &ClickHousePoolProvider) {
     let late = session
         .fetch_all_async(
             "SELECT toInt64(number) AS n, \
-                    if(number = 2, throwIf(toInt64(1), 'late'), toInt64(0)) AS x \
-             FROM numbers(5) SETTINGS max_block_size=1",
-            QueryOptions::new().limit(limit(10, 4096)),
+                    toInt64(throwIf(number = 300, 'late')) AS x \
+             FROM numbers(600)",
+            QueryOptions::new().limit(limit(1000, 65_536)),
         )
         .await;
     assert_kind(late, ErrorKind::WriteOutcomeUnknown, "late server error");
@@ -2060,6 +2060,30 @@ async fn unsupported_operations_are_predispatch(provider: &ClickHousePoolProvide
         .await
         .unwrap();
     let mut session = provider.acquire_async().await.unwrap();
+
+    for sql in [
+        "SELECT 1 SETTINGS max_block_size = 1000000",
+        "DROP TABLE neotales_native_unsupported",
+        "ALTER TABLE neotales_native_unsupported ADD COLUMN x Int64",
+        "SYSTEM RELOAD CONFIG",
+    ] {
+        assert_kind(
+            session
+                .fetch_all_async(sql, QueryOptions::new().limit(limit(1, 64)))
+                .await,
+            ErrorKind::Unsupported,
+            "fetch policy rejection",
+        );
+    }
+    // Rejections happened before dispatch and leave both the table and the session intact.
+    let rows = session
+        .fetch_all_async(
+            "SELECT toInt64(count()) AS n FROM neotales_native_unsupported",
+            QueryOptions::new().limit(limit(1, 64)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<i64>("n").unwrap(), 0);
 
     let execute = session
         .execute_async(
@@ -2138,7 +2162,8 @@ async fn verified_tls_rejects_wrong_ca_and_hostname() {
     let mut params = CertificateParams::new(vec!["clickhouse.test".to_string()]).unwrap();
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.signed_by(&server_key, &issuer).unwrap();
-    let crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[allow(deprecated)] // Match the production ring provider explicitly.
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(crypto)
         .with_safe_default_protocol_versions()
         .unwrap()

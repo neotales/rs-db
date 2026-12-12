@@ -20,6 +20,7 @@ tracing = "0.1"
 zeroize.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5", features = ["model-macros"] }
 getrandom.workspace = true
 testcontainers = "=0.28.0"
@@ -27,3 +28,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

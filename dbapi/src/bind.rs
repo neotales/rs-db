@@ -551,7 +551,9 @@ impl Compiler<'_> {
         self.bytes[start..]
             .iter()
             .position(|byte| {
-                *byte == b'\n' || (self.dialect == Dialect::Postgres && *byte == b'\r')
+                *byte == b'\n'
+                    || (matches!(self.dialect, Dialect::Postgres | Dialect::Mssql)
+                        && *byte == b'\r')
             })
             .map_or(self.bytes.len(), |offset| start + offset)
     }
@@ -967,6 +969,26 @@ const fn is_pg_ident_cont(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Critical lexical boundary: SQL Server treats bare CR as a line ending.
+    #[test]
+    fn mssql_bare_cr_ends_line_comments() {
+        for tail in ["?", "; DELETE FROM t", "'", "(", "@P1"] {
+            let sql = format!("1 -- comment\r{tail}");
+            assert!(
+                compile_raw_fragment(&sql, &[], Dialect::Mssql, 1).is_err(),
+                "{tail}"
+            );
+        }
+        let params = [Parameter::new(DbType::I64, Value::I64(7)).unwrap()];
+        let result = compile(
+            "SELECT 1 -- comment\r, ?",
+            &Params::Positional(&params),
+            Dialect::Mssql,
+        )
+        .unwrap();
+        assert!(result.sql().contains("\r, @P1"));
+    }
 
     fn p_i64(value: i64) -> Parameter {
         Parameter::new(DbType::I64, Value::I64(value)).unwrap()

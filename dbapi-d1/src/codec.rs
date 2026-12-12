@@ -12,6 +12,21 @@ use std::sync::Arc;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
+fn validate_js_row_width(length: u32, columns: usize) -> Result<(), DbError> {
+    if usize::try_from(length) != Ok(columns) {
+        return Err(DbError::new(ErrorKind::Decode));
+    }
+    Ok(())
+}
+
+fn bounded_blob_capacity(length: u32, remaining: usize) -> Result<usize, DbError> {
+    let length = usize::try_from(length).map_err(|_| DbError::new(ErrorKind::Overflow))?;
+    if length > remaining || length > isize::MAX as usize {
+        return Err(DbError::new(ErrorKind::Overflow));
+    }
+    Ok(length.min(4096))
+}
+
 pub(crate) fn d1_capabilities() -> Capabilities {
     Capabilities {
         transactions: false,
@@ -126,6 +141,8 @@ pub(crate) enum D1Cell {
     Bytes(Vec<u8>),
     /// A `BigInt` outside the `i64` range, or an integer that cannot be represented exactly.
     OutOfRange,
+    /// A BLOB exceeds the remaining byte budget before allocation.
+    TooLarge,
     /// A JavaScript shape that is not a D1 cell, such as an object or a non-byte sequence.
     Invalid,
 }
@@ -157,9 +174,27 @@ impl D1Cell {
             Self::Text(value) => Ok(Value::Text(value)),
             Self::Bytes(value) => Ok(Value::Bytes(value)),
             Self::OutOfRange => Err(DbError::new(ErrorKind::Unsupported)),
+            Self::TooLarge => Err(DbError::new(ErrorKind::Overflow)),
             Self::Invalid => Err(DbError::new(ErrorKind::Decode)),
         }
     }
+}
+
+fn debit_cell_budget(cell: &D1Cell, remaining: &mut usize) -> Result<(), DbError> {
+    let size = match cell {
+        D1Cell::Bytes(bytes) => bytes.len(),
+        D1Cell::Text(text) => text.len(),
+        D1Cell::Null => 0,
+        D1Cell::Bool(_) => 1,
+        D1Cell::I64(_) | D1Cell::F64(_) => 8,
+        D1Cell::Invalid => return Err(DbError::new(ErrorKind::Decode)),
+        D1Cell::OutOfRange => return Err(DbError::new(ErrorKind::Unsupported)),
+        D1Cell::TooLarge => return Err(DbError::new(ErrorKind::Overflow)),
+    };
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+    Ok(())
 }
 
 /// Builds rows from positional raw cells and their column names.
@@ -209,6 +244,7 @@ pub(crate) async fn raw_with_columns(
     max_rows_decode: usize,
     max_rows_overflow: usize,
     max_columns: usize,
+    max_row_bytes: usize,
 ) -> Result<(Vec<String>, Vec<Vec<D1Cell>>), DbError> {
     use worker::{
         js_sys::{Array, futures::JsFuture},
@@ -261,9 +297,18 @@ pub(crate) async fn raw_with_columns(
         let Some(row) = row.dyn_ref::<Array>() else {
             return Err(DbError::new(ErrorKind::Decode));
         };
-        let mut cells = Vec::with_capacity(row.length() as usize);
+        validate_js_row_width(row.length(), columns.len())?;
+        let mut remaining = max_row_bytes;
+        for name in &columns {
+            remaining = remaining
+                .checked_sub(name.len())
+                .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+        }
+        let mut cells = Vec::with_capacity(columns.len());
         for cell in row.iter() {
-            cells.push(decode_js_cell(&cell));
+            let cell = decode_js_cell(&cell, remaining);
+            debit_cell_budget(&cell, &mut remaining)?;
+            cells.push(cell);
         }
         rows.push(cells);
     }
@@ -282,7 +327,7 @@ pub(crate) async fn raw_with_columns(
 /// double or an alternate binding can. A byte view or a plain number array is a BLOB, which is how
 /// this binding reports it; any other sequence or an object is invalid.
 #[cfg(target_arch = "wasm32")]
-fn decode_js_cell(value: &worker::wasm_bindgen::JsValue) -> D1Cell {
+fn decode_js_cell(value: &worker::wasm_bindgen::JsValue, max_bytes: usize) -> D1Cell {
     use worker::{
         js_sys::{Array, ArrayBuffer, Number, Uint8Array},
         wasm_bindgen::JsCast,
@@ -310,15 +355,24 @@ fn decode_js_cell(value: &worker::wasm_bindgen::JsValue) -> D1Cell {
         return D1Cell::F64(number);
     }
     if let Some(bytes) = value.dyn_ref::<Uint8Array>() {
+        if bounded_blob_capacity(bytes.length(), max_bytes).is_err() {
+            return D1Cell::TooLarge;
+        }
         return D1Cell::Bytes(bytes.to_vec());
     }
     if let Some(buffer) = value.dyn_ref::<ArrayBuffer>() {
+        if bounded_blob_capacity(buffer.byte_length(), max_bytes).is_err() {
+            return D1Cell::TooLarge;
+        }
         return D1Cell::Bytes(Uint8Array::new(buffer).to_vec());
     }
     if let Some(array) = value.dyn_ref::<Array>() {
         // Local Miniflare exposes a BLOB as a plain number array. A non-byte element makes the cell
         // invalid rather than a guess.
-        let mut bytes = Vec::with_capacity(array.length() as usize);
+        let Ok(capacity) = bounded_blob_capacity(array.length(), max_bytes) else {
+            return D1Cell::TooLarge;
+        };
+        let mut bytes = Vec::with_capacity(capacity);
         for item in array.iter() {
             if !Number::is_safe_integer(&item) {
                 return D1Cell::Invalid;
@@ -510,6 +564,47 @@ pub(crate) fn validate_placeholders(sql: &str, parameters: usize) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    // Critical pre-allocation codec bounds, also testable without a JS runtime.
+    #[test]
+    fn sparse_array_lengths_are_rejected_before_allocation() {
+        assert!(super::validate_js_row_width(2, 2).is_ok());
+        assert_eq!(
+            super::validate_js_row_width(u32::MAX, 2)
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Decode
+        );
+        assert_eq!(
+            super::bounded_blob_capacity(u32::MAX, 4096)
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Overflow
+        );
+        assert_eq!(
+            super::bounded_blob_capacity(4097, 4096).unwrap_err().kind(),
+            neotales_dbapi::ErrorKind::Overflow
+        );
+        assert_eq!(super::bounded_blob_capacity(8192, 8192).unwrap(), 4096);
+        assert_eq!(super::bounded_blob_capacity(8, 8).unwrap(), 8);
+    }
+
+    // Critical per-row accounting: individually valid cells must share one budget.
+    #[test]
+    fn cells_consume_the_remaining_row_budget() {
+        let mut remaining = 5;
+        super::debit_cell_budget(&super::D1Cell::Text("abc".into()), &mut remaining).unwrap();
+        assert_eq!(remaining, 2);
+        assert!(super::bounded_blob_capacity(3, remaining).is_err());
+        super::debit_cell_budget(&super::D1Cell::Bytes(vec![1, 2]), &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            super::debit_cell_budget(&super::D1Cell::Bool(true), &mut remaining)
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Overflow
+        );
+        assert!(super::debit_cell_budget(&super::D1Cell::Null, &mut remaining).is_ok());
+    }
     use super::{
         D1Cell, D1Changes, classify, classify_result, decode_cell, decode_raw,
         validate_placeholders, validate_result_count,
@@ -703,12 +798,9 @@ mod tests {
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn d1_cell_decodes_actual_javascript_values() {
         use super::decode_js_cell;
-        use worker::{
-            js_sys::{Array, ArrayBuffer, Number, Object, Uint8Array},
-            wasm_bindgen::JsValue,
-        };
+        use worker::{js_sys::Number, wasm_bindgen::JsValue};
 
-        let cell = |value: JsValue| decode_js_cell(&value);
+        let cell = |value: JsValue| decode_js_cell(&value, 4096);
 
         assert_eq!(cell(JsValue::from_f64(1.0)), D1Cell::I64(1));
         assert_eq!(cell(JsValue::from_f64(1.25)), D1Cell::F64(1.25));
@@ -725,9 +817,6 @@ mod tests {
                 .kind(),
             ErrorKind::Decode
         );
-        let sparse = Array::new();
-        sparse.set(1, JsValue::from_f64(1.0));
-        assert_eq!(cell(sparse.into()), D1Cell::Invalid);
         assert_eq!(
             cell(JsValue::from_f64(9_007_199_254_740_991.0)),
             D1Cell::I64(9_007_199_254_740_991)
@@ -790,6 +879,33 @@ mod tests {
                 .kind(),
             ErrorKind::Unsupported
         );
+    }
+
+    // Critical JS boundary: allocation limits must be checked before iterating sparse arrays.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn d1_blob_lengths_are_bounded_before_allocation() {
+        use super::decode_js_cell;
+        use worker::{
+            js_sys::{Array, ArrayBuffer, Object, Uint8Array},
+            wasm_bindgen::JsValue,
+        };
+        let cell = |value: JsValue| decode_js_cell(&value, 4096);
+        let sparse = Array::new();
+        sparse.set(1, JsValue::from_f64(1.0));
+        assert_eq!(cell(sparse.into()), D1Cell::Invalid);
+        let huge_sparse = Array::new();
+        huge_sparse.set_length(u32::MAX);
+        assert_eq!(
+            cell(huge_sparse.into()).into_value().unwrap_err().kind(),
+            ErrorKind::Overflow
+        );
+        let over_budget = Array::new();
+        over_budget.push(&JsValue::from_f64(1.0));
+        over_budget.push(&JsValue::from_f64(2.0));
+        assert_eq!(decode_js_cell(&over_budget.into(), 1), D1Cell::TooLarge);
+        let bytes = Uint8Array::new_with_length(2);
+        assert_eq!(decode_js_cell(&bytes.into(), 1), D1Cell::TooLarge);
 
         // BLOBs: a plain number array (local Miniflare), a Uint8Array, and an ArrayBuffer.
         let array = Array::new();

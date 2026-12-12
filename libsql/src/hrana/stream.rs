@@ -53,7 +53,7 @@ where
         client: T,
         pipeline_url: Arc<str>,
         cursor_url: Arc<str>,
-        auth_token: Arc<str>,
+        auth_token: Arc<zeroize::Zeroizing<String>>,
     ) -> Self {
         tracing::trace!("opening stream");
         HranaStream {
@@ -296,17 +296,25 @@ where
     stream: Mutex<RawStream<T>>,
 }
 
-#[derive(Debug)]
 struct RawStream<T>
 where
     T: HttpSend,
 {
     client: T,
-    baton: RefCell<Option<String>>,
+    baton: RefCell<Option<zeroize::Zeroizing<String>>>,
     pipeline_url: Arc<str>,
     cursor_url: Arc<str>,
-    auth_token: Arc<str>,
+    auth_token: Arc<zeroize::Zeroizing<String>>,
     sql_id_generator: RefCell<SqlId>,
+}
+
+impl<T: HttpSend> std::fmt::Debug for RawStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawStream")
+            .field("auth_token", &"[redacted]")
+            .field("baton", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> RawStream<T>
@@ -320,7 +328,7 @@ where
 
     pub async fn open_cursor(&mut self, batch: Batch) -> Result<Cursor<T::Stream>> {
         let msg = CursorReq {
-            baton: self.baton.borrow().clone(),
+            baton: self.baton.borrow().as_ref().map(|baton| baton.as_str().to_owned()),
             batch,
         };
         let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
@@ -340,7 +348,7 @@ where
             } // stream has been closed by the server
             Some(baton) => {
                 tracing::trace!("client stream assigned a baton");
-                *self.baton.borrow_mut() = Some(baton)
+                *self.baton.borrow_mut() = Some(zeroize::Zeroizing::new(baton))
             }
         }
         Ok(cursor)
@@ -352,7 +360,7 @@ where
     ) -> Result<[StreamResponse; N]> {
         tracing::trace!("client stream sending {N} requests");
         let msg = PipelineReqBody {
-            baton: self.baton.borrow().clone(),
+            baton: self.baton.borrow().as_ref().map(|baton| baton.as_str().to_owned()),
             requests: Vec::from(requests),
         };
         let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
@@ -374,7 +382,7 @@ where
             } // stream has been closed by the server
             Some(baton) => {
                 tracing::trace!("client stream assigned a baton");
-                *self.baton.borrow_mut() = Some(baton)
+                *self.baton.borrow_mut() = Some(zeroize::Zeroizing::new(baton))
             }
         }
 
@@ -448,7 +456,7 @@ where
             // only send a close request if stream was ever used to send the data
             tracing::trace!("closing client stream");
             let req = serde_json::to_string(&PipelineReqBody {
-                baton: Some(baton),
+                baton: Some(baton.as_str().to_owned()),
                 requests: vec![StreamRequest::Close(CloseStreamReq {})],
             })
             .unwrap();
@@ -492,15 +500,43 @@ mod secret_logging_tests {
             event.record(&mut Visitor(&mut self.0.lock().unwrap()));
         }
     }
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct Mock;
     impl HttpSend for Mock {
         type Stream = HttpBody<futures::stream::Empty<std::io::Result<Bytes>>>;
         type Result = futures::future::Ready<Result<Self::Stream>>;
-        fn http_send(&self, _: Arc<str>, _: Arc<str>, _: String) -> Self::Result {
+        fn http_send(&self, _: Arc<str>, _: Arc<zeroize::Zeroizing<String>>, _: String) -> Self::Result {
             futures::future::ready(Ok(Bytes::from_static(br#"{"baton":"unique-baton-marker","base_url":null,"results":[{"type":"ok","response":{"type":"get_autocommit","is_autocommit":true}}]}"#).into()))
         }
-        fn oneshot(self, _: Arc<str>, _: Arc<str>, _: String) {}
+        fn oneshot(self, _: Arc<str>, _: Arc<zeroize::Zeroizing<String>>, _: String) {}
+    }
+
+    #[tokio::test]
+    async fn connection_and_stream_debug_redact_auth_and_baton() {
+        let conn = crate::hrana::connection::HttpConnection::new(
+            "http://127.0.0.1".into(), "unique-token-marker".into(), Mock,
+        );
+        let stream = conn.current_stream();
+        stream.get_autocommit().await.unwrap();
+        for debug in [format!("{conn:?}"), format!("{:?}", stream.inner.stream.lock().await)] {
+            assert!(!debug.contains("unique-token-marker"));
+            assert!(!debug.contains("unique-baton-marker"));
+            assert!(debug.contains("[redacted]"));
+        }
+        let cookie = crate::hrana::Cookie {
+            baton: Some("unique-baton-marker".into()), base_url: None,
+        };
+        let response = crate::hrana::cursor::CursorResp {
+            baton: Some("unique-baton-marker".into()), base_url: None,
+        };
+        let request = crate::hrana::cursor::CursorReq {
+            baton: Some("unique-baton-marker".into()),
+            batch: crate::hrana::proto::Batch::single(crate::hrana::proto::Stmt::new("SELECT 1", true)),
+        };
+        for debug in [format!("{cookie:?}"), format!("{response:?}"), format!("{request:?}")] {
+            assert!(!debug.contains("unique-baton-marker"));
+            assert!(debug.contains("[redacted]"));
+        }
     }
 
     #[test]
@@ -518,7 +554,7 @@ mod secret_logging_tests {
                         Mock,
                         Arc::from("http://127.0.0.1/v3/pipeline"),
                         Arc::from("http://127.0.0.1/v3/cursor"),
-                        Arc::from("Bearer unique-token-marker"),
+                        Arc::new(zeroize::Zeroizing::new("Bearer unique-token-marker".into())),
                     );
                     stream.get_autocommit().await.unwrap();
                     let _ = stream

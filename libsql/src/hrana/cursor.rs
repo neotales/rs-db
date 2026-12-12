@@ -13,16 +13,28 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncBufReadExt, Lines};
 use tokio_util::io::StreamReader;
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 pub struct CursorReq {
     pub baton: Option<String>,
     pub batch: Batch,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 pub struct CursorResp {
     pub baton: Option<String>,
     pub base_url: Option<String>,
+}
+
+impl std::fmt::Debug for CursorReq {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorReq").field("baton", &"[redacted]").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CursorResp {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorResp").field("baton", &"[redacted]").finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize, Debug)]

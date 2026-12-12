@@ -392,6 +392,16 @@ impl Pool {
             poisoned: false,
             transaction: TransactionState::Autocommit,
         };
+        let strings = lease
+            .query(
+                "SELECT pg_catalog.current_setting('standard_conforming_strings') = 'on'",
+                &[],
+            )
+            .await
+            .map_err(|_| Error::Initializer)?;
+        if !matches!(strings.0.as_slice(), [Cell::Bool(true)]) {
+            return Err(Error::Initializer);
+        }
         lease
             .set_timeout(self.0.profile.ceiling_ms)
             .await
