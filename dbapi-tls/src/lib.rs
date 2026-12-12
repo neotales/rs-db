@@ -21,6 +21,7 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
+use rustls_pki_types::pem::PemObject;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -370,9 +371,8 @@ fn load_root_store(roots: &TrustRoots) -> Result<RootCertStore, TlsError> {
         }
         TrustRoots::PemFile(path) => {
             let pem = read_pem_file_bounded(path)?;
-            let mut reader = io::Cursor::new(&pem);
             let mut added = 0usize;
-            for item in rustls_pemfile::certs(&mut reader) {
+            for item in CertificateDer::pem_slice_iter(&pem) {
                 let cert = item.map_err(|_| TlsError(TlsErrorKind::InvalidRoots))?;
                 store
                     .add(cert)
@@ -514,6 +514,49 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(["db.example.com".to_owned()]).unwrap();
         let der = cert.cert.der().as_ref();
         assert!(TlsConnector::from_der(&[der]).is_ok());
+    }
+
+    #[test]
+    fn pem_roots_require_every_certificate_to_be_valid() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_pem = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.self_signed(&key).unwrap().pem()
+        };
+        let first = make_pem();
+        let second = make_pem();
+        let path = directory.path().join("roots.pem");
+        std::fs::write(&path, format!("{first}{second}")).unwrap();
+        assert!(TlsConnector::from_pem_file(&path).is_ok());
+
+        std::fs::write(
+            &path,
+            format!("{first}-----BEGIN CERTIFICATE-----\n!bad!\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            TlsConnector::from_pem_file(&path).unwrap_err().kind(),
+            TlsErrorKind::InvalidRoots
+        );
+        for invalid in [
+            Vec::new(),
+            b"not a certificate".to_vec(),
+            b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n".to_vec(),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                TlsConnector::from_pem_file(&path).unwrap_err().kind(),
+                TlsErrorKind::InvalidRoots
+            );
+        }
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_PEM_FILE_BYTES + 1).unwrap();
+        assert_eq!(
+            TlsConnector::from_pem_file(&path).unwrap_err().kind(),
+            TlsErrorKind::InvalidRoots
+        );
     }
 
     #[test]

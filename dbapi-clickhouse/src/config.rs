@@ -4,6 +4,8 @@
 //! mode is explicit numeric loopback, and the connector checks the peer address before the
 //! native handshake. There is no insecure TLS mode and no silent fallback.
 
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use std::{
     fmt,
     net::IpAddr,
@@ -273,7 +275,7 @@ impl ClickHouseConfig {
         }
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         let mut found = false;
-        for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+        for certificate in CertificateDer::pem_slice_iter(&pem) {
             let certificate = certificate.map_err(|_| invalid())?;
             roots.add(certificate).map_err(|_| invalid())?;
             found = true;
@@ -444,6 +446,32 @@ mod tests {
         let oversized =
             ClickHouseConfig::new("clickhouse.example", 9440, "app", "app").ca_file(&huge);
         assert!(oversized.read_roots().await.is_err());
+
+        for contents in [
+            Vec::new(),
+            b"not a certificate".to_vec(),
+            b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n".to_vec(),
+        ] {
+            std::fs::write(&ca_path, contents).unwrap();
+            assert_eq!(
+                valid.read_roots().await.unwrap_err().kind(),
+                neotales_dbapi::ErrorKind::InvalidArgument
+            );
+        }
+        let first = certificate.pem();
+        let second_key = rcgen::KeyPair::generate().unwrap();
+        let second = params.self_signed(&second_key).unwrap();
+        std::fs::write(&ca_path, format!("{first}{}", second.pem())).unwrap();
+        assert!(valid.read_roots().await.is_ok());
+        std::fs::write(
+            &ca_path,
+            format!("{first}-----BEGIN CERTIFICATE-----\n!bad!\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            valid.read_roots().await.unwrap_err().kind(),
+            neotales_dbapi::ErrorKind::InvalidArgument
+        );
     }
 
     #[cfg(target_os = "linux")]

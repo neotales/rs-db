@@ -761,8 +761,7 @@ fn connector(
 
     #[allow(deprecated)]
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        // Feature unification may enable aws-lc as well as ring. Select per
-        // configuration, without consulting or mutating the process default.
+        // Select ring explicitly without consulting or mutating the process default.
         .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
         .map_err(crate::Error::InvalidTlsConfiguration)?
         .https_or_http()
@@ -825,10 +824,6 @@ mod native_root_tests {
     // other tests and could change their trust decisions.
     #[test]
     fn native_roots_production_connector() {
-        // Both modules must compile even in an isolated `cargo test -p libsql`.
-        // Otherwise implicit provider selection could hide this regression.
-        let _ = rustls::crypto::aws_lc_rs::default_provider();
-        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         const CHILD: &str = "LIBSQL_NATIVE_ROOT_TEST_CASE";

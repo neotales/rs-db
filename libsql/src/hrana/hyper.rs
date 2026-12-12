@@ -169,9 +169,7 @@ mod origin_tests {
             pki_types::PrivatePkcs8KeyDer, ClientConfig, RootCertStore, ServerConfig,
         };
 
-        // Force a genuinely ambiguous feature graph, not a single-provider
-        // test that succeeds only because rustls installs a process default.
-        let _ = rustls::crypto::aws_lc_rs::default_provider();
+        // Explicit provider selection must work without a process default.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());

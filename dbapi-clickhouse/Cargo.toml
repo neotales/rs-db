@@ -13,8 +13,7 @@ readme = "README.md"
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 futures-util.workspace = true
 klickhouse = { package = "neotales-klickhouse", path = "../klickhouse", version = "=0.0.0-alpha.5", default-features = false, features = ["tls"] }
-rustls-pemfile = "2"
-rustls-pki-types = "1"
+rustls-pki-types = "1.16"
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "time"] }
 tokio-rustls = "0.26"
 zeroize.workspace = true
