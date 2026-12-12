@@ -209,7 +209,7 @@ impl<'a, M: Model> ModelQuery<'a, M> {
         deleting: bool,
     ) -> Result<u64, ModelError> {
         let dialect = self.executor.dialect().ok_or_else(unsupported)?;
-        query.render(dialect)?;
+        let built = query.render(dialect)?;
         let fill = Fill::new();
         if !self.quiet {
             if deleting {
@@ -218,7 +218,8 @@ impl<'a, M: Model> ModelQuery<'a, M> {
                 M::updating(&key, &fill)?;
             }
         }
-        let count = self.executor.execute_query_async(query).await?;
+        let (sql, options) = built.into_sql_and_options();
+        let count = self.executor.execute_async(&sql, options).await?;
         if count > 0 && !self.quiet {
             (if deleting {
                 M::deleted(&key)

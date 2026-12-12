@@ -166,20 +166,26 @@ impl Migrations {
         binding_fingerprint: Checksum,
         barrier: Option<Applied>,
     ) -> Result<HistoryState, Error> {
-        self.validate_rows(&rows)?;
-        let expected = self
-            .0
-            .first()
-            .filter(|m| m.baseline && !rows.is_empty())
-            .map(applied);
-        if barrier != expected {
-            return Err(Error::InvalidBaseline);
-        }
+        self.validate_history(&rows, barrier.as_ref())?;
         Ok(HistoryState {
             applied: rows,
             binding_fingerprint,
             barrier,
         })
+    }
+    fn validate_history(&self, rows: &[Applied], barrier: Option<&Applied>) -> Result<(), Error> {
+        self.validate_rows(rows)?;
+        let expected = self.0.first().filter(|m| m.baseline && !rows.is_empty());
+        if !match (barrier, expected) {
+            (None, None) => true,
+            (Some(barrier), Some(m)) => {
+                barrier.version == m.version && barrier.checksum == m.checksum
+            }
+            _ => false,
+        } {
+            return Err(Error::InvalidBaseline);
+        }
+        Ok(())
     }
     /// Revalidates decoded persisted state against these definitions before planning.
     pub fn validate_persisted(&self, persisted: &PersistedHistory) -> Result<HistoryState, Error> {
@@ -195,11 +201,7 @@ impl Migrations {
         binding_fingerprint: &str,
     ) -> Result<Vec<Planned>, Error> {
         state.check_binding(binding_fingerprint)?;
-        self.validate_state(
-            state.applied.clone(),
-            state.binding_fingerprint.clone(),
-            state.barrier.clone(),
-        )?;
+        self.validate_history(&state.applied, state.barrier.as_ref())?;
         Ok(self
             .0
             .iter()
@@ -217,11 +219,7 @@ impl Migrations {
         count: usize,
     ) -> Result<Vec<Planned>, Error> {
         state.check_binding(binding_fingerprint)?;
-        self.validate_state(
-            state.applied.clone(),
-            state.binding_fingerprint.clone(),
-            state.barrier.clone(),
-        )?;
+        self.validate_history(&state.applied, state.barrier.as_ref())?;
         if count > state.applied.len() {
             return Err(Error::Baseline);
         }
@@ -235,12 +233,10 @@ impl Migrations {
             return Err(Error::Baseline);
         }
         let mut out = Vec::with_capacity(count);
-        for r in selected.iter().rev() {
-            let m = self
-                .0
-                .iter()
-                .find(|m| m.version == r.version)
-                .ok_or(Error::UnknownApplied)?;
+        for m in self.0[state.applied.len() - count..state.applied.len()]
+            .iter()
+            .rev()
+        {
             out.push(Planned {
                 version: m.version,
                 sql: m.down.clone().ok_or(Error::MissingDown)?,

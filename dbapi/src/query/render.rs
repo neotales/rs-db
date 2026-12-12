@@ -1,5 +1,6 @@
 //! Deterministic SQL + parameter renderer for [`Select`], [`Insert`], [`Update`], and [`Delete`].
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 
@@ -517,7 +518,7 @@ struct RenderCtx<'d> {
     depth: usize,
     literal_mode: bool,
     allow_subquery: bool,
-    merge_table: Option<(TableRef, Vec<Ident>)>,
+    merge_table: Option<(TableRef, HashMap<Ident, usize>)>,
 }
 
 impl<'d> RenderCtx<'d> {
@@ -1021,16 +1022,18 @@ impl<'d> RenderCtx<'d> {
         if insert.columns.is_empty() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
+        let mut columns = HashMap::with_capacity(insert.columns.len());
         for (index, column) in insert.columns.iter().enumerate() {
-            if insert.columns[..index].contains(column) {
+            if columns.insert(column.clone(), index).is_some() {
                 return Err(DbError::new(ErrorKind::InvalidArgument));
             }
         }
-        for (index, column) in conflict.target.iter().enumerate() {
-            let Some(position) = insert.columns.iter().position(|item| item == column) else {
+        let mut targets = HashSet::with_capacity(conflict.target.len());
+        for column in &conflict.target {
+            let Some(&position) = columns.get(column) else {
                 return Err(DbError::new(ErrorKind::InvalidArgument));
             };
-            if conflict.target[..index].contains(column)
+            if !targets.insert(column)
                 || matches!(
                     insert.rows[0][position],
                     Expr::Null | Expr::Param(Value::Null(_))
@@ -1053,11 +1056,9 @@ impl<'d> RenderCtx<'d> {
             if assignments.is_empty() {
                 return Err(DbError::new(ErrorKind::InvalidArgument));
             }
-            for (index, (column, expr)) in assignments.iter().enumerate() {
-                if assignments[..index]
-                    .iter()
-                    .any(|(other, _)| other == column)
-                {
+            let mut assigned = HashSet::with_capacity(assignments.len());
+            for (column, expr) in assignments {
+                if !assigned.insert(column) {
                     return Err(DbError::new(ErrorKind::InvalidArgument));
                 }
                 validate_merge_expression(expr, false)?;
@@ -1087,7 +1088,7 @@ impl<'d> RenderCtx<'d> {
             self.sql.push_str(" = [s].");
             self.write_ident(column)?;
         }
-        self.merge_table = Some((insert.table.clone(), insert.columns.clone()));
+        self.merge_table = Some((insert.table.clone(), columns));
         if let ConflictAction::DoUpdate {
             assignments,
             predicate,
@@ -1347,7 +1348,7 @@ impl<'d> RenderCtx<'d> {
             }
             Expr::Excluded(col) => {
                 if let Some((_, columns)) = &self.merge_table {
-                    if !columns.contains(col) {
+                    if !columns.contains_key(col) {
                         return Err(DbError::new(ErrorKind::InvalidArgument));
                     }
                     self.sql.push_str("[s].");

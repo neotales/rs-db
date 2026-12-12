@@ -1925,6 +1925,49 @@ impl Expr {
         }
     }
 
+    /// Builds `IN` while retaining at most `limit` items. Consumes at most `limit + 1`.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` at the first excess item; the iterator need not be finite.
+    pub fn try_in_list_bounded<I, E>(self, list: I, limit: usize) -> Result<Self, DbError>
+    where
+        I: IntoIterator<Item = E>,
+        E: IntoExpr,
+    {
+        self.try_list_bounded(list, limit, false)
+    }
+
+    /// Builds `NOT IN` with the same retention and consumption bounds as `try_in_list_bounded`.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` at the first excess item.
+    pub fn try_not_in_list_bounded<I, E>(self, list: I, limit: usize) -> Result<Self, DbError>
+    where
+        I: IntoIterator<Item = E>,
+        E: IntoExpr,
+    {
+        self.try_list_bounded(list, limit, true)
+    }
+
+    fn try_list_bounded<I, E>(self, list: I, limit: usize, negated: bool) -> Result<Self, DbError>
+    where
+        I: IntoIterator<Item = E>,
+        E: IntoExpr,
+    {
+        let mut items = Vec::new();
+        for item in list {
+            if items.len() == limit {
+                return Err(DbError::invalid(InvalidArgumentReason::TooManyParameters));
+            }
+            items.push(item.into_expr());
+        }
+        Ok(Self::InList {
+            expr: Box::new(self),
+            list: items,
+            negated,
+        })
+    }
+
     /// `self IN (SELECT ...)` predicate.
     #[must_use]
     pub fn in_subquery(self, select: Select) -> Self {

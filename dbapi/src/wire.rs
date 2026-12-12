@@ -180,10 +180,11 @@ pub fn decode_pg_numeric_binary_bounded(bytes: &[u8], max_chars: usize) -> Resul
     let int_chars = if ndigits == 0 || weight < 0 {
         1usize
     } else {
+        let width = numeric_group_width(u16::from_be_bytes([bytes[8], bytes[9]]))?;
         usize::try_from(weight)
             .map_err(|_| DbError::new(ErrorKind::Decode))?
-            .checked_add(1)
-            .and_then(|groups| groups.checked_mul(4))
+            .checked_mul(4)
+            .and_then(|rest| rest.checked_add(width))
             .ok_or_else(|| DbError::new(ErrorKind::Overflow))?
     };
     let frac_chars = if dscale > 0 {
@@ -240,6 +241,16 @@ pub fn decode_pg_numeric_binary_bounded(bytes: &[u8], max_chars: usize) -> Resul
         return Err(DbError::new(ErrorKind::Overflow));
     }
     Ok(out)
+}
+
+fn numeric_group_width(group: u16) -> Result<usize, DbError> {
+    match group {
+        0..=9 => Ok(1),
+        10..=99 => Ok(2),
+        100..=999 => Ok(3),
+        1000..=9999 => Ok(4),
+        _ => Err(DbError::new(ErrorKind::Decode)),
+    }
 }
 
 fn write_pg_numeric_fraction(

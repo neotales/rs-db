@@ -30,6 +30,9 @@ struct State {
     rollback_calls: AtomicUsize,
     side_effects: AtomicUsize,
     panic_commit: AtomicBool,
+    stall_finish: AtomicBool,
+    stall_rollback: AtomicBool,
+    delay_finish: AtomicBool,
     target: Mutex<Option<Weak<BlockingPool>>>,
 }
 
@@ -76,6 +79,10 @@ impl Session for MockSession {
                 "unknown" => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
                 "cancelled" => Err(DbError::new(ErrorKind::Cancelled)),
                 "timeout" => Err(DbError::new(ErrorKind::Timeout)),
+                "unused" => {
+                    state.side_effects.fetch_add(1, Ordering::SeqCst);
+                    Ok(1)
+                }
                 "panic-write" => {
                     state.side_effects.fetch_add(1, Ordering::SeqCst);
                     panic!("mock write side effect");
@@ -214,6 +221,12 @@ impl Reader for TrackedReader {
         let fail = self.mode == ReaderMode::FailFinish;
         Box::pin(async move {
             state.reader_finishes.fetch_add(1, Ordering::SeqCst);
+            if state.stall_finish.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if state.delay_finish.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             self.inner.finish_async().await?;
             if fail {
                 Err(DbError::new(ErrorKind::Connection))
@@ -243,10 +256,22 @@ impl<'session> Transaction<'session> for MockTransaction {
 
     fn fetch_async<'a>(
         &'a mut self,
-        _: &'a str,
+        sql: &'a str,
         _: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
-        Box::pin(async { Ok(Box::new(BufferedReader::new(Vec::new())) as Box<dyn Reader>) })
+        let state = Arc::clone(&self.state);
+        let mode = if sql == "finish-error" {
+            ReaderMode::FailFinish
+        } else {
+            ReaderMode::Normal
+        };
+        Box::pin(async move {
+            Ok(Box::new(TrackedReader {
+                inner: BufferedReader::new(Vec::new()),
+                state,
+                mode,
+            }) as Box<dyn Reader>)
+        })
     }
 
     fn execute_trusted_script_async<'a>(
@@ -273,6 +298,9 @@ impl<'session> Transaction<'session> for MockTransaction {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             state.rollback_calls.fetch_add(1, Ordering::SeqCst);
+            if state.stall_rollback.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
     }
@@ -291,6 +319,77 @@ fn pool(reentrant_target: bool) -> (Arc<BlockingPool>, Arc<State>) {
 
 fn limit() -> RowLimit {
     RowLimit::new(16, 4096).expect("valid limit")
+}
+
+#[test]
+fn stalled_drop_cleanup_exits_worker_without_reusing_session() {
+    for mode in 0..4 {
+        let (done, watch) = mpsc::channel();
+        thread::spawn(move || {
+            let (pool, state) = pool(false);
+            state
+                .stall_finish
+                .store(mode == 0 || mode == 2, Ordering::SeqCst);
+            state.stall_rollback.store(true, Ordering::SeqCst);
+            let mut session = SyncPool::acquire(pool.as_ref()).unwrap();
+            if mode == 0 {
+                drop(session.fetch("many", QueryOptions::new()).unwrap());
+            } else {
+                let mut tx = session.begin(TxOptions::default()).unwrap();
+                if mode >= 2 {
+                    drop(
+                        tx.fetch(
+                            if mode == 3 { "finish-error" } else { "many" },
+                            QueryOptions::new(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                drop(tx);
+            }
+            assert!(matches!(
+                session
+                    .execute("unused", QueryOptions::new())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Connection | ErrorKind::WriteOutcomeUnknown
+            ));
+            drop(session);
+            assert_eq!(state.session_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(state.side_effects.load(Ordering::SeqCst), 0);
+            done.send(()).unwrap();
+        });
+        watch
+            .recv_timeout(Duration::from_secs(8))
+            .expect("independent cleanup watchdog");
+    }
+}
+
+#[test]
+fn successful_transaction_reader_drain_gives_later_reader_a_fresh_deadline() {
+    let (done, watch) = mpsc::channel();
+    thread::spawn(move || {
+        let (pool, state) = pool(false);
+        state.delay_finish.store(true, Ordering::SeqCst);
+        let mut session = SyncPool::acquire(pool.as_ref()).unwrap();
+        let mut tx = session.begin(TxOptions::default()).unwrap();
+        drop(tx.fetch("many", QueryOptions::new()).unwrap());
+        thread::sleep(Duration::from_millis(5100));
+        drop(tx.fetch("many", QueryOptions::new()).unwrap());
+        assert_eq!(tx.execute("still-live", QueryOptions::new()).unwrap(), 2);
+        drop(tx);
+        assert_eq!(
+            session.execute("still-live", QueryOptions::new()).unwrap(),
+            1
+        );
+        drop(session);
+        assert_eq!(state.reader_finishes.load(Ordering::SeqCst), 2);
+        assert_eq!(state.session_drops.load(Ordering::SeqCst), 1);
+        done.send(()).unwrap();
+    });
+    watch
+        .recv_timeout(Duration::from_secs(8))
+        .expect("independent fresh cleanup deadline watchdog");
 }
 
 fn row(value: i64) -> Row {

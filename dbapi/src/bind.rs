@@ -93,6 +93,11 @@ impl fmt::Debug for CompiledSql {
 /// multi-statement input, missing/unused/out-of-range parameters, or
 /// dialect-unsupported placeholder/type combinations.
 pub fn compile(sql: &str, params: &Params<'_>, dialect: Dialect) -> Result<CompiledSql, DbError> {
+    let count = match params {
+        Params::Positional(values) | Params::Indexed(values) => values.len(),
+        Params::Named(values) => values.len(),
+    };
+    check_slots(dialect, 0, count)?;
     if sql.as_bytes().contains(&0) {
         return Err(invalid());
     }
@@ -101,6 +106,7 @@ pub fn compile(sql: &str, params: &Params<'_>, dialect: Dialect) -> Result<Compi
         bytes: sql.as_bytes(),
         dialect,
         params: *params,
+        raw_values: None,
         out: String::with_capacity(sql.len()),
         parameters: Vec::new(),
         named_indices: BTreeMap::new(),
@@ -126,24 +132,18 @@ pub(crate) fn compile_raw_fragment(
     dialect: Dialect,
     start_index: usize,
 ) -> Result<(String, Vec<Parameter>), DbError> {
+    check_slots(dialect, start_index, values.len())?;
     if sql.is_empty() || sql.as_bytes().contains(&0) {
         return Err(invalid());
-    }
-    let mut owned = Vec::with_capacity(values.len());
-    for value in values {
-        let param = match value {
-            Value::Null(DbType::Untyped) => Parameter::null_untyped(),
-            other => Parameter::new(other.db_type(), other.clone())?,
-        };
-        owned.push(param);
     }
     let mut compiler = Compiler {
         sql,
         bytes: sql.as_bytes(),
         dialect,
-        params: Params::Positional(&owned),
+        params: Params::Positional(&[]),
+        raw_values: Some(values),
         out: String::with_capacity(sql.len() + 4),
-        parameters: Vec::with_capacity(owned.len()),
+        parameters: Vec::with_capacity(values.len()),
         named_indices: BTreeMap::new(),
         used_names: BTreeSet::new(),
         used_indices: BTreeSet::new(),
@@ -167,6 +167,7 @@ pub(crate) fn compile_sql_segments(
         bytes: &[],
         dialect,
         params: Params::Positional(&[]),
+        raw_values: None,
         out: String::new(),
         parameters: Vec::new(),
         named_indices: BTreeMap::new(),
@@ -215,6 +216,19 @@ const fn invalid() -> DbError {
     DbError::new(ErrorKind::InvalidArgument)
 }
 
+fn check_slots(dialect: Dialect, start: usize, count: usize) -> Result<(), DbError> {
+    let total = start
+        .checked_add(count)
+        .ok_or_else(|| DbError::invalid(InvalidArgumentReason::TooManyParameters))?;
+    if dialect
+        .max_parameters()
+        .is_some_and(|max| total > max as usize)
+    {
+        return Err(DbError::invalid(InvalidArgumentReason::TooManyParameters));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum StringEscape {
     Literal,
@@ -234,6 +248,7 @@ struct Compiler<'a> {
     bytes: &'a [u8],
     dialect: Dialect,
     params: Params<'a>,
+    raw_values: Option<&'a [Value]>,
     out: String,
     parameters: Vec<Parameter>,
     named_indices: BTreeMap<String, usize>,
@@ -402,6 +417,14 @@ impl Compiler<'_> {
     fn finish(&mut self) -> Result<(), DbError> {
         if !self.has_code || self.paren_depth.is_some_and(|depth| depth != 0) {
             return Err(invalid());
+        }
+        if self
+            .raw_values
+            .is_some_and(|values| self.next_positional != values.len())
+        {
+            return Err(DbError::invalid(
+                InvalidArgumentReason::RawPlaceholderMismatch,
+            ));
         }
         match self.params {
             Params::Positional(values) if self.next_positional < values.len() => {
@@ -759,8 +782,10 @@ impl Compiler<'_> {
         self.has_code = true;
         self.used_indices.insert(one_based);
         if self.dialect.supports_param_reuse() {
+            check_slots(self.dialect, self.start_index, self.used_indices.len())?;
             push_indexed_placeholder(&mut self.out, self.dialect, one_based, parameter)?;
         } else {
+            check_slots(self.dialect, self.start_index, self.parameters.len() + 1)?;
             self.out.push('?');
             self.parameters.push(parameter.clone());
         }
@@ -778,6 +803,7 @@ impl Compiler<'_> {
             let index = if let Some(&existing) = self.named_indices.get(name) {
                 existing
             } else {
+                check_slots(self.dialect, self.start_index, next_index)?;
                 self.named_indices.insert(name.to_owned(), next_index);
                 next_index
             };
@@ -786,6 +812,7 @@ impl Compiler<'_> {
                 self.parameters.push(parameter.clone());
             }
         } else {
+            check_slots(self.dialect, self.start_index, self.parameters.len() + 1)?;
             self.out.push('?');
             self.parameters.push(parameter.clone());
         }
@@ -796,18 +823,34 @@ impl Compiler<'_> {
     }
 
     fn bind_positional(&mut self) -> Result<(), DbError> {
+        if let Some(values) = self.raw_values {
+            check_slots(self.dialect, self.start_index, self.parameters.len() + 1)?;
+            let value = values
+                .get(self.next_positional)
+                .ok_or_else(|| DbError::invalid(InvalidArgumentReason::RawPlaceholderMismatch))?;
+            let parameter = match value {
+                Value::Null(DbType::Untyped) => Parameter::null_untyped(),
+                other => Parameter::new(other.db_type(), other.clone())?,
+            };
+            self.next_positional += 1;
+            return self.emit_owned_positional_placeholder(parameter);
+        }
         let Params::Positional(values) = self.params else {
             return Err(invalid());
         };
         let parameter = values
             .get(self.next_positional)
-            .ok_or_else(|| DbError::invalid(InvalidArgumentReason::RawPlaceholderMismatch))?
-            .clone();
+            .ok_or_else(|| DbError::invalid(InvalidArgumentReason::RawPlaceholderMismatch))?;
         self.next_positional += 1;
-        self.emit_positional_placeholder(&parameter)
+        self.emit_positional_placeholder(parameter)
     }
 
     fn emit_positional_placeholder(&mut self, parameter: &Parameter) -> Result<(), DbError> {
+        check_slots(self.dialect, self.start_index, self.parameters.len() + 1)?;
+        self.emit_owned_positional_placeholder(parameter.clone())
+    }
+
+    fn emit_owned_positional_placeholder(&mut self, parameter: Parameter) -> Result<(), DbError> {
         self.has_code = true;
         let one_based = self
             .start_index
@@ -819,10 +862,10 @@ impl Compiler<'_> {
                 self.out.push('?');
             }
             Dialect::Postgres | Dialect::Mssql | Dialect::ClickHouse => {
-                push_indexed_placeholder(&mut self.out, self.dialect, one_based, parameter)?;
+                push_indexed_placeholder(&mut self.out, self.dialect, one_based, &parameter)?;
             }
         }
-        self.parameters.push(parameter.clone());
+        self.parameters.push(parameter);
         Ok(())
     }
 

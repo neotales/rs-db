@@ -1912,6 +1912,8 @@ pub enum InvalidArgumentReason {
     EmptyProjection,
     /// Interpolated SQL list parameter (`{...list}`) was empty.
     EmptyListParameter,
+    /// Timeout could not be represented as a monotonic-clock deadline.
+    DeadlineOutOfRange,
 }
 impl DbError {
     /// Creates an error containing only its stable category.

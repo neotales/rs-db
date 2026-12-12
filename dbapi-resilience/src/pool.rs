@@ -138,6 +138,7 @@ impl Pool for ResilientPool {
             // Strip inner dbapi retry flags so the inner pool runs a single attempt per outer loop iteration.
             options.retry = RetrySetting::Off;
             options.retry_runtime = None;
+            let mut options = Some(options);
 
             run_with_resilience(
                 policy,
@@ -146,7 +147,11 @@ impl Pool for ResilientPool {
                 context,
                 allow_retries,
                 || {
-                    let opts = options.clone();
+                    let opts = if allow_retries {
+                        options.as_ref().expect("replayable options").clone()
+                    } else {
+                        options.take().expect("single attempt")
+                    };
                     async move { inner.execute_async(sql, opts).await }
                 },
             )
@@ -177,6 +182,7 @@ impl Pool for ResilientPool {
             let allow_retries = effective_retry.is_some() && is_replay_safe;
             options.retry = RetrySetting::Off;
             options.retry_runtime = None;
+            let mut options = Some(options);
 
             run_with_resilience(
                 policy,
@@ -185,7 +191,11 @@ impl Pool for ResilientPool {
                 context,
                 allow_retries,
                 || {
-                    let opts = options.clone();
+                    let opts = if allow_retries {
+                        options.as_ref().expect("replayable options").clone()
+                    } else {
+                        options.take().expect("single attempt")
+                    };
                     async move { inner.fetch_async(sql, opts).await }
                 },
             )

@@ -202,7 +202,7 @@ impl Compiler {
             return self.compile_clickhouse_create_table(bp);
         }
 
-        let mut definitions = Vec::new();
+        let mut definitions = Vec::with_capacity(bp.columns.len() + bp.commands.len() + 1);
         for col in &bp.columns {
             definitions.push(self.compile_column_def(col, false)?);
         }
@@ -240,16 +240,18 @@ impl Compiler {
             return Err(DbError::new(ErrorKind::Unsupported));
         } else if self.dialect == Dialect::Mssql && opts.if_not_exists {
             let escaped_name = self.ddl_text(&table_sql)?;
-            format!(
-                "if object_id({escaped_name}, N'U') is null create table {table_sql} ({})",
-                definitions.join(", ")
-            )
+            format!("if object_id({escaped_name}, N'U') is null create table {table_sql} (")
         } else {
-            format!(
-                "create {temp_kw}table {if_not_exists_kw}{table_sql} ({})",
-                definitions.join(", ")
-            )
+            format!("create {temp_kw}table {if_not_exists_kw}{table_sql} (")
         };
+        sql.reserve(definitions.iter().map(String::len).sum::<usize>() + definitions.len() * 2);
+        for (index, definition) in definitions.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(definition);
+        }
+        sql.push(')');
 
         self.append_create_table_suffixes(&mut sql, opts)?;
         self.sql(sql);

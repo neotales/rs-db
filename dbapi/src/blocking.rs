@@ -48,6 +48,10 @@
 //! rollback reply loss returns `Connection`. A known provider error is preserved, and a successful
 //! or known-error `finish` ends the reader lifecycle.
 //!
+//! Drop-initiated drain and follow-up rollback share a five-second worker deadline. Expiry
+//! discards the session and exits the worker; explicit commit/rollback keep their provider
+//! semantics. As with other async deadlines, this requires the provider to yield when polled.
+//!
 //! A call in progress cannot be interrupted by dropping its handle from another thread, because
 //! the handle is exclusive and the synchronous call has not returned. Cancellation and deadlines
 //! therefore depend on the caller's `QueryOptions`, the provider, and the asynchronous operation's
@@ -68,6 +72,18 @@ use std::{
 };
 
 const DROP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// One deadline covers reader drain and any follow-up transaction rollback.
+async fn cleanup(
+    deadline: &mut Option<tokio::time::Instant>,
+    future: impl Future<Output = Result<(), DbError>>,
+) -> Result<(), DbError> {
+    let deadline =
+        *deadline.get_or_insert_with(|| tokio::time::Instant::now() + DROP_CLOSE_TIMEOUT);
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
+}
 
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -868,10 +884,10 @@ async fn serve_session(
                             Ok(mut reader) => {
                                 let (reader_commands, mut reader_rx) = unbounded_channel();
                                 if reply.send(Ok(reader_commands)).is_err() {
-                                    let _ = reader.finish_async().await;
+                                    let _ = cleanup(&mut None, reader.finish_async()).await;
                                     return;
                                 }
-                                match serve_reader(reader.as_mut(), &mut reader_rx, &mut shutdown).await {
+                                match serve_reader(reader.as_mut(), &mut reader_rx, &mut shutdown, &mut None).await {
                                     ReaderEnd::Closed => {}
                                     ReaderEnd::Discard | ReaderEnd::Shutdown => return,
                                 }
@@ -890,7 +906,7 @@ async fn serve_session(
                             Ok(transaction) => {
                                 let (transaction_commands, mut transaction_rx) = unbounded_channel();
                                 if reply.send(Ok(transaction_commands)).is_err() {
-                                    let _ = transaction.rollback_async().await;
+                                    let _ = cleanup(&mut None, transaction.rollback_async()).await;
                                     return;
                                 }
                                 match serve_transaction(transaction, &mut transaction_rx, &mut shutdown).await {
@@ -913,19 +929,20 @@ async fn serve_reader(
     reader: &mut dyn AsyncReader,
     commands: &mut UnboundedReceiver<ReaderCommand>,
     shutdown: &mut watch::Receiver<bool>,
+    deadline: &mut Option<tokio::time::Instant>,
 ) -> ReaderEnd {
     loop {
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
                 if shutdown_requested(&changed, shutdown) {
-                    let _ = reader.finish_async().await;
+                    let _ = cleanup(deadline, reader.finish_async()).await;
                     return ReaderEnd::Shutdown;
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else {
-                    return if reader.finish_async().await.is_err() {
+                    return if cleanup(deadline, reader.finish_async()).await.is_err() {
                         ReaderEnd::Discard
                     } else {
                         ReaderEnd::Closed
@@ -935,15 +952,15 @@ async fn serve_reader(
                     ReaderCommand::NextRow(reply) => {
                         let result = reader.next_row_async().await;
                         if reply.send(result).is_err() {
-                            let _ = reader.finish_async().await;
-                            return ReaderEnd::Closed;
+                            let _ = cleanup(deadline, reader.finish_async()).await;
+                            return ReaderEnd::Discard;
                         }
                     }
                     ReaderCommand::HasNextSet(reply) => {
                         let result = reader.has_next_set_async().await;
                         if reply.send(result).is_err() {
-                            let _ = reader.finish_async().await;
-                            return ReaderEnd::Closed;
+                            let _ = cleanup(deadline, reader.finish_async()).await;
+                            return ReaderEnd::Discard;
                         }
                     }
                     ReaderCommand::Finish(reply) => {
@@ -953,7 +970,7 @@ async fn serve_reader(
                         }
                     }
                     ReaderCommand::Close { drain, ack } => {
-                        let discard = drain && reader.finish_async().await.is_err();
+                        let discard = drain && cleanup(deadline, reader.finish_async()).await.is_err();
                         let _ = ack.send(discard);
                         return if discard {
                             ReaderEnd::Discard
@@ -971,6 +988,7 @@ async fn dispatch_tx_command<'session>(
     transaction: &mut (dyn AsyncTransaction<'session> + 'session),
     command: TransactionCommand,
     shutdown: &mut watch::Receiver<bool>,
+    deadline: &mut Option<tokio::time::Instant>,
 ) -> Option<TransactionEnd> {
     match command {
         TransactionCommand::Execute {
@@ -993,10 +1011,10 @@ async fn dispatch_tx_command<'session>(
                 Ok(mut reader) => {
                     let (reader_commands, mut reader_rx) = unbounded_channel();
                     if reply.send(Ok(reader_commands)).is_err() {
-                        let _ = reader.finish_async().await;
+                        let _ = cleanup(deadline, reader.finish_async()).await;
                         ReaderEnd::Discard
                     } else {
-                        serve_reader(reader.as_mut(), &mut reader_rx, shutdown).await
+                        serve_reader(reader.as_mut(), &mut reader_rx, shutdown, deadline).await
                     }
                 }
                 Err(error) => {
@@ -1005,7 +1023,12 @@ async fn dispatch_tx_command<'session>(
                 }
             };
             match end {
-                ReaderEnd::Closed => None,
+                ReaderEnd::Closed => {
+                    // A successful drain ends this cleanup sequence. A later reader gets its
+                    // own budget; only discard/shutdown shares the deadline with rollback.
+                    *deadline = None;
+                    None
+                }
                 ReaderEnd::Shutdown => Some(TransactionEnd::Shutdown),
                 ReaderEnd::Discard => Some(TransactionEnd::Discard),
             }
@@ -1074,7 +1097,7 @@ async fn finish_tx_terminal<'session>(
             ok
         }
         TransactionCommand::Close(ack) => {
-            let result = transaction.rollback_async().await;
+            let result = cleanup(&mut None, transaction.rollback_async()).await;
             let _ = ack.send(());
             result.is_ok()
         }
@@ -1092,18 +1115,19 @@ async fn serve_transaction<'session>(
     commands: &mut UnboundedReceiver<TransactionCommand>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> TransactionEnd {
+    let mut deadline = None;
     loop {
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
                 if shutdown_requested(&changed, shutdown) {
-                    let _ = transaction.rollback_async().await;
+                    let _ = cleanup(&mut deadline, transaction.rollback_async()).await;
                     return TransactionEnd::Shutdown;
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else {
-                    let _ = transaction.rollback_async().await;
+                    let _ = cleanup(&mut deadline, transaction.rollback_async()).await;
                     return TransactionEnd::Shutdown;
                 };
                 match command {
@@ -1113,8 +1137,8 @@ async fn serve_transaction<'session>(
                         return finish_tx_terminal(transaction, cmd).await;
                     }
                     cmd => {
-                        if let Some(end) = dispatch_tx_command(transaction.as_mut(), cmd, shutdown).await {
-                            let _ = transaction.rollback_async().await;
+                        if let Some(end) = dispatch_tx_command(transaction.as_mut(), cmd, shutdown, &mut deadline).await {
+                            let _ = cleanup(&mut deadline, transaction.rollback_async()).await;
                             return end;
                         }
                     }

@@ -195,11 +195,12 @@ impl<'a, M: Model> Create<'a, M> {
     /// not necessarily committed; no automatic retries or rollback.
     pub async fn execute(mut self) -> Result<u64, ModelError> {
         let query = self.prepare()?;
-        query.render(self.executor.dialect().ok_or_else(unsupported)?)?;
+        let built = query.render(self.executor.dialect().ok_or_else(unsupported)?)?;
         if !self.quiet {
             M::creating(&self.values)?;
         }
-        let count = self.executor.execute_query_async(&query).await?;
+        let (sql, options) = built.into_sql_and_options();
+        let count = self.executor.execute_async(&sql, options).await?;
         if count > 0 && !self.quiet {
             M::created(&self.values).map_err(ModelError::AfterHook)?;
         }
@@ -218,13 +219,14 @@ impl<'a, M: Model> Create<'a, M> {
         if !dialect.supports_returning() {
             return Err(unsupported());
         }
-        query.render(dialect)?;
+        let built = query.render(dialect)?;
         if !self.quiet {
             M::creating(&self.values)?;
         }
+        let (sql, options) = built.into_sql_and_options();
         let row = self
             .executor
-            .fetch_one_query_async(&query, RowLimit::ONE)
+            .fetch_one_async(&sql, options.limit(RowLimit::ONE))
             .await?;
         if !self.quiet {
             M::created(&self.values).map_err(ModelError::AfterHook)?;
@@ -285,11 +287,12 @@ impl<'a, M: Model> Update<'a, M> {
         let query = crate::query::Update::table(table::<M>()?)
             .set_all(assignments)
             .where_expr(self.query.predicate(Some(&self.key))?);
-        query.render(self.query.executor.dialect().ok_or_else(unsupported)?)?;
+        let built = query.render(self.query.executor.dialect().ok_or_else(unsupported)?)?;
         if !self.query.quiet {
             M::updating(&self.key, &self.values)?;
         }
-        let count = self.query.executor.execute_query_async(&query).await?;
+        let (sql, options) = built.into_sql_and_options();
+        let count = self.query.executor.execute_async(&sql, options).await?;
         if count > 0 && !self.query.quiet {
             M::updated(&self.key, &self.values).map_err(ModelError::AfterHook)?;
         }

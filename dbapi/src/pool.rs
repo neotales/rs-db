@@ -11,7 +11,7 @@ use std::{
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::{DbError, DbFuture, ErrorKind};
+use crate::{DbError, DbFuture, ErrorKind, InvalidArgumentReason};
 
 const MAX_POOL_CONNECTIONS: usize = 1_024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -98,6 +98,9 @@ impl PoolConfig {
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`] if capacity or any duration is zero or out of range.
     pub fn validate(&self) -> Result<(), DbError> {
+        if Instant::now().checked_add(self.connect_timeout).is_none() {
+            return Err(DbError::invalid(InvalidArgumentReason::DeadlineOutOfRange));
+        }
         if self.max_connections == 0
             || self.max_connections > MAX_POOL_CONNECTIONS
             || self.max_connections > Semaphore::MAX_PERMITS
@@ -109,6 +112,30 @@ impl PoolConfig {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    // Exact platform bounds check.
+    #[tokio::test]
+    async fn connect_timeout_overflow_is_invalid_not_a_panic() {
+        assert!(
+            PoolConfig::new(1)
+                .connect_timeout(Duration::from_secs(1))
+                .validate()
+                .is_ok()
+        );
+        assert_eq!(
+            PoolConfig::new(1)
+                .connect_timeout(Duration::MAX)
+                .validate()
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
     }
 }
 
@@ -388,7 +415,9 @@ impl<M: ConnectionManager> AsyncPool<M> {
     /// Returns [`ErrorKind::Connection`] if the pool is closed or dialing fails, or
     /// [`ErrorKind::Timeout`] if the acquire deadline expires.
     pub async fn acquire(&self) -> Result<Lease<M>, DbError> {
-        let deadline = Instant::now() + self.shared.config.connect_timeout;
+        let deadline = Instant::now()
+            .checked_add(self.shared.config.connect_timeout)
+            .ok_or_else(|| DbError::invalid(InvalidArgumentReason::DeadlineOutOfRange))?;
         if self.shared.is_closed() {
             return Err(DbError::new(ErrorKind::Connection));
         }
@@ -698,6 +727,30 @@ mod tests {
                 })
             })
         }
+    }
+
+    // Exercise acquisition's defensive check independently of constructor validation.
+    #[tokio::test]
+    async fn acquire_rejects_unrepresentable_deadline_without_dialing() {
+        assert_eq!(
+            AsyncPool::new(
+                FakeManager::new(),
+                PoolConfig::new(1).connect_timeout(Duration::MAX)
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut pool = AsyncPool::new(FakeManager::new(), PoolConfig::new(1)).unwrap();
+        Arc::get_mut(&mut pool.shared)
+            .unwrap()
+            .config
+            .connect_timeout = Duration::MAX;
+        assert_eq!(
+            pool.acquire().await.unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(pool.manager().next_id.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

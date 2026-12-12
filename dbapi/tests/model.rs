@@ -13,6 +13,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     future::Future,
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -154,9 +155,12 @@ struct Counting {
     target: Option<Dialect>,
     failure: bool,
     batches: VecDeque<Vec<Row>>,
+    dialect_reads: AtomicUsize,
+    trace_dispatch: bool,
 }
 impl Executor for Counting {
     fn dialect(&self) -> Option<Dialect> {
+        self.dialect_reads.fetch_add(1, Ordering::SeqCst);
         if self.unknown {
             None
         } else {
@@ -165,6 +169,9 @@ impl Executor for Counting {
     }
     fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
         self.sql.push(sql.to_owned());
+        if self.trace_dispatch {
+            hook("dispatch").unwrap();
+        }
         Box::pin(async {
             if self.failure {
                 Err(DbError::new(ErrorKind::Server))
@@ -194,7 +201,14 @@ impl Executor for Counting {
         self.sql.push(sql.to_owned());
         Box::pin(async { Ok(self.rows.first().cloned()) })
     }
-    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, Row> {
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        if self.trace_dispatch {
+            assert_eq!(
+                options.limit,
+                neotales_dbapi::LimitSetting::Set(neotales_dbapi::RowLimit::ONE)
+            );
+            hook("dispatch").unwrap();
+        }
         self.sql.push(sql.to_owned());
         Box::pin(async {
             self.rows
@@ -654,4 +668,235 @@ fn pivot_loads_unique_edges_and_related_ids_in_separate_chunks() {
     .unwrap();
     assert!(loaded.is_empty());
     assert!(exec.sql.is_empty());
+}
+
+#[test]
+fn has_one_duplicate_in_first_chunk_prevents_second_dispatch() {
+    let parents = (0..501)
+        .map(|id| Record {
+            id,
+            name: String::new(),
+            deleted: None,
+        })
+        .collect::<Vec<_>>();
+    let mut exec = Counting {
+        batches: [vec![row(0), row(0)], vec![row(500)]].into(),
+        ..Counting::default()
+    };
+    assert!(
+        matches!(run(load_has_one(&mut exec, &parents, HasOne::<Record, Record>::new("id"))),
+        Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows)
+    );
+    assert_eq!(exec.sql.len(), 1);
+    assert_eq!(exec.batches.len(), 1);
+}
+
+#[test]
+fn cumulative_relation_budgets_and_overlapping_pivot_chunks() {
+    use neotales_dbapi::model::{RelationBudget, load_belongs_to_many_with_budget};
+    let parents = (0..501)
+        .map(|id| Record {
+            id,
+            name: String::new(),
+            deleted: None,
+        })
+        .collect::<Vec<_>>();
+    let edge = |parent| {
+        Row::new(vec![
+            ("parent".into(), Value::I64(parent)),
+            ("related".into(), Value::I64(42)),
+        ])
+        .unwrap()
+    };
+    let budget = RelationBudget {
+        max_edges: 2,
+        max_related: 1,
+        max_output_items: 2,
+    };
+    // A shared large record is copied only for unique output edges.
+    let large = Row::new(vec![
+        ("id".into(), Value::I64(42)),
+        ("name".into(), Value::Text("x".repeat(65_536))),
+        ("deleted".into(), Value::Null(neotales_dbapi::DbType::Text)),
+    ])
+    .unwrap();
+    for output_limit in [1, 2] {
+        let mut exec = Counting {
+            batches: [
+                vec![edge(0), edge(0)],
+                vec![edge(0), edge(500)],
+                vec![large.clone()],
+            ]
+            .into(),
+            ..Counting::default()
+        };
+        let result = run(load_belongs_to_many_with_budget(
+            &mut exec,
+            &parents,
+            BelongsToMany::<Record, Record>::new("edges", "parent", "related"),
+            RelationBudget {
+                max_output_items: output_limit,
+                ..budget
+            },
+        ));
+        if output_limit == 1 {
+            assert!(matches!(result, Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows));
+        } else {
+            let loaded = result.unwrap();
+            assert_eq!(loaded.len(), 2);
+            assert_eq!(loaded[&0].len(), 1);
+            assert_eq!(loaded[&500][0].name.len(), 65_536);
+        }
+        assert_eq!(exec.params, [500, 1, 1]);
+    }
+    for budget in [
+        RelationBudget {
+            max_edges: 1,
+            ..RelationBudget::default()
+        },
+        RelationBudget {
+            max_related: 0,
+            ..RelationBudget::default()
+        },
+    ] {
+        let mut exec = Counting {
+            batches: [vec![edge(0), edge(1)]].into(),
+            ..Counting::default()
+        };
+        assert!(
+            matches!(run(load_belongs_to_many_with_budget(&mut exec, &parents,
+            BelongsToMany::<Record, Record>::new("edges", "parent", "related"), budget)),
+            Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows)
+        );
+        assert_eq!(exec.sql.len(), 1);
+    }
+}
+
+#[test]
+fn simple_relation_budgets_are_cumulative_across_chunks() {
+    use neotales_dbapi::model::{
+        RelationBudget, load_belongs_to_with_budget, load_has_many_with_budget,
+        load_has_one_with_budget,
+    };
+    let parents = (0..501)
+        .map(|id| Record {
+            id,
+            name: String::new(),
+            deleted: None,
+        })
+        .collect::<Vec<_>>();
+    for budget in [
+        RelationBudget {
+            max_edges: 1,
+            ..RelationBudget::default()
+        },
+        RelationBudget {
+            max_related: 1,
+            ..RelationBudget::default()
+        },
+        RelationBudget {
+            max_output_items: 1,
+            ..RelationBudget::default()
+        },
+    ] {
+        for loader in 0..3 {
+            let mut exec = Counting {
+                batches: [vec![row(0)], vec![row(500)]].into(),
+                ..Counting::default()
+            };
+            let result = match loader {
+                0 => run(load_belongs_to_with_budget(
+                    &mut exec,
+                    &parents,
+                    BelongsTo::<Record, Record> {
+                        foreign_key: |r| Some(r.id),
+                    },
+                    budget,
+                ))
+                .map(|_| ()),
+                1 => run(load_has_one_with_budget(
+                    &mut exec,
+                    &parents,
+                    HasOne::<Record, Record>::new("id"),
+                    budget,
+                ))
+                .map(|_| ()),
+                _ => run(load_has_many_with_budget(
+                    &mut exec,
+                    &parents,
+                    HasMany::<Record, Record>::new("id"),
+                    budget,
+                ))
+                .map(|_| ()),
+            };
+            assert!(matches!(result, Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows));
+        }
+    }
+}
+
+#[test]
+fn model_writes_render_once_before_hooks_and_dispatch_once() {
+    struct InvalidRender;
+    impl Scope<Record> for InvalidRender {
+        fn predicate(&self) -> Expr {
+            Expr::raw("?", vec![])
+        }
+    }
+    for operation in 0..6 {
+        reset();
+        let mut exec = Counting {
+            count: 1,
+            trace_dispatch: true,
+            rows: vec![row(1)],
+            ..Counting::default()
+        };
+        match operation {
+            0 => {
+                run(Record::create(&mut exec).set(NAME, "x").execute()).unwrap();
+            }
+            1 => {
+                run(Record::create(&mut exec).set(NAME, "x").returning()).unwrap();
+            }
+            2 => {
+                run(Record::query(&mut exec).update(1).set(NAME, "x").execute()).unwrap();
+            }
+            3 => {
+                run(Record::query(&mut exec).delete(1)).unwrap();
+            }
+            4 => {
+                run(Record::query(&mut exec).restore(1)).unwrap();
+            }
+            _ => {
+                run(Record::query(&mut exec).force_delete(1)).unwrap();
+            }
+        }
+        let expected = match operation {
+            0 | 1 => ["creating", "dispatch", "created"],
+            2 | 4 => ["updating", "dispatch", "updated"],
+            _ => ["deleting", "dispatch", "deleted"],
+        };
+        assert_eq!(events(), expected);
+        assert_eq!(exec.dialect_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.sql.len(), 1);
+    }
+    reset();
+    let mut exec = Counting::default();
+    assert!(
+        run(Record::query(&mut exec)
+            .scope(InvalidRender)
+            .update(1)
+            .set(NAME, "x")
+            .execute())
+        .is_err()
+    );
+    assert_eq!(exec.dialect_reads.load(Ordering::SeqCst), 1);
+    assert!(events().is_empty());
+    assert!(exec.sql.is_empty());
+    reset();
+    FAIL.with(|f| *f.borrow_mut() = Some("creating"));
+    assert!(run(Record::create(&mut exec).set(NAME, "x").execute()).is_err());
+    assert_eq!(events(), ["creating"]);
+    assert_eq!(exec.dialect_reads.load(Ordering::SeqCst), 2);
+    assert!(exec.sql.is_empty());
+    reset();
 }

@@ -85,6 +85,65 @@ impl Reader for EmptyReader {
     }
 }
 
+struct CaptureOptions(Arc<Mutex<Vec<usize>>>);
+impl CaptureOptions {
+    fn capture(&self, options: &QueryOptions) {
+        if let neotales_dbapi::Value::Text(text) = options.parameters[0].value() {
+            self.0.lock().unwrap().push(text.as_ptr() as usize);
+        }
+    }
+}
+impl Pool for CaptureOptions {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
+        Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+    }
+    fn execute_async<'a>(&'a self, _: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        self.capture(&options);
+        Box::pin(async { Ok(1) })
+    }
+    fn fetch_async<'a>(
+        &'a self,
+        _: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.capture(&options);
+        Box::pin(async { Ok(Box::new(EmptyReader) as Box<dyn Reader>) })
+    }
+}
+
+#[tokio::test]
+async fn single_attempt_moves_large_payload_while_retry_paths_keep_replayable_copy() {
+    for retry in [false, true] {
+        for fetch in [false, true] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let policy =
+                DbResiliencePolicy::new(RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap());
+            let pool = ResilientPool::new(CaptureOptions(captured.clone()), policy);
+            let mut options = QueryOptions::new()
+                .bind_text("x".repeat(1_048_576))
+                .replay_safe();
+            if !retry {
+                options.retry = neotales_dbapi::RetrySetting::Off;
+            }
+            let neotales_dbapi::Value::Text(text) = options.parameters[0].value() else {
+                panic!("text")
+            };
+            let original = text.as_ptr() as usize;
+            if fetch {
+                pool.fetch_async("SELECT ?", options).await.unwrap();
+            } else {
+                pool.execute_async("SELECT ?", options).await.unwrap();
+            }
+            let pointers = captured.lock().unwrap();
+            assert_eq!(pointers.len(), 1);
+            assert_eq!(pointers[0] == original, !retry);
+        }
+    }
+}
+
 struct MockSession {
     state: Arc<Mutex<ScriptedState>>,
     driver: &'static str,
@@ -436,6 +495,44 @@ async fn commit_outcome_unknown_is_never_retried_and_trips_breaker() {
         state.lock().unwrap().commit_calls.load(Ordering::Relaxed),
         1
     );
+}
+
+#[tokio::test]
+async fn polling_expired_state_never_suppresses_half_open_event() {
+    for polls in 0..=3 {
+        let clock = Arc::new(ManualClock::new());
+        let breaker =
+            DbCircuitBreaker::with_clock(1, Duration::from_secs(10), clock.clone()).unwrap();
+        let (guard, _) = breaker.admit().unwrap();
+        let _ = breaker.record_failure(guard, true);
+        clock.advance(Duration::from_secs(10));
+        for _ in 0..polls {
+            assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer = events.clone();
+        let policy =
+            DbResiliencePolicy::new(RetryPolicy::new(1, Delay::Fixed(Duration::ZERO)).unwrap())
+                .breaker(breaker)
+                .on_event(Arc::new(move |event| observer.lock().unwrap().push(event)));
+        let (mock, _) = MockPool::new("sqlite", Some(Dialect::Sqlite));
+        let pool = ResilientPool::new(mock, policy);
+        pool.execute_async("SELECT 1", QueryOptions::new())
+            .await
+            .unwrap();
+        pool.execute_async("SELECT 1", QueryOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, ResilienceEvent::BreakerHalfOpen))
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

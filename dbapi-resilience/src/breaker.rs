@@ -30,6 +30,7 @@ struct Inner {
     consecutive: u32,
     opened_at: Option<Instant>,
     probe_in_flight: bool,
+    generation: u64,
 }
 
 impl Inner {
@@ -39,6 +40,7 @@ impl Inner {
             consecutive: 0,
             opened_at: None,
             probe_in_flight: false,
+            generation: 0,
         }
     }
 }
@@ -101,11 +103,11 @@ impl DbCircuitBreaker {
         })
     }
 
-    /// Returns the observable circuit breaker state, promoting expired `Open` into `HalfOpen` when read.
+    /// Returns the effective state without consuming the next probe's transition event.
     #[must_use]
     pub fn state(&self) -> BreakerState {
         let now = self.clock.now();
-        let mut inner = lock(&self.inner);
+        let inner = lock(&self.inner);
         match inner.phase {
             Phase::Closed => BreakerState::Closed,
             Phase::Open => {
@@ -113,7 +115,6 @@ impl DbCircuitBreaker {
                     .opened_at
                     .is_some_and(|opened| now.saturating_duration_since(opened) >= self.break_for)
                 {
-                    inner.phase = Phase::HalfOpen;
                     BreakerState::HalfOpen
                 } else {
                     BreakerState::Open
@@ -131,7 +132,7 @@ impl DbCircuitBreaker {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         match inner.phase {
-            Phase::Closed => Some((self.guard(false), None)),
+            Phase::Closed => Some((self.guard(false, inner.generation), None)),
             Phase::Open => {
                 let elapsed = inner
                     .opened_at
@@ -139,7 +140,10 @@ impl DbCircuitBreaker {
                 if elapsed && !inner.probe_in_flight {
                     inner.phase = Phase::HalfOpen;
                     inner.probe_in_flight = true;
-                    Some((self.guard(true), Some(BreakerTransition::HalfOpen)))
+                    Some((
+                        self.guard(true, inner.generation),
+                        Some(BreakerTransition::HalfOpen),
+                    ))
                 } else {
                     None
                 }
@@ -149,7 +153,7 @@ impl DbCircuitBreaker {
                     None
                 } else {
                     inner.probe_in_flight = true;
-                    Some((self.guard(true), None))
+                    Some((self.guard(true, inner.generation), None))
                 }
             }
         }
@@ -158,8 +162,17 @@ impl DbCircuitBreaker {
     /// Records a successful call, closing the breaker and resetting consecutive failure counts.
     #[must_use]
     pub fn record_success(&self, mut guard: BreakerGuard) -> Option<BreakerTransition> {
+        if !Arc::ptr_eq(&self.inner, &guard.inner) {
+            return None;
+        }
         guard.settled = true;
         let mut inner = lock(&self.inner);
+        if guard.generation != inner.generation {
+            return None;
+        }
+        if inner.phase != Phase::Closed && !(guard.probe && inner.probe_in_flight) {
+            return None;
+        }
         if guard.probe {
             inner.probe_in_flight = false;
         }
@@ -182,8 +195,14 @@ impl DbCircuitBreaker {
         mut guard: BreakerGuard,
         trips_breaker: bool,
     ) -> Option<BreakerTransition> {
+        if !Arc::ptr_eq(&self.inner, &guard.inner) {
+            return None;
+        }
         guard.settled = true;
         let mut inner = lock(&self.inner);
+        if guard.generation != inner.generation {
+            return None;
+        }
         if guard.probe {
             inner.probe_in_flight = false;
         }
@@ -194,6 +213,7 @@ impl DbCircuitBreaker {
         if guard.probe || inner.consecutive >= self.threshold {
             let transitioned = inner.phase != Phase::Open;
             inner.phase = Phase::Open;
+            inner.generation = inner.generation.wrapping_add(1);
             inner.opened_at = Some(self.clock.now());
             inner.consecutive = 0;
             if transitioned {
@@ -205,17 +225,24 @@ impl DbCircuitBreaker {
 
     /// Records caller cancellation without counting it as a failure.
     pub fn record_cancelled(&self, mut guard: BreakerGuard) {
+        if !Arc::ptr_eq(&self.inner, &guard.inner) {
+            return;
+        }
         guard.settled = true;
         if guard.probe {
-            lock(&self.inner).probe_in_flight = false;
+            let mut inner = lock(&self.inner);
+            if guard.generation == inner.generation {
+                inner.probe_in_flight = false;
+            }
         }
     }
 
-    fn guard(&self, probe: bool) -> BreakerGuard {
+    fn guard(&self, probe: bool, generation: u64) -> BreakerGuard {
         BreakerGuard {
             inner: Arc::clone(&self.inner),
             probe,
             settled: false,
+            generation,
         }
     }
 }
@@ -226,12 +253,88 @@ pub struct BreakerGuard {
     inner: Arc<Mutex<Inner>>,
     probe: bool,
     settled: bool,
+    generation: u64,
 }
 
 impl Drop for BreakerGuard {
     fn drop(&mut self) {
         if self.probe && !self.settled {
-            lock(&self.inner).probe_in_flight = false;
+            let mut inner = lock(&self.inner);
+            if self.generation == inner.generation {
+                inner.probe_in_flight = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ManualClock;
+
+    // Private state-machine interval accounting must not depend on late completion order.
+    #[test]
+    fn stale_failure_does_not_extend_open_interval_or_change_new_counters() {
+        let clock = Arc::new(ManualClock::new());
+        let breaker =
+            DbCircuitBreaker::with_clock(1, Duration::from_secs(10), clock.clone()).unwrap();
+        let (first, _) = breaker.admit().unwrap();
+        let (old, _) = breaker.admit().unwrap();
+        let _ = breaker.record_failure(first, true);
+        clock.advance(Duration::from_secs(9));
+        assert_eq!(breaker.record_failure(old, true), None);
+        clock.advance(Duration::from_secs(1));
+        let (probe, transition) = breaker.admit().unwrap();
+        assert_eq!(transition, Some(BreakerTransition::HalfOpen));
+        assert_eq!(
+            breaker.record_failure(probe, true),
+            Some(BreakerTransition::Opened)
+        );
+        assert!(breaker.admit().is_none());
+        clock.advance(Duration::from_secs(10));
+        let (probe, _) = breaker.admit().unwrap();
+        assert_eq!(
+            breaker.record_success(probe),
+            Some(BreakerTransition::Closed)
+        );
+    }
+
+    // Admission settlement is private state-machine logic; use a deterministic clock.
+    #[test]
+    fn stale_settlements_and_state_polling_preserve_probe() {
+        for polls in 0..=3 {
+            for stale_success in [false, true] {
+                let clock = Arc::new(ManualClock::new());
+                let breaker =
+                    DbCircuitBreaker::with_clock(1, Duration::from_secs(1), clock.clone()).unwrap();
+                let (first, _) = breaker.admit().unwrap();
+                let (old, _) = breaker.admit().unwrap();
+                let (older, _) = breaker.admit().unwrap();
+                assert_eq!(
+                    breaker.record_failure(first, true),
+                    Some(BreakerTransition::Opened)
+                );
+                assert_eq!(breaker.record_success(old), None);
+                assert_eq!(breaker.state(), BreakerState::Open);
+                clock.advance(Duration::from_secs(1));
+                for _ in 0..polls {
+                    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+                }
+                let (probe, transition) = breaker.admit().unwrap();
+                assert_eq!(transition, Some(BreakerTransition::HalfOpen));
+                if stale_success {
+                    assert_eq!(breaker.record_success(older), None);
+                } else {
+                    assert_eq!(breaker.record_failure(older, true), None);
+                }
+                assert!(breaker.admit().is_none());
+                assert_eq!(breaker.state(), BreakerState::HalfOpen);
+                assert_eq!(
+                    breaker.record_success(probe),
+                    Some(BreakerTransition::Closed)
+                );
+                assert_eq!(breaker.state(), BreakerState::Closed);
+            }
         }
     }
 }
