@@ -223,14 +223,14 @@ impl<'a, M: Model> Create<'a, M> {
             return Err(unsupported());
         }
         let built = query.render(dialect)?;
-        if !self.quiet {
-            M::creating(&self.values)?;
-        }
-        let (sql, options) = built.into_sql_and_options();
         let limit = self.executor.fetch_defaults().intersect(RowLimit::ONE);
         if limit.rows() < 2 {
             return Err(invalid());
         }
+        if !self.quiet {
+            M::creating(&self.values)?;
+        }
+        let (sql, options) = built.into_sql_and_options();
         let row = self
             .executor
             .fetch_one_async(&sql, options.limit(limit))

@@ -314,6 +314,7 @@ fn strict_probe_budget_is_not_widened_and_defaults_flow_into_loaders() {
     use neotales_dbapi::RowLimit;
     fn assert_send<T: Send>(_: T) {}
 
+    reset();
     let cap = RowLimit::new(1, 48).unwrap().with_max_columns(1).unwrap();
     let mut exec = Counting {
         cap: Some(cap),
@@ -327,6 +328,10 @@ fn strict_probe_budget_is_not_widened_and_defaults_flow_into_loaders() {
     let calls = exec.sql.len();
     assert!(run(Record::query(&mut exec).count()).is_err());
     assert!(run(DefaultsOnly::create(&mut exec).returning()).is_err());
+    assert!(
+        events().is_empty(),
+        "invalid probe budgets must fail before hooks"
+    );
     assert_eq!(exec.sql.len(), calls);
     let parents = [Record {
         id: 1,
@@ -342,6 +347,72 @@ fn strict_probe_budget_is_not_widened_and_defaults_flow_into_loaders() {
     assert_eq!(*exec.limits.last().unwrap(), cap);
     let exec: &mut dyn Executor = &mut exec;
     assert_send(exec.model::<Record>().filter(ID.eq(1_i64)).all());
+}
+
+struct NoCheckoutPool;
+impl neotales_dbapi::Pool for NoCheckoutPool {
+    fn capabilities(&self) -> neotales_dbapi::Capabilities {
+        neotales_dbapi::Capabilities::default()
+    }
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
+    }
+    fn acquire_async(&self) -> DbFuture<'_, Box<dyn neotales_dbapi::Session>> {
+        panic!("model pool calls must preserve pool dispatch, not acquire a session");
+    }
+    fn execute_async<'a>(&'a self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+        Box::pin(async { Ok(1) })
+    }
+    fn fetch_async<'a>(
+        &'a self,
+        sql: &'a str,
+        _: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn neotales_dbapi::Reader + 'a>> {
+        let row = if sql.starts_with("SELECT COUNT(*)") {
+            Row::new(vec![("n".into(), Value::I64(1))]).unwrap()
+        } else {
+            row(1)
+        };
+        Box::pin(async move {
+            Ok(Box::new(neotales_dbapi::BufferedReader::new(vec![row]))
+                as Box<dyn neotales_dbapi::Reader>)
+        })
+    }
+}
+
+#[test]
+fn pool_model_entries_preserve_pool_dispatch_without_any_session_checkout() {
+    use neotales_dbapi::Pool;
+    reset();
+    // A policy wrapper may acquire internally; model entry must call the pool itself.
+    let pool: &dyn Pool = &NoCheckoutPool;
+    assert_eq!(run(pool.model::<Record>().all()).unwrap().len(), 1);
+    assert!(run(pool.model::<Record>().exists()).unwrap());
+    assert_eq!(run(pool.model::<Record>().count()).unwrap(), 1);
+    assert_eq!(run(pool.model::<Record>().first_or_fail()).unwrap().id, 1);
+    assert_eq!(run(pool.model::<Record>().find_or_fail(1)).unwrap().id, 1);
+    assert_eq!(
+        run(pool.model::<Record>().create().set(NAME, "Ada").execute()).unwrap(),
+        1
+    );
+    assert_eq!(
+        run(pool.model::<Record>().create().set(NAME, "Ada").returning())
+            .unwrap()
+            .id,
+        1
+    );
+    assert_eq!(
+        run(pool
+            .model::<Record>()
+            .update(1)
+            .set(NAME, "Grace")
+            .execute())
+        .unwrap(),
+        1
+    );
+    assert_eq!(run(pool.model::<Record>().delete(1)).unwrap(), 1);
+    assert_eq!(run(pool.model::<Record>().restore(1)).unwrap(), 1);
+    assert_eq!(run(pool.model::<Record>().force_delete(1)).unwrap(), 1);
 }
 
 #[test]

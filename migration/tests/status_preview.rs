@@ -69,7 +69,7 @@ fn status_absent_partial_current_and_drift() {
         suite.status(Some(&changed), "binding"),
         Err(Error::HistoryDrift)
     ));
-    let debug = format!("{suite:?} {:?} {status:?}", status.dry_run_up());
+    let debug = format!("{suite:?} {:?} {status:?}", empty.dry_run_up().unwrap());
     assert!(!debug.contains("PRIVATE"));
     assert!(debug.contains("[redacted sql]"));
     assert_eq!(suite.as_slice()[0].up_sql(), "PRIVATE UP SQL");

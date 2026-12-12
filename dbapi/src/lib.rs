@@ -4196,7 +4196,8 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
     /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
-    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    /// creation or cleanup fails, the outer transaction is poisoned so subsequent operations fail closed.
+    /// Callback errors are preserved; use `try_savepoint` to inspect secondary cleanup failures.
     fn with_savepoint<F, T>(
         &mut self,
         name: &str,
@@ -4284,10 +4285,11 @@ impl<'session> dyn Transaction<'session> + 'session {
     /// Runs `work` inside a named savepoint, releasing on `Ok` or rolling back to `name` on `Err`.
     ///
     /// If `work` is dropped mid-flight (for example due to cancellation or panic) or savepoint
-    /// rollback fails, the outer transaction is poisoned so subsequent operations fail closed.
+    /// creation or cleanup fails, the outer transaction is poisoned so subsequent operations fail closed.
+    /// Callback errors are preserved; use `try_savepoint` to inspect cleanup failures.
     ///
     /// # Errors
-    /// Returns any error from savepoint creation, `work`, rollback, or release.
+    /// Returns creation or release failures, or the original callback failure even if cleanup failed.
     pub async fn with_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, DbError>
     where
         F: for<'tx> AsyncFnOnce(
