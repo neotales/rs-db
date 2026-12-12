@@ -310,6 +310,7 @@ name = "neotales-dbapi"
 version = "0.0.0-alpha.5"
 dependencies = [
  "futures-core",
+ "neotales-dbapi-macros",
  "neotales-resilience",
 ]
 
@@ -320,6 +321,15 @@ dependencies = [
  "futures-core",
  "neotales-dbapi",
  "worker",
+]
+
+[[package]]
+name = "neotales-dbapi-macros"
+version = "0.0.0-alpha.5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

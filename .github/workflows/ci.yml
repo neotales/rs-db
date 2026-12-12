@@ -31,6 +31,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   check:
@@ -131,27 +132,6 @@ jobs:
           vjs eng/check-d1-wasm-blocking.vts
           eng/test-dbapi-d1.sh
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22.17.1
-
-      - name: Local D1 binding diagnostic (network namespace)
-        # Downloads happen here, before run.sh isolates the Worker and Node from
-        # the network. GitHub-hosted runners deny the unprivileged user-namespace
-        # mapping that run.sh needs, so the lane reports a warning and stops
-        # there instead of pretending it ran. The host and wasm D1 tests above
-        # still run; this fixture-free thread is the only blocked one.
-        run: |
-          cargo fetch --locked --manifest-path dbapi-d1/emulator/worker/Cargo.toml
-          cd dbapi-d1/emulator
-          npm ci --ignore-scripts --no-audit --no-fund
-          if ! unshare -Urn true >/dev/null 2>&1; then
-            echo "::warning::unprivileged user namespaces are unavailable on this runner; the local D1 binding diagnostic is blocked, not passed"
-            exit 0
-          fi
-          mkdir -p "$RUNNER_TEMP/d1-tmp" "$RUNNER_TEMP/d1-target"
-          TMPDIR="$RUNNER_TEMP/d1-tmp" CARGO_TARGET_DIR="$RUNNER_TEMP/d1-target" ./run.sh
-
       - name: Doc tests
         run: eng/test-doctests.sh all
 
@@ -177,6 +157,28 @@ jobs:
             -p neotales-migration-mssql -p neotales-migration-clickhouse \
             --no-deps
           cargo doc -p neotales-dbapi --all-features --no-deps
+
+  d1-binding:
+    name: D1 real local binding (network none)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: d1-binding
+      - name: Prepare pinned toolchain and isolated runtime
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          mkdir -p "$RUNNER_TEMP/d1-tmp" "$RUNNER_TEMP/d1-target"
+          TMPDIR="$RUNNER_TEMP/d1-tmp" cargo install --locked --version 0.2.130 wasm-bindgen-cli
+          docker pull "$(cat dbapi-d1/emulator/node-image.txt)"
+      - name: Exercise real D1 binding with no external network
+        run: |
+          TMPDIR="$RUNNER_TEMP/d1-tmp" CARGO_TARGET_DIR="$RUNNER_TEMP/d1-target" \
+            D1_ISOLATION_MODE=docker dbapi-d1/emulator/run.sh
 
   msrv:
     name: msrv
@@ -340,7 +342,9 @@ jobs:
       - name: Fetch exact sqld image
         run: docker pull ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
       - name: Live pinned sqld
-        run: dbapi-libsql/tests/live.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/sqld"
+          TMPDIR="$RUNNER_TEMP/sqld" dbapi-libsql/tests/live.sh
 
   conformance:
     name: quiet fork conformance (default features)
@@ -380,7 +384,9 @@ jobs:
       - name: Fetch exact sqld image
         run: docker pull ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
       - name: Live pinned sqld migrations
-        run: migration-libsql/tests/live.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/sqld"
+          TMPDIR="$RUNNER_TEMP/sqld" migration-libsql/tests/live.sh
 
   migration-mariadb:
     name: migration mariadb (live)

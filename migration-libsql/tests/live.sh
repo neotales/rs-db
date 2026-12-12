@@ -6,6 +6,7 @@
 # pinned by index digest in tests/live.rs. Cleartext is used only through a
 # loopback proxy, matching the provider's documented local-only exception.
 set -euo pipefail
+export CARGO_BUILD_JOBS=2
 
 cd "$(dirname "$0")/../.."
 
@@ -20,12 +21,20 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   exit 1
 fi
 
-list=$(cargo test -p neotales-migration-libsql --test live -- --list)
-for test in sqld_migration_contract lost_commit_response_requires_head_reconciliation cancelled_commit_requires_full_history_reconciliation existing_ledger_triggers_are_not_an_ownership_check; do
-  if ! grep -Fxq "$test: test" <<<"$list"; then
-    echo "Missing required libSQL migration live test: $test" >&2
-    exit 1
-  fi
+scratch_root=${TMPDIR:?Set TMPDIR to an owned scratch directory}
+mkdir -p -- "$scratch_root"
+list_file=$(mktemp "$scratch_root/migration-live.XXXXXX")
+trap 'rm -f -- "$list_file"' EXIT
+for target in live schema_migrations; do
+  case "$target" in
+    live) required='sqld_migration_contract lost_commit_response_requires_head_reconciliation cancelled_commit_requires_full_history_reconciliation existing_ledger_triggers_are_not_an_ownership_check' ;;
+    schema_migrations) required='live_libsql_blueprint_migrations_up_down_and_flatten' ;;
+  esac
+  cargo test --locked -p neotales-migration-libsql --test "$target" -- --ignored --list >"$list_file"
+  for name in $required; do
+    grep -Fxq "$name: test" "$list_file" || { echo "Missing required live test: $name" >&2; exit 1; }
+  done
+  cargo test --locked -p neotales-migration-libsql --test "$target" -- --ignored 2>&1 | tee "$list_file"
+  grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$list_file" ||
+    { echo "No actual passed tests in $target" >&2; exit 1; }
 done
-
-cargo test -p neotales-migration-libsql --all-targets -- --ignored

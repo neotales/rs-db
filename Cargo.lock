@@ -1949,11 +1949,18 @@ dependencies = [
 name = "neotales-dbapi-libsql"
 version = "0.0.0-alpha.5"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "neotales-dbapi",
  "neotales-libsql",
+ "rcgen",
+ "ring",
+ "rustls",
  "serde_json",
+ "tempfile",
+ "time 0.3.55",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "url",

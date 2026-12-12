@@ -3,126 +3,15 @@
 //! Requires Docker and the pinned `libsql-server` image. Marked `#[ignore]` so plain
 //! `cargo test` stays fixture-free.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    process::Command,
-    time::Duration,
-};
-
 use neotales_dbapi::query::prelude::*;
 use neotales_dbapi::query::{Select, SelectItem, TableRef};
 use neotales_dbapi::schema::prelude::*;
 use neotales_dbapi::{ErrorKind, Pool, QueryOptions, RowLimit};
-use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider};
+use neotales_dbapi_libsql::LibsqlPoolProvider;
 
-const IMAGE: &str = "ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67";
-
-struct Container(String);
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
-    }
-}
-
-fn start_sqld() -> Container {
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--pull",
-            "never",
-            "--detach",
-            "--rm",
-            "--network",
-            "bridge",
-            "--env",
-            "SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080",
-            IMAGE,
-        ])
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Container(String::from_utf8(output.stdout).unwrap().trim().to_owned())
-}
-
-fn bridge_address(container: &Container) -> SocketAddr {
-    let output = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            "{{with index .NetworkSettings.Networks \"bridge\"}}{{.IPAddress}}{{end}}",
-            &container.0,
-        ])
-        .output()
-        .expect("docker inspect");
-    assert!(output.status.success());
-    let ip: IpAddr = String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .expect("bridge ip");
-    SocketAddr::new(ip, 8080)
-}
-
-fn assert_no_published_ports(container: &Container) {
-    let inspect = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            "{{.HostConfig.PublishAllPorts}}|{{json .HostConfig.PortBindings}}",
-            &container.0,
-        ])
-        .output()
-        .expect("docker inspect");
-    assert!(inspect.status.success());
-    let text = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
-    assert!(
-        text == "false|null" || text == "false|{}",
-        "container must not publish host ports: {text}"
-    );
-}
-
-async fn loopback_proxy(target: SocketAddr) -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("loopback listener");
-    let port = listener.local_addr().expect("local addr").port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                }
-            });
-        }
-    });
-    port
-}
-
-async fn connect(port: u16) -> LibsqlPoolProvider {
-    let last = ErrorKind::Connection;
-    for _ in 0..30 {
-        if let Ok(provider) = LibsqlPoolProvider::connect(
-            LibsqlConfig::plaintext_loopback(format!("http://127.0.0.1:{port}"), "")
-                .expect("loopback config")
-                .max_connections(8)
-                .acquire_timeout(Duration::from_secs(5)),
-        )
-        .await
-        {
-            return provider;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    panic!("disposable sqld did not accept connections: {last:?}");
-}
+#[path = "support/sqld.rs"]
+mod sqld;
+use sqld::{assert_no_published_ports, bridge_address, connect, loopback_proxy, start_sqld};
 
 async fn verify_create_seed_and_introspect(pool: &LibsqlPoolProvider) {
     pool.schema()

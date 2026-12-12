@@ -1,6 +1,9 @@
+#![forbid(unsafe_code)]
+
 use futures_core::Stream;
 use neotales_dbapi::{
-    DbError, DbType, ErrorKind, Parameter, QueryOptions, Value, local::Pool,
+    DbError, DbType, ErrorKind, Parameter, QueryOptions, Value,
+    local::Pool,
     paging::{PageSize, multi::PageBudget},
 };
 use neotales_dbapi_d1::{
@@ -16,6 +19,20 @@ use std::{
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use worker::Delay;
+
+mod shared_probe;
+
+#[wasm_bindgen]
+pub async fn schema_model_probe(
+    binding: JsValue,
+    expected_last_change: u32,
+) -> Result<String, JsValue> {
+    shared_probe::run(
+        &D1Pool::new(binding.unchecked_into()),
+        u64::from(expected_last_change),
+    )
+    .await
+}
 
 struct Noop;
 impl Wake for Noop {
@@ -318,12 +335,13 @@ async fn setup_pages(pool: &D1Pool) -> Result<(), JsValue> {
             .map_err(error)?,
         );
     }
-    pool.batch_uncertain_async(statements).await.map_err(error)?;
+    pool.batch_uncertain_async(statements)
+        .await
+        .map_err(error)?;
     Ok(())
 }
 
-const SEQUENCE_SQL: &str =
-    "SELECT id, name, payload FROM pages WHERE id > ? ORDER BY id LIMIT ?";
+const SEQUENCE_SQL: &str = "SELECT id, name, payload FROM pages WHERE id > ? ORDER BY id LIMIT ?";
 
 /// Happy path: keyset requery, typed bindings, page order, payload preservation.
 #[wasm_bindgen]
@@ -460,12 +478,10 @@ pub async fn paging_probe_errors(
         page_size(2)?,
         page_budget(10, 100, 10)?,
     );
-    let pages = collect_pages(
-        pager.pages(Always(vec![
-            iparam(1).map_err(error)?,
-            iparam(2).map_err(error)?,
-        ])),
-    )
+    let pages = collect_pages(pager.pages(Always(vec![
+        iparam(1).map_err(error)?,
+        iparam(2).map_err(error)?,
+    ])))
     .await;
     match pages.as_slice() {
         [Err(error)] if error.kind() == ErrorKind::InvalidArgument => {}
@@ -720,8 +736,7 @@ pub async fn paging_probe_malformed(binding: JsValue) -> Result<String, JsValue>
     );
     let rows = pager.fetch_page_async(&[]).await.map_err(error)?;
     check(
-        rows.len() == 1
-            && rows[0].value_at(0).map_err(error)? == Value::Null(DbType::Text),
+        rows.len() == 1 && rows[0].value_at(0).map_err(error)? == Value::Null(DbType::Text),
         "paging null cell",
     )?;
 

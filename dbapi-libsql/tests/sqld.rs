@@ -6,8 +6,6 @@
 //! matching the provider's cleartext-loopback exception.
 
 use std::{
-    net::{IpAddr, SocketAddr},
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -25,102 +23,12 @@ use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider, LibsqlSession};
 
 #[path = "support/keyset_plan.rs"]
 mod keyset_plan;
-/// `libsql-server` 0.24.33 pinned by the published OCI index digest.
-const IMAGE: &str = "ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67";
+#[path = "support/sqld.rs"]
+mod sqld;
+use sqld::{assert_no_published_ports, bridge_address, connect, loopback_proxy, start_sqld};
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const LONG_QUERY: &str = "WITH RECURSIVE counter(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM counter WHERE x < 50000000) SELECT count(*) FROM counter";
-
-struct Container(String);
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
-    }
-}
-
-fn start_sqld() -> Container {
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--pull",
-            "never",
-            "--detach",
-            "--rm",
-            "--network",
-            "bridge",
-            "--env",
-            "SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080",
-            IMAGE,
-        ])
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let container = Container(String::from_utf8(output.stdout).unwrap().trim().to_owned());
-    assert_ne!(container.0.len(), 0);
-    container
-}
-
-async fn loopback_proxy(target: SocketAddr) -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("loopback proxy listener");
-    let port = listener.local_addr().expect("proxy address").port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                }
-            });
-        }
-    });
-    port
-}
-
-fn bridge_address(container: &Container) -> SocketAddr {
-    let output = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            "{{with index .NetworkSettings.Networks \"bridge\"}}{{.IPAddress}}{{end}}",
-            &container.0,
-        ])
-        .output()
-        .expect("docker inspect");
-    assert!(output.status.success(), "docker inspect failed");
-    let ip: IpAddr = String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .expect("container bridge address");
-    SocketAddr::new(ip, 8080)
-}
-
-fn assert_no_published_ports(container: &Container) {
-    let inspect = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            "{{.HostConfig.PublishAllPorts}}|{{json .HostConfig.PortBindings}}",
-            &container.0,
-        ])
-        .output()
-        .expect("docker inspect");
-    assert!(inspect.status.success(), "docker inspect failed");
-    let text = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
-    assert!(
-        text == "false|null" || text == "false|{}",
-        "the container must not publish image-exposed ports: {text}"
-    );
-}
 
 fn limit(rows: usize, bytes: usize) -> RowLimit {
     RowLimit::new(rows, bytes).unwrap()
@@ -132,27 +40,6 @@ fn i64_parameter(value: i64) -> Parameter {
 
 fn text_parameter(value: &str) -> Parameter {
     Parameter::new(DbType::Text, Value::Text(value.to_owned())).unwrap()
-}
-
-async fn connect(port: u16) -> LibsqlPoolProvider {
-    let mut last = ErrorKind::Connection;
-    for _ in 0..30 {
-        match LibsqlPoolProvider::connect(
-            LibsqlConfig::plaintext_loopback(format!("http://127.0.0.1:{port}"), "")
-                .expect("loopback configuration")
-                .max_connections(8)
-                .acquire_timeout(Duration::from_secs(5)),
-        )
-        .await
-        {
-            Ok(provider) => return provider,
-            Err(error) => {
-                last = error.kind();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-    }
-    panic!("disposable sqld did not accept connections: {last:?}");
 }
 
 struct FlakyPool {
@@ -361,20 +248,21 @@ async fn sqld_remote_contract() {
         ErrorKind::Overflow
     );
 
-    // A remote server failure is opaque in libSQL 0.10, so a dispatched write is conservatively
-    // unknown rather than guessed to be a constraint error.
+    // The fork preserves definitive Hrana codes. A proven duplicate key is a
+    // constraint, not an uncertain transport outcome; the failed lease is still discarded.
     let mut session = provider.acquire_libsql_session().await.unwrap();
-    assert_eq!(
-        session
-            .execute_async(
-                "INSERT INTO users (id, name) VALUES (?, ?)",
-                QueryOptions::new().bind_all(&[i64_parameter(1), text_parameter("duplicate")])
-            )
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::WriteOutcomeUnknown
-    );
+    let duplicate = session
+        .execute_async(
+            "INSERT INTO users (id, name) VALUES (?, ?)",
+            QueryOptions::new().bind_all(&[i64_parameter(1), text_parameter("duplicate")]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.kind(), ErrorKind::Constraint);
+    // This server pin reports the generic SQLITE_CONSTRAINT code, not the
+    // extended PRIMARYKEY code. Do not invent subtype precision from its text.
+    assert_eq!(duplicate.numeric_code(), Some(19));
+    assert_eq!(duplicate.constraint_kind(), None);
     assert_eq!(
         session
             .execute_async("SELECT 1", QueryOptions::new())

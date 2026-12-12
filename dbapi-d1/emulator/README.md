@@ -1,4 +1,4 @@
-# Local D1 binding diagnostic (not hosted conformance)
+# Local D1 binding suite (not hosted conformance)
 
 This builds Rust Wasm and exercises the actual local Miniflare D1 binding through the
 explicit uncertain write API. It checks positional values, float and large-integer rejection,
@@ -38,20 +38,51 @@ and `CAST(1 AS INTEGER)` as equal JavaScript numbers. `numeric_to_f64` is a fall
 conversion; it cannot recover type or precision lost before Rust sees a number. A green local
 run does not establish hosted behavior.
 
+`worker/src/shared_probe.rs` is the small reusable real-binding schema/model probe:
+render and execute a table and index using `SchemaPlan::to_sql(Dialect::D1)` and
+`execute_uncertain_async`, batch two named records and verify ordered changes, fetch
+a bounded fixed SQL page with `D1ReadOnlyReplaySafe::assert()`, decode `#[model]`
+records through `FromRow`, and check `visible_attributes` hides only the marked field.
+It checks typed AST rendering, executes the down plan, and rejects rebuild, live local
+schema, transaction and trait fetch operations before dispatch. This does **not**
+claim that D1 supports `pool.model()` execution or DBAPI sessions.
+
 Install dependencies separately, with network access, using `npm ci --ignore-scripts
 --no-audit --no-fund` in this directory. The lock pins Miniflare and its transitive packages.
-Then, on Linux with unprivileged user/network namespaces, `ip`, Rust 1.100.0 including the
+Then, on Linux with Rust 1.100.0 including the
 wasm32-unknown-unknown target, and wasm-bindgen-cli 0.2.130:
 
 ```sh
 mkdir -p /path/to/owned/tmp /path/to/owned/target
-TMPDIR=/path/to/owned/tmp CARGO_TARGET_DIR=/path/to/owned/target ./run.sh
+D1_ISOLATION_MODE=unshare TMPDIR=/path/to/owned/tmp CARGO_TARGET_DIR=/path/to/owned/target ./run.sh
 ```
 
-The test runs inside a fresh network namespace with only loopback enabled, sets `cf: false`,
-uses ephemeral D1 state, and does not contact a Cloudflare account. The separate `npm ci`
-step may access the npm registry; Cargo build runs offline and requires the locked fixture
-crates to have been fetched beforehand. Two GiB free space is checked on both designated
-filesystems. The harness removes its generated glue on exit. Miniflare's
+Namespace mode requires working `unshare -Urn` and `ip`; it retains the local locked
+`node_modules` installation. Docker mode (used by CI) installs matching Linux npm
+dependencies inside the reviewed Node 22.17.1 glibc image during preparation:
+
+```sh
+docker pull "$(cat node-image.txt)"
+D1_ISOLATION_MODE=docker TMPDIR=/path/to/owned/tmp CARGO_TARGET_DIR=/path/to/owned/target ./run.sh
+```
+
+`node-image.txt` pins the OCI index digest resolved from `node:22.17.1-bookworm-slim`.
+Execution uses `--pull=never --network none --read-only --cap-drop=ALL`,
+`no-new-privileges`, the caller's UID/GID, a read-only staging bind and a bounded
+256 MiB temporary filesystem. Only `test.mjs`, locked Linux dependencies and generated
+glue are mounted, never the repository or Docker socket. Docker's writable `/tmp`
+is container-only; the caller's staging and logs stay under its owned `TMPDIR`.
+Preparation may access the dependency registries; the locked Rust build is offline.
+No credentials or Cloudflare account are used. With no explicit mode, the launcher
+selects namespaces only when available, otherwise Docker, and fails if neither works.
+There is no connected fallback or warning-success skip.
+
+Both modes assert loopback-only interfaces, executable workerd, `cf: false`, ephemeral
+D1 state and actual successful `dispatchFetch`. Exact success markers include
+nonzero real-binding counters (`D1_REAL_BINDING_OK`) and per-probe counts
+(`D1_SCHEMA_MODEL_OK`). Missing binding or a deliberately wrong expected change count
+must fail without either marker. CI runs these negative harness checks too.
+Two GiB free space and caller ownership are checked on both designated filesystems.
+The harness removes staging, glue and logs on exit. Miniflare's
 [D1 documentation](https://developers.cloudflare.com/workers/testing/miniflare/storage/d1/)
 describes the binding setup.
