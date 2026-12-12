@@ -48,7 +48,7 @@ async fn plaintext_silent_peer_is_bounded_by_connect_timeout() {
     let result = tokio::time::timeout(TEST_GUARD, ClickHousePoolProvider::connect(config))
         .await
         .expect("connect must not hang on a silent native peer");
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
     assert!(started.elapsed() < MAX_OBSERVED);
     tokio::time::timeout(Duration::from_secs(1), eof_seen)
         .await
@@ -98,7 +98,7 @@ async fn non_reading_peer_blocks_hello_write_but_times_out_and_closes() {
         .await
         .expect("connect must not hang on a blocked native hello write")
         .expect("connect task");
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
 
     let _ = read_now.send(());
     let received = tokio::time::timeout(LIVENESS_GUARD, eof_seen)
@@ -150,7 +150,7 @@ async fn tls_silent_peer_is_bounded_after_handshake() {
     let result = tokio::time::timeout(TEST_GUARD, ClickHousePoolProvider::connect(config))
         .await
         .expect("connect must not hang after a silent TLS handshake");
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
     assert!(started.elapsed() < MAX_OBSERVED);
     tokio::time::timeout(Duration::from_secs(1), eof_seen)
         .await

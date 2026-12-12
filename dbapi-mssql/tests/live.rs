@@ -1483,13 +1483,15 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
     )
     .await;
     assert_eq!(rows[0].get::<i64>("value").unwrap(), 0);
+    // Semicolon-delimited fetch batches are rejected before dispatch, including
+    // any later write. Keep separator-free read result-set coverage below.
     let overflow_result = session.fetch_async(
         "SELECT CAST(1 AS BIGINT) AS a UNION ALL SELECT CAST(2 AS BIGINT); WAITFOR DELAY '00:00:00.2'; INSERT INTO dbo.mssql_overflow_write VALUES (9)",
         QueryOptions::new().limit(RowLimit::with_max_sets(1, 4096, 2).unwrap()),
     ).await;
     assert_eq!(
         overflow_result.as_ref().err().unwrap().kind(),
-        ErrorKind::Overflow
+        ErrorKind::InvalidArgument
     );
     drop(overflow_result);
     drop(session);
@@ -1502,8 +1504,8 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
     .await;
     assert_eq!(
         rows[0].get::<i64>("value").unwrap(),
-        1,
-        "overflow was returned before the later write completed"
+        0,
+        "a rejected fetch batch must not dispatch its later write"
     );
     run(session.as_mut(), "DROP TABLE dbo.mssql_overflow_write").await;
     let limits = RowLimit::with_max_sets(10, 4096, 3).unwrap();
@@ -1574,7 +1576,7 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
 
     let mut reader = session
         .fetch_async(
-            "SELECT CAST(1 AS BIGINT) AS a WHERE 1=0; SELECT CAST(2 AS BIGINT) AS b",
+            "SELECT CAST(1 AS BIGINT) AS a WHERE 1=0\nSELECT CAST(2 AS BIGINT) AS b",
             QueryOptions::new().limit(limits),
         )
         .await
@@ -1587,7 +1589,7 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
 
     let reader = session
         .fetch_async(
-            "SELECT CAST(1 AS BIGINT) AS a; SELECT CAST(2 AS BIGINT) AS b",
+            "SELECT CAST(1 AS BIGINT) AS a\nSELECT CAST(2 AS BIGINT) AS b",
             QueryOptions::new().limit(limits),
         )
         .await
@@ -1603,7 +1605,7 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
     let mut transaction = session.begin_async(TxOptions::default()).await.unwrap();
     let mut reader = transaction
         .fetch_async(
-            "SELECT CAST(1 AS BIGINT) AS a; SELECT CAST(2 AS BIGINT) AS b",
+            "SELECT CAST(1 AS BIGINT) AS a\nSELECT CAST(2 AS BIGINT) AS b",
             QueryOptions::new().limit(limits),
         )
         .await
@@ -1628,18 +1630,38 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
             QueryOptions::new().limit(RowLimit::with_max_sets(10, 4096, 1).unwrap()),
         )
         .await;
-    assert!(result.is_err(), "set limit must not truncate");
+    assert_eq!(
+        result.as_ref().err().unwrap().kind(),
+        ErrorKind::InvalidArgument,
+        "semicolon-delimited reads must be rejected before dispatch"
+    );
+    drop(result);
+    let result = session
+        .fetch_async(
+            "SELECT CAST(1 AS BIGINT) AS a\nSELECT CAST(2 AS BIGINT) AS b",
+            QueryOptions::new().limit(RowLimit::with_max_sets(10, 4096, 1).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        result.as_ref().err().unwrap().kind(),
+        ErrorKind::Overflow,
+        "separator-free read batches must still enforce the set bound"
+    );
     drop(result);
     drop(session);
 
     let mut session = provider.acquire_async().await.unwrap();
     let result = session
         .fetch_async(
-            "SELECT CAST(1 AS BIGINT) AS a; SELECT CAST(2 AS BIGINT) AS b",
+            "SELECT CAST(1 AS BIGINT) AS a\nSELECT CAST(2 AS BIGINT) AS b",
             QueryOptions::new().limit(RowLimit::with_max_sets(1, 4096, 2).unwrap()),
         )
         .await;
-    assert!(result.is_err(), "row limit applies across sets");
+    assert_eq!(
+        result.as_ref().err().unwrap().kind(),
+        ErrorKind::Overflow,
+        "a legitimate read must still enforce its row bound"
+    );
     drop(result);
     drop(session);
 
@@ -1650,25 +1672,27 @@ async fn multiple_sets_and_cleanup(provider: &MssqlPoolProvider) {
             QueryOptions::new().limit(limits),
         )
         .await;
-    assert!(
-        result.is_err(),
-        "late failure must be observed before returning a reader"
+    assert_eq!(
+        result.as_ref().err().unwrap().kind(),
+        ErrorKind::InvalidArgument,
+        "a batch with a later failure must be rejected before dispatch"
     );
     drop(result);
     assert!(
         session
             .fetch_async("SELECT 1", QueryOptions::new().limit(limit()))
             .await
-            .is_err()
+            .is_ok(),
+        "pre-dispatch rejection must leave the session usable"
     );
     drop(session);
 
     let mut session = provider.acquire_async().await.unwrap();
     let cancelled = tokio::time::timeout(
         Duration::from_millis(100),
-        session.fetch_async(
+        session.execute_trusted_script_async(
             "WAITFOR DELAY '00:00:05'; SELECT CAST(1 AS BIGINT) AS a",
-            QueryOptions::new().limit(limits),
+            QueryOptions::new(),
         ),
     )
     .await;

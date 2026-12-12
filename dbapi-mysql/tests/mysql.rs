@@ -510,7 +510,17 @@ async fn reader_is_bounded_and_single_set(provider: &MySqlPoolProvider) {
         .await;
     assert_eq!(
         error.err().map(neotales_dbapi::DbError::kind),
-        Some(ErrorKind::Overflow)
+        // Memory bounds close before terminal status; fetch may have side effects.
+        Some(ErrorKind::WriteOutcomeUnknown)
+    );
+    assert_eq!(
+        session
+            .fetch_all_async("SELECT 1", QueryOptions::new().limit(limit()))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Connection,
+        "a memory-bound abort must discard the physical connection"
     );
 }
 
@@ -884,7 +894,7 @@ async fn fetch_bounds_fail_instead_of_truncating(provider: &MySqlPoolProvider) {
         )
         .await
         .unwrap_err();
-    assert_eq!(rows.kind(), ErrorKind::Overflow);
+    assert_eq!(rows.kind(), ErrorKind::WriteOutcomeUnknown);
 
     let mut session = provider.acquire_async().await.unwrap();
     let rows = session
@@ -894,7 +904,7 @@ async fn fetch_bounds_fail_instead_of_truncating(provider: &MySqlPoolProvider) {
         )
         .await
         .unwrap_err();
-    assert_eq!(rows.kind(), ErrorKind::Overflow);
+    assert_eq!(rows.kind(), ErrorKind::WriteOutcomeUnknown);
 
     let mut session = provider.acquire_async().await.unwrap();
     drop_table(session.as_mut(), table).await;

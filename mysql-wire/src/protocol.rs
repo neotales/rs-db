@@ -1050,10 +1050,10 @@ impl WireConn {
                                     }
                                 }
                                 Err(err) => {
-                                    if err.kind() == ErrorKind::Overflow {
-                                        self.broken = true;
-                                        return Err(err);
-                                    }
+                                    // The packet is already bounded and allocated. A value
+                                    // conversion failure (including unsigned integer overflow)
+                                    // can be deferred until terminal status proves completion.
+                                    // Collector and packet overflows still close immediately.
                                     deferred_error = Some(err);
                                 }
                             }
@@ -1231,6 +1231,65 @@ mod tests {
             };
             assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
             peer.await.unwrap();
+        }
+    }
+
+    // Critical codec/outcome boundary: value conversion is not a memory limit,
+    // but it must not hide a missing acknowledgement, including a later set.
+    #[tokio::test]
+    async fn scalar_overflow_requires_terminal_status_in_text_and_binary_fetches() {
+        for binary in [false, true] {
+            for complete in [false, true] {
+                let (mut connection, mut server) = connected_pair().await;
+                let peer = tokio::spawn(async move {
+                    let mut seq = 0;
+                    let command = read_packet(&mut server, &mut seq).await.unwrap();
+                    assert_eq!(command[0], if binary { 0x17 } else { 3 });
+                    let mut column = build_col_def("value", MYSQL_TYPE_LONGLONG, 63);
+                    let flags_offset = column.len() - 5;
+                    column[flags_offset] = 0x20; // UNSIGNED_FLAG
+                    write_packet(&mut server, &[1], &mut seq).await.unwrap();
+                    write_packet(&mut server, &column, &mut seq).await.unwrap();
+                    let row = if binary {
+                        let mut row = vec![0, 0]; // binary row tag and NULL bitmap
+                        row.extend_from_slice(&u64::MAX.to_le_bytes());
+                        row
+                    } else {
+                        let mut row = BytesMut::new();
+                        write_lenenc_bytes(&mut row, b"18446744073709551615");
+                        row.to_vec()
+                    };
+                    write_packet(&mut server, &row, &mut seq).await.unwrap();
+                    write_packet(
+                        &mut server,
+                        &eof_ok_bytes(2 | SERVER_MORE_RESULTS_EXISTS),
+                        &mut seq,
+                    )
+                    .await
+                    .unwrap();
+                    if complete {
+                        write_packet(&mut server, &ok_packet_bytes(0, 2), &mut seq)
+                            .await
+                            .unwrap();
+                    }
+                });
+                let limit = RowLimit::new(2, 1024).unwrap();
+                let error = if binary {
+                    connection.stmt_fetch_sets(1, &[], limit).await.unwrap_err()
+                } else {
+                    connection.fetch_text("SELECT 1", limit).await.unwrap_err()
+                };
+                assert_eq!(
+                    error.kind(),
+                    if complete {
+                        ErrorKind::Overflow
+                    } else {
+                        ErrorKind::WriteOutcomeUnknown
+                    }
+                );
+                assert_eq!(connection.is_healthy(), complete);
+                peer.await.unwrap();
+            }
         }
     }
 

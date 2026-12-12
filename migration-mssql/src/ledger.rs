@@ -64,19 +64,19 @@ impl<'a> Ledger<'a> {
         // Hold exclusive table locks until commit: non-cooperating DML/DDL cannot
         // race verification or ledger writes. The application lock already
         // serializes cooperating callers.
-        transaction
-            .fetch_all_async(
-                &format!(
-                    "SELECT COUNT_BIG(*) AS locked FROM {} WITH (TABLOCKX, HOLDLOCK);\
-                     SELECT COUNT_BIG(*) AS locked FROM {} WITH (TABLOCKX, HOLDLOCK)",
-                    self.history_sql, self.modules_sql
-                ),
-                QueryOptions::new().limit(
-                    neotales_dbapi::RowLimit::with_max_sets(2, 128, 2).expect("static limits"),
-                ),
-            )
-            .await
-            .map_err(Error::Database)?;
+        // Keep both locks in this transaction, without a fetch batch that the
+        // provider deliberately rejects before dispatch.
+        for relation in [&self.history_sql, &self.modules_sql] {
+            transaction
+                .fetch_all_async(
+                    &format!(
+                        "SELECT COUNT_BIG(*) AS locked FROM {relation} WITH (TABLOCKX, HOLDLOCK)"
+                    ),
+                    QueryOptions::new().limit(limit(1, 128)),
+                )
+                .await
+                .map_err(Error::Database)?;
+        }
         self.verify_tables(transaction).await
     }
 
@@ -593,27 +593,16 @@ async fn affected_rows(
     transaction: &mut (dyn Transaction<'_> + '_),
     sql: &str,
     parameters: &[Parameter],
-) -> Result<i64, Error> {
-    let rows = transaction
-        .fetch_all_async(
-            &format!("{sql}; SELECT CAST(@@ROWCOUNT AS bigint) AS affected"),
-            QueryOptions::new()
-                .bind_all(parameters)
-                .limit(limit(1, 256)),
-        )
+) -> Result<u64, Error> {
+    // The provider drains the single write to completion and reports its count.
+    // Do not route DML plus @@ROWCOUNT through the read-fetch API.
+    transaction
+        .execute_async(sql, QueryOptions::new().bind_all(parameters))
         .await
-        .map_err(Error::Database)?;
-    rows.first()
-        .ok_or_else(|| {
-            Error::Database(neotales_dbapi::DbError::new(
-                neotales_dbapi::ErrorKind::Decode,
-            ))
-        })?
-        .get::<i64>("affected")
         .map_err(Error::Database)
 }
 
-fn require_one_row(affected: i64) -> Result<(), Error> {
+fn require_one_row(affected: u64) -> Result<(), Error> {
     if affected != 1 {
         return Err(Error::History(HistoryReason::InconsistentRows));
     }
