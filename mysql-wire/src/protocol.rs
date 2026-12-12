@@ -27,12 +27,22 @@ use crate::{
     packet::{
         Cursor, MAX_HANDSHAKE_PACKET_BYTES, MAX_TOTAL_PACKET_BYTES, SERVER_MORE_RESULTS_EXISTS,
         SERVER_STATUS_IN_TRANS, is_resultset_end, parse_eof_packet, parse_err_packet,
-        parse_ok_packet, read_packet_bounded, write_packet,
+        parse_ok_packet, read_packet_bounded, read_packet_into, write_packet,
     },
 };
 
 const COM_RESET_CONNECTION: u8 = 0x1F;
 const MAX_RESULT_COLUMNS: usize = 4096;
+
+fn dispatched_error(error: DbError, incomplete: bool) -> DbError {
+    if error.numeric_code().is_none()
+        && (incomplete || matches!(error.kind(), ErrorKind::Connection | ErrorKind::Timeout))
+    {
+        error.with_kind(ErrorKind::WriteOutcomeUnknown)
+    } else {
+        error
+    }
+}
 
 const CLIENT_LONG_PASSWORD: u32 = 1 << 0;
 const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
@@ -609,6 +619,11 @@ impl WireConn {
     /// # Errors
     /// Returns a sanitized [`DbError`]. Marks the connection broken on I/O or framing errors.
     pub async fn execute_text(&mut self, sql: &str) -> Result<u64, DbError> {
+        let result = self.execute_text_dispatched(sql).await;
+        result.map_err(|error| dispatched_error(error, self.broken))
+    }
+
+    async fn execute_text_dispatched(&mut self, sql: &str) -> Result<u64, DbError> {
         let payload = build_query_packet(sql);
         let mut seq = 0u8;
         if let Err(err) = write_packet(&mut self.stream, &payload, &mut seq).await {
@@ -643,7 +658,7 @@ impl WireConn {
                 Some(_) => {
                     let col_count = self.parse_col_count(&pkt)?;
                     let _cols = self
-                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq)
+                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq, false)
                         .await?;
                     let status = self.drain_rows(&mut seq).await?;
                     self.server_status = status;
@@ -664,6 +679,15 @@ impl WireConn {
     /// # Errors
     /// Returns [`ErrorKind::Overflow`] if `limit` is exceeded, or a sanitized [`DbError`].
     pub async fn fetch_text(
+        &mut self,
+        sql: &str,
+        limit: RowLimit,
+    ) -> Result<Vec<Vec<Row>>, DbError> {
+        let result = self.fetch_text_dispatched(sql, limit).await;
+        result.map_err(|error| dispatched_error(error, self.broken))
+    }
+
+    async fn fetch_text_dispatched(
         &mut self,
         sql: &str,
         limit: RowLimit,
@@ -810,8 +834,13 @@ impl WireConn {
         params: &[Parameter],
     ) -> Result<u64, DbError> {
         let req = build_stmt_execute_packet(stmt_id, params)?;
+        let result = self.stmt_execute_update_dispatched(&req).await;
+        result.map_err(|error| dispatched_error(error, self.broken))
+    }
+
+    async fn stmt_execute_update_dispatched(&mut self, req: &[u8]) -> Result<u64, DbError> {
         let mut seq = 0u8;
-        if let Err(err) = write_packet(&mut self.stream, &req, &mut seq).await {
+        if let Err(err) = write_packet(&mut self.stream, req, &mut seq).await {
             self.broken = true;
             return Err(err);
         }
@@ -843,7 +872,7 @@ impl WireConn {
                 Some(_) => {
                     let col_count = self.parse_col_count(&pkt)?;
                     let _cols = self
-                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq)
+                        .read_column_defs(col_count, MAX_RESULT_COLUMNS, &mut seq, false)
                         .await?;
                     let status = self.drain_rows(&mut seq).await?;
                     self.server_status = status;
@@ -866,8 +895,17 @@ impl WireConn {
         limit: RowLimit,
     ) -> Result<Vec<Vec<Row>>, DbError> {
         let req = build_stmt_execute_packet(stmt_id, params)?;
+        let result = self.stmt_fetch_dispatched(&req, limit).await;
+        result.map_err(|error| dispatched_error(error, self.broken))
+    }
+
+    async fn stmt_fetch_dispatched(
+        &mut self,
+        req: &[u8],
+        limit: RowLimit,
+    ) -> Result<Vec<Vec<Row>>, DbError> {
         let mut seq = 0u8;
-        if let Err(err) = write_packet(&mut self.stream, &req, &mut seq).await {
+        if let Err(err) = write_packet(&mut self.stream, req, &mut seq).await {
             self.broken = true;
             return Err(err);
         }
@@ -950,11 +988,6 @@ impl WireConn {
                 }
                 Some(_) => {
                     let col_count = self.parse_col_count(&pkt)?;
-                    let cols = self.read_column_defs(col_count, max_columns, seq).await?;
-                    let shared_names: Arc<[Arc<str>]> = cols
-                        .iter()
-                        .map(|col| Arc::<str>::from(col.name.as_str()))
-                        .collect();
                     if deferred_error.is_none()
                         && let Err(err) = collector.begin_set()
                     {
@@ -964,17 +997,27 @@ impl WireConn {
                         }
                         deferred_error = Some(err);
                     }
+                    let cols = self
+                        .read_column_defs(col_count, max_columns, seq, true)
+                        .await?;
+                    let shared_names: Arc<[Arc<str>]> =
+                        cols.iter().map(|col| Arc::clone(&col.name)).collect();
+                    let mut row_pkt = Vec::new();
                     let status = loop {
-                        let row_pkt =
-                            match read_packet_bounded(&mut self.stream, seq, max_row_packet_bytes)
-                                .await
-                            {
-                                Ok(p) => p,
-                                Err(err) => {
-                                    self.broken = true;
-                                    return Err(err);
-                                }
-                            };
+                        match read_packet_into(
+                            &mut self.stream,
+                            seq,
+                            max_row_packet_bytes,
+                            &mut row_pkt,
+                        )
+                        .await
+                        {
+                            Ok(()) => (),
+                            Err(err) => {
+                                self.broken = true;
+                                return Err(err);
+                            }
+                        }
                         if row_pkt.first() == Some(&0xFF) {
                             return Err(parse_err_packet(&row_pkt)
                                 .inspect_err(|_| self.broken = true)?
@@ -1037,15 +1080,21 @@ impl WireConn {
         col_count: usize,
         max_columns: usize,
         seq: &mut u8,
+        keep_names: bool,
     ) -> Result<Vec<ColumnDef>, DbError> {
         if col_count > max_columns.min(MAX_RESULT_COLUMNS) {
             self.broken = true;
             return Err(DbError::new(ErrorKind::Overflow));
         }
         let mut cols = Vec::with_capacity(col_count.min(64));
+        let mut metadata_bytes = 0usize;
         for _ in 0..col_count {
-            let pkt = match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES)
-                .await
+            let pkt = match read_packet_bounded(
+                &mut self.stream,
+                seq,
+                MAX_HANDSHAKE_PACKET_BYTES.min(1024 * 1024 - metadata_bytes),
+            )
+            .await
             {
                 Ok(p) => p,
                 Err(err) => {
@@ -1053,7 +1102,16 @@ impl WireConn {
                     return Err(err);
                 }
             };
-            cols.push(ColumnDef::parse(&pkt).inspect_err(|_| self.broken = true)?);
+            metadata_bytes = metadata_bytes
+                .checked_add(pkt.len())
+                .filter(|&bytes| bytes <= 1024 * 1024)
+                .ok_or_else(|| {
+                    self.broken = true;
+                    DbError::new(ErrorKind::Overflow)
+                })?;
+            if keep_names {
+                cols.push(ColumnDef::parse(&pkt).inspect_err(|_| self.broken = true)?);
+            }
         }
         if !self.deprecate_eof {
             match read_packet_bounded(&mut self.stream, seq, MAX_HANDSHAKE_PACKET_BYTES).await {
@@ -1068,15 +1126,15 @@ impl WireConn {
     }
 
     async fn drain_rows(&mut self, seq: &mut u8) -> Result<u16, DbError> {
+        let mut pkt = Vec::new();
         loop {
-            let pkt = match read_packet_bounded(&mut self.stream, seq, MAX_TOTAL_PACKET_BYTES).await
-            {
-                Ok(p) => p,
+            match read_packet_into(&mut self.stream, seq, MAX_TOTAL_PACKET_BYTES, &mut pkt).await {
+                Ok(()) => (),
                 Err(err) => {
                     self.broken = true;
                     return Err(err);
                 }
-            };
+            }
             if pkt.first() == Some(&0xFF) {
                 return Err(parse_err_packet(&pkt)
                     .inspect_err(|_| self.broken = true)?
@@ -1101,6 +1159,104 @@ impl WireConn {
 
 #[cfg(test)]
 mod tests {
+    async fn connected_pair() -> (WireConn, tokio::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (
+            WireConn {
+                stream: WireStream::Plain(client),
+                deprecate_eof: true,
+                server_status: 2,
+                broken: false,
+                decode_policy: DecodePolicy::StrictDbapi,
+            },
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn lost_execute_ack_is_unknown_but_prepare_failure_is_not() {
+        let (mut connection, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            let packet = read_packet(&mut server, &mut 0).await.unwrap();
+            assert_eq!(packet[0], 0x17);
+        });
+        assert_eq!(
+            connection
+                .stmt_execute_update(1, &[])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WriteOutcomeUnknown
+        );
+        peer.await.unwrap();
+        let (mut connection, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            assert_eq!(read_packet(&mut server, &mut 0).await.unwrap()[0], 0x16);
+        });
+        assert_eq!(
+            connection
+                .execute_binary("INSERT INTO t VALUES (1)", &[])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Connection
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn text_and_fetch_lost_ack_are_unknown() {
+        for fetch in [false, true] {
+            let (mut connection, mut server) = connected_pair().await;
+            let peer = tokio::spawn(async move {
+                assert_eq!(read_packet(&mut server, &mut 0).await.unwrap()[0], 3);
+            });
+            let error = if fetch {
+                connection
+                    .fetch_text(
+                        "INSERT INTO t VALUES (1) RETURNING id",
+                        RowLimit::new(1, 100).unwrap(),
+                    )
+                    .await
+                    .unwrap_err()
+            } else {
+                connection
+                    .execute_text("INSERT INTO t VALUES (1)")
+                    .await
+                    .unwrap_err()
+            };
+            assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cumulative_column_metadata_is_bounded_before_body_allocation() {
+        let (mut connection, mut server) = connected_pair().await;
+        let peer = tokio::spawn(async move {
+            let mut seq = 0;
+            let mut packet = build_col_def("id", MYSQL_TYPE_LONGLONG, 63);
+            packet.resize(MAX_HANDSHAKE_PACKET_BYTES, 0);
+            for _ in 0..16 {
+                write_packet(&mut server, &packet, &mut seq).await.unwrap();
+            }
+            // Only the next header is necessary to prove rejection; never send a body.
+            server.write_all(&[1, 0, 0, seq]).await.unwrap();
+        });
+        assert_eq!(
+            connection
+                .read_column_defs(17, 17, &mut 0, true)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Overflow
+        );
+        peer.await.unwrap();
+    }
     use super::*;
     use crate::auth::{scramble_caching_sha2, scramble_native_password};
     use crate::codec::{MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING};
@@ -1459,7 +1615,8 @@ mod tests {
             .fetch_text("SELECT 1", RowLimit::new(4, 1024).unwrap())
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Overflow);
+        // The command was already dispatched and no terminal status was read.
+        assert_eq!(err.kind(), ErrorKind::WriteOutcomeUnknown);
         assert!(!conn.is_healthy());
         server.await.unwrap();
     }

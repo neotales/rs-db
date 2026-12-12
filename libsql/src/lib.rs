@@ -58,6 +58,9 @@ pub mod de;
 
 pub use value::{Value, ValueRef, ValueType};
 
+mod cleanup;
+pub use cleanup::RemoteCleanup;
+
 cfg_hrana! {
     mod hrana;
 }

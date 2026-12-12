@@ -197,6 +197,15 @@ fn debit_cell_budget(cell: &D1Cell, remaining: &mut usize) -> Result<(), DbError
     Ok(())
 }
 
+fn debit_column_names(columns: &[String], remaining: &mut usize) -> Result<(), DbError> {
+    for name in columns {
+        *remaining = remaining
+            .checked_sub(name.len())
+            .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+    }
+    Ok(())
+}
+
 /// Builds rows from positional raw cells and their column names.
 ///
 /// D1 does not report how many values a row must have, so a row whose width differs from the header
@@ -287,6 +296,7 @@ pub(crate) async fn raw_with_columns(
     }
 
     let mut rows = Vec::new();
+    let mut page_remaining = max_row_bytes;
     for row in values {
         if rows.len() >= max_rows_decode {
             return Err(DbError::new(ErrorKind::Decode));
@@ -298,18 +308,20 @@ pub(crate) async fn raw_with_columns(
             return Err(DbError::new(ErrorKind::Decode));
         };
         validate_js_row_width(row.length(), columns.len())?;
-        let mut remaining = max_row_bytes;
-        for name in &columns {
-            remaining = remaining
-                .checked_sub(name.len())
-                .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
-        }
-        let mut cells = Vec::with_capacity(columns.len());
+        let mut remaining = page_remaining;
+        debit_column_names(&columns, &mut remaining)?;
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(columns.len())
+            .map_err(|_| DbError::new(ErrorKind::Overflow))?;
         for cell in row.iter() {
             let cell = decode_js_cell(&cell, remaining);
             debit_cell_budget(&cell, &mut remaining)?;
             cells.push(cell);
         }
+        page_remaining = remaining;
+        rows.try_reserve(1)
+            .map_err(|_| DbError::new(ErrorKind::Overflow))?;
         rows.push(cells);
     }
     Ok((columns, rows))
@@ -342,8 +354,14 @@ fn decode_js_cell(value: &worker::wasm_bindgen::JsValue, max_bytes: usize) -> D1
     if let Some(boolean) = value.as_bool() {
         return D1Cell::Bool(boolean);
     }
-    if let Some(text) = value.as_string() {
-        return D1Cell::Text(text);
+    if value.is_string() {
+        // UTF-16 length is a lower bound on UTF-8 bytes. Refuse oversized strings
+        // before copying them into Wasm; charge the exact UTF-8 size below.
+        let text = worker::js_sys::JsString::from(value.clone());
+        if usize::try_from(text.length()).unwrap_or(usize::MAX) > max_bytes {
+            return D1Cell::TooLarge;
+        }
+        return value.as_string().map_or(D1Cell::Invalid, D1Cell::Text);
     }
     if value.is_bigint() {
         return i64::try_from(value.clone()).map_or(D1Cell::OutOfRange, D1Cell::I64);
@@ -358,13 +376,19 @@ fn decode_js_cell(value: &worker::wasm_bindgen::JsValue, max_bytes: usize) -> D1
         if bounded_blob_capacity(bytes.length(), max_bytes).is_err() {
             return D1Cell::TooLarge;
         }
-        return D1Cell::Bytes(bytes.to_vec());
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(bytes.length() as usize).is_err() {
+            return D1Cell::TooLarge;
+        }
+        owned.resize(bytes.length() as usize, 0);
+        bytes.copy_to(&mut owned);
+        return D1Cell::Bytes(owned);
     }
     if let Some(buffer) = value.dyn_ref::<ArrayBuffer>() {
         if bounded_blob_capacity(buffer.byte_length(), max_bytes).is_err() {
             return D1Cell::TooLarge;
         }
-        return D1Cell::Bytes(Uint8Array::new(buffer).to_vec());
+        return decode_js_cell(Uint8Array::new(buffer).as_ref(), max_bytes);
     }
     if let Some(array) = value.dyn_ref::<Array>() {
         // Local Miniflare exposes a BLOB as a plain number array. A non-byte element makes the cell
@@ -372,7 +396,10 @@ fn decode_js_cell(value: &worker::wasm_bindgen::JsValue, max_bytes: usize) -> D1
         let Ok(capacity) = bounded_blob_capacity(array.length(), max_bytes) else {
             return D1Cell::TooLarge;
         };
-        let mut bytes = Vec::with_capacity(capacity);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(capacity).is_err() {
+            return D1Cell::TooLarge;
+        }
         for item in array.iter() {
             if !Number::is_safe_integer(&item) {
                 return D1Cell::Invalid;
@@ -564,6 +591,21 @@ pub(crate) fn validate_placeholders(sql: &str, parameters: usize) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_bytes_are_debited_incrementally_across_rows() {
+        let columns = vec!["id".to_owned()];
+        let mut remaining = 19;
+        super::debit_column_names(&columns, &mut remaining).unwrap();
+        super::debit_cell_budget(&super::D1Cell::I64(1), &mut remaining).unwrap();
+        assert_eq!(remaining, 9);
+        super::debit_column_names(&columns, &mut remaining).unwrap();
+        assert_eq!(
+            super::debit_cell_budget(&super::D1Cell::I64(2), &mut remaining)
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Overflow
+        );
+    }
     // Critical pre-allocation codec bounds, also testable without a JS runtime.
     #[test]
     fn sparse_array_lengths_are_rejected_before_allocation() {

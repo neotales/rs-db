@@ -280,7 +280,12 @@ impl D1PagedPage {
 /// It is separated from the stream so the bound and continuation state machine is testable without a
 /// D1 binding. An implementation must make exactly one request per call.
 pub(crate) trait Materialize {
-    fn materialize_async(&self, parameters: Vec<Parameter>) -> local::DbFuture<'_, Vec<Row>>;
+    fn materialize_async(
+        &self,
+        parameters: Vec<Parameter>,
+        remaining_rows: usize,
+        remaining_bytes: usize,
+    ) -> local::DbFuture<'_, Vec<Row>>;
 }
 
 struct PageState<'a, C> {
@@ -354,7 +359,15 @@ impl<'a, C: D1PageContinuation + 'a> PageState<'a, C> {
             return self.fail(DbError::new(ErrorKind::Overflow));
         }
 
-        let page_rows = match self.materializer.materialize_async(parameters).await {
+        let page_rows = match self
+            .materializer
+            .materialize_async(
+                parameters,
+                self.budget.rows() - self.rows,
+                self.budget.bytes() - self.bytes,
+            )
+            .await
+        {
             Ok(rows) => rows,
             Err(error) => return self.fail(error),
         };
@@ -534,7 +547,12 @@ mod tests {
     }
 
     impl Materialize for FakeMaterializer {
-        fn materialize_async(&self, parameters: Vec<Parameter>) -> local::DbFuture<'_, Vec<Row>> {
+        fn materialize_async(
+            &self,
+            parameters: Vec<Parameter>,
+            _remaining_rows: usize,
+            _remaining_bytes: usize,
+        ) -> local::DbFuture<'_, Vec<Row>> {
             self.calls.borrow_mut().push(parameters);
             let response = self
                 .responses
@@ -616,6 +634,41 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn materializer_receives_remaining_rows_and_bytes_for_each_page() {
+        struct Probe(Rc<RefCell<Vec<(usize, usize)>>>);
+        impl Materialize for Probe {
+            fn materialize_async(
+                &self,
+                _: Vec<Parameter>,
+                rows: usize,
+                bytes: usize,
+            ) -> local::DbFuture<'_, Vec<Row>> {
+                self.0.borrow_mut().push((rows, bytes));
+                Box::pin(async { Ok(vec![row(1)]) })
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let continuation = |previous: Option<&D1PagedPage>| {
+            if previous.is_some_and(|page| page.page_index() == 1) {
+                Ok(None)
+            } else {
+                Ok(Some(Vec::new()))
+            }
+        };
+        let pages = collect(stream(
+            Box::new(Probe(Rc::clone(&seen))),
+            continuation,
+            1,
+            budget(3, 100, 3),
+        ));
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            *seen.borrow(),
+            vec![(3, 100), (2, 100 - row(1).encoded_bytes().unwrap())]
+        );
     }
 
     #[test]

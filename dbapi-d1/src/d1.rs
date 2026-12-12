@@ -257,14 +257,19 @@ struct D1Materializer {
 }
 
 impl Materialize for D1Materializer {
-    fn materialize_async(&self, parameters: Vec<Parameter>) -> local::DbFuture<'_, Vec<Row>> {
+    fn materialize_async(
+        &self,
+        parameters: Vec<Parameter>,
+        remaining_rows: usize,
+        remaining_bytes: usize,
+    ) -> local::DbFuture<'_, Vec<Row>> {
         Box::pin(async move {
             fetch_rows(
                 &self.database,
                 &self.sql,
                 &parameters,
                 self.page_size,
-                self.budget,
+                PageBudget::new(remaining_rows, remaining_bytes, self.budget.max_pages())?,
             )
             .await
         })

@@ -438,8 +438,15 @@ impl fmt::Debug for MySqlSession {
 
 impl MySqlSession {
     async fn acquire(pool: &AsyncPool<MySqlManager>, dialect: Dialect) -> Result<Self, DbError> {
-        let connection = pool.acquire().await?;
-        Self::from_lease(connection, dialect).await
+        let deadline = tokio::time::Instant::now()
+            .checked_add(pool.config().connect_timeout)
+            .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+        tokio::time::timeout_at(deadline, async {
+            let connection = pool.acquire().await?;
+            Self::from_lease(connection, dialect).await
+        })
+        .await
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
     }
 
     async fn from_lease(
@@ -1423,6 +1430,75 @@ mod checkout_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn setup_verification_uses_checkout_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn packet(socket: &mut tokio::net::TcpStream, seq: u8, body: &[u8]) {
+            let length = u32::try_from(body.len()).unwrap().to_le_bytes();
+            socket
+                .write_all(&[length[0], length[1], length[2], seq])
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+        async fn read(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut header = [0; 4];
+            socket.read_exact(&mut header).await.unwrap();
+            let length = usize::from(header[0])
+                | (usize::from(header[1]) << 8)
+                | (usize::from(header[2]) << 16);
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            body
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (setup_sent, setup_seen) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Protocol 4.1, secure connection, plugin auth, length-encoded auth, deprecated EOF.
+            let caps: u32 =
+                1 | (1 << 9) | (1 << 13) | (1 << 15) | (1 << 19) | (1 << 21) | (1 << 24);
+            let mut greeting = vec![10];
+            greeting.extend_from_slice(b"8.4.0\0");
+            greeting.extend_from_slice(&1u32.to_le_bytes());
+            greeting.extend_from_slice(b"01234567\0");
+            greeting.extend_from_slice(&caps.to_le_bytes()[..2]);
+            greeting.push(45);
+            greeting.extend_from_slice(&2u16.to_le_bytes());
+            greeting.extend_from_slice(&caps.to_le_bytes()[2..]);
+            greeting.push(21);
+            greeting.extend_from_slice(&[0; 10]);
+            greeting.extend_from_slice(b"890123456789\0mysql_native_password\0");
+            packet(&mut socket, 0, &greeting).await;
+            read(&mut socket).await;
+            packet(&mut socket, 2, &[0, 0, 0, 2, 0, 0, 0]).await;
+            let setup = read(&mut socket).await;
+            assert_eq!(&setup[1..], b"SET SESSION autocommit = 1");
+            setup_sent.send(()).unwrap();
+            // No setup reply: the client must close this incomplete checkout itself.
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+        });
+        let config = MySqlConfig::plaintext_loopback("127.0.0.1", port, "app", "appdb")
+            .unwrap()
+            .acquire_timeout(std::time::Duration::from_millis(100));
+        let (wire_config, pool_config) = config.into_wire_and_pool_config().unwrap();
+        let pool = neotales_dbapi::pool::AsyncPool::new(
+            super::MySqlManager {
+                wire_config,
+                tls_connector: None,
+            },
+            pool_config,
+        )
+        .unwrap();
+        let result = super::MySqlSession::acquire(&pool, neotales_dbapi::Dialect::MySql).await;
+        setup_seen.await.unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
+        pool.wait_for_cleanup().await.unwrap();
+        assert_eq!(pool.unused_slots(), pool.config().max_connections);
+        peer.await.unwrap();
+    }
     use super::{
         DecodePolicy, MySqlConfig, MySqlTls, check_arity, check_no_executable_comment,
         check_no_implicit_commit, check_no_indirect_execution, check_no_session_state_change,

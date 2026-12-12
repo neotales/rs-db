@@ -87,6 +87,24 @@ impl From<std::convert::Infallible> for Error {
     }
 }
 
+impl Error {
+    /// Returns the structured remote statement code without parsing server messages.
+    #[cfg(feature = "hrana")]
+    pub fn hrana_code(&self) -> Option<&str> {
+        use crate::hrana::{CursorResponseError, HranaError};
+        let Self::Hrana(error) = self else {
+            return None;
+        };
+        match error.downcast_ref::<HranaError>()? {
+            HranaError::StreamError(error) => Some(&error.code),
+            HranaError::CursorError(CursorResponseError::StepError { error, .. }) => {
+                Some(&error.code)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(feature = "core")]
 pub(crate) fn error_from_handle(raw: *mut libsql_sys::ffi::sqlite3) -> String {
     let errmsg = unsafe { libsql_sys::ffi::sqlite3_errmsg(raw) };

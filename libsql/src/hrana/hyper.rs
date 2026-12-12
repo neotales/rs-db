@@ -341,6 +341,7 @@ mod origin_tests {
 
 #[derive(Clone, Debug)]
 pub struct HttpSender {
+    cleanup: Arc<crate::RemoteCleanup>,
     inner: Client<ConnectorService, Full<Bytes>>,
     origin: Option<url::Url>,
     version: HeaderValue,
@@ -368,6 +369,7 @@ impl HttpSender {
 
         let inner = Client::builder(TokioExecutor::new()).build(connector);
         Ok(Self {
+            cleanup: crate::RemoteCleanup::new(2, Duration::from_secs(5)),
             inner,
             origin: url::Url::parse(&crate::util::coerce_url_scheme(base_url.to_owned())).ok(),
             version,
@@ -457,11 +459,13 @@ impl HttpSend for HttpSender {
     }
 
     fn oneshot(self, url: Arc<str>, auth: Arc<zeroize::Zeroizing<String>>, body: String) {
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(self.send(url, auth, body));
-        } else {
-            tracing::warn!("could not send request because no runtime was available");
-        }
+        let cleanup = Arc::clone(&self.cleanup);
+        let report = Arc::clone(&cleanup);
+        cleanup.spawn(async move {
+            if self.send(url, auth, body).await.is_err() {
+                report.record_failure();
+            }
+        });
     }
 }
 
@@ -503,6 +507,9 @@ impl HttpConnection<HttpSender> {
 
 #[async_trait::async_trait]
 impl Conn for HttpConnection<HttpSender> {
+    fn remote_cleanup(&self) -> Option<Arc<crate::RemoteCleanup>> {
+        Some(Arc::clone(&self.transport().cleanup))
+    }
     async fn execute(&self, sql: &str, params: Params) -> crate::Result<u64> {
         self.current_stream().execute(sql, params).await
     }
@@ -527,6 +534,7 @@ impl Conn for HttpConnection<HttpSender> {
         &self,
         tx_behavior: crate::TransactionBehavior,
     ) -> crate::Result<crate::transaction::Transaction> {
+        let cleanup = Arc::clone(&self.transport().cleanup);
         let stream = self.open_stream();
         let mut tx = HttpTransaction::open(stream, tx_behavior)
             .await
@@ -536,22 +544,22 @@ impl Conn for HttpConnection<HttpSender> {
             conn: crate::Connection {
                 conn: Arc::new(tx.stream().clone()),
             },
-            close: Some(Box::new(|| {
+            close: Some(Box::new(move || {
                 // make sure that Hrana connection is closed and all uncommitted changes
                 // are rolled back when we're about to drop the transaction
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     // transaction will rollback automatically after timeout on the server side
                     // this is gracefull rollback on best-effort basis
-                    rt.spawn(async move {
+                    let report = Arc::clone(&cleanup);
+                    cleanup.spawn(async move {
                         let success = tx.rollback().await.is_ok();
                         drop(tx);
                         if success {
                             tracing::trace!("transaction rollback cleanup finished");
                         } else {
+                            report.record_failure();
                             tracing::trace!("transaction rollback cleanup failed");
                         }
                     });
-                }
             })),
         })
     }

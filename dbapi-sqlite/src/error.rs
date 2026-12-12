@@ -56,6 +56,7 @@ fn map_sqlite_code(code: ErrorCode, extended_code: i32) -> DbError {
             ErrorCode::TooBig => ErrorKind::Overflow,
             ErrorCode::TypeMismatch => ErrorKind::Decode,
             ErrorCode::ApiMisuse | ErrorCode::ParameterOutOfRange => ErrorKind::InvalidArgument,
+            ErrorCode::Unknown if extended_code & 0xff == 1 => ErrorKind::InvalidArgument,
             ErrorCode::AuthorizationForStatementDenied | ErrorCode::NoLargeFileSupport => {
                 ErrorKind::Unsupported
             }
@@ -79,11 +80,7 @@ pub(crate) fn map_write_error(error: &SqliteError) -> DbError {
     if matches!(error, SqliteError::ExecuteReturnedResults)
         || matches!(
             mapped.kind(),
-            ErrorKind::Connection
-                | ErrorKind::Timeout
-                | ErrorKind::Cancelled
-                | ErrorKind::Decode
-                | ErrorKind::Overflow
+            ErrorKind::Connection | ErrorKind::Timeout | ErrorKind::Cancelled | ErrorKind::Decode
         )
     {
         mapped.with_kind(ErrorKind::WriteOutcomeUnknown)

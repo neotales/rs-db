@@ -422,7 +422,7 @@ pub(crate) fn unwrap_err(batch_res: &BatchResult) -> crate::Result<()> {
         .step_errors
         .iter()
         .find_map(|e| e.clone())
-        .map(|e| Err(crate::Error::Hrana(Box::new(HranaError::Api(e.message)))))
+        .map(|e| Err(crate::Error::Hrana(Box::new(HranaError::StreamError(e)))))
         .unwrap_or(Ok(()))
 }
 

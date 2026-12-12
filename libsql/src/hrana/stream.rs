@@ -583,9 +583,34 @@ where
 
     let mut buf = BytesMut::new();
     while let Some(chunk) = stream.next().await {
-        buf.extend_from_slice(&chunk.map_err(|e| HranaError::Http(e.to_string()))?);
+        let chunk = chunk.map_err(|e| HranaError::Http(e.to_string()))?;
+        if chunk.len() > (16 * 1024 * 1024usize).saturating_sub(buf.len()) {
+            return Err(HranaError::Http("response exceeds ingress limit".into()));
+        }
+        buf.extend_from_slice(&chunk);
     }
     Ok(buf.freeze())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pipeline_response_has_a_finite_aggregate_ceiling() {
+        let chunks = futures::stream::iter([
+            Ok(Bytes::from(vec![b' '; 8 * 1024 * 1024])),
+            Ok(Bytes::from(vec![b' '; 8 * 1024 * 1024])),
+            Ok(Bytes::from_static(b"x")),
+        ]);
+        assert!(stream_to_bytes(chunks).await.is_err());
+    }
+
+    #[test]
+    fn batch_conversion_keeps_structured_error_code() {
+        let batch: BatchResult = serde_json::from_str(r#"{"step_results":[null],"step_errors":[{"code":"SQLITE_CONSTRAINT_UNIQUE","message":"rejected"}]}"#).unwrap();
+        assert_eq!(crate::hrana::unwrap_err(&batch).unwrap_err().hrana_code(), Some("SQLITE_CONSTRAINT_UNIQUE"));
+    }
 }
 
 #[derive(Debug, Clone)]

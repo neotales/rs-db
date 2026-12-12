@@ -42,7 +42,7 @@ pub(crate) async fn build_tls_config(
         .ok_or_else(connection)?;
     let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
         .await
-        .map_err(|_| connection())??;
+        .map_err(|_| DbError::new(ErrorKind::Timeout))??;
     // Explicit ring policy matches the other first-party transports.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -67,7 +67,7 @@ pub(crate) async fn connect(
         connect_native(config, cached_tls, deadline),
     )
     .await
-    .map_err(|_| connection())??;
+    .map_err(|_| DbError::new(ErrorKind::Timeout))??;
     verify_version(&client, remaining(deadline)).await?;
     Ok(client)
 }
@@ -117,7 +117,7 @@ async fn connect_plaintext(
         tokio::net::lookup_host((config.configured_host(), config.configured_port())),
     )
     .await
-    .map_err(|_| connection())?
+    .map_err(|_| DbError::new(ErrorKind::Timeout))?
     .map_err(|_| connection())?
     .collect::<Vec<_>>();
     if addresses.is_empty() {
@@ -143,7 +143,7 @@ async fn connect_plaintext_address(
 ) -> Result<Client, DbError> {
     let stream = tokio::time::timeout(remaining(deadline), TcpStream::connect(address))
         .await
-        .map_err(|_| connection())?
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
         .map_err(|_| connection())?;
     // The config only admits numeric loopback, but verify the actual peer as well so a proxy
     // or unusual resolver cannot turn this into a non-loopback cleartext connection.
@@ -162,7 +162,7 @@ async fn connect_plaintext_address(
         Client::connect_stream(read, write, options.clone()),
     )
     .await
-    .map_err(|_| connection())?
+    .map_err(|_| DbError::new(ErrorKind::Timeout))?
     .map_err(|_| connection())
 }
 
@@ -177,7 +177,7 @@ async fn connect_tls(
     } else {
         let roots = tokio::time::timeout(remaining(deadline), config.read_roots())
             .await
-            .map_err(|_| connection())??;
+            .map_err(|_| DbError::new(ErrorKind::Timeout))??;
         #[allow(deprecated)] // Explicit workspace ring policy.
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let built = rustls::ClientConfig::builder_with_provider(provider)
@@ -195,12 +195,12 @@ async fn connect_tls(
         TcpStream::connect((config.configured_host(), config.configured_port())),
     )
     .await
-    .map_err(|_| connection())?
+    .map_err(|_| DbError::new(ErrorKind::Timeout))?
     .map_err(|_| connection())?;
     stream.set_nodelay(true).map_err(|_| connection())?;
     let stream = tokio::time::timeout(remaining(deadline), connector.connect(name, stream))
         .await
-        .map_err(|_| connection())?
+        .map_err(|_| DbError::new(ErrorKind::Timeout))?
         .map_err(|_| connection())?;
     let (read, write) = tokio::io::split(stream);
     // Bound the native hello and initial `SET` exchange after the TLS handshake as well.
@@ -209,7 +209,7 @@ async fn connect_tls(
         Client::connect_stream(read, write, options),
     )
     .await
-    .map_err(|_| connection())?
+    .map_err(|_| DbError::new(ErrorKind::Timeout))?
     .map_err(|_| connection())
 }
 
@@ -224,7 +224,7 @@ async fn verify_version(client: &Client, timeout: Duration) -> Result<(), DbErro
     };
     let collected = tokio::time::timeout(timeout, work)
         .await
-        .map_err(|_| connection())??;
+        .map_err(|_| DbError::new(ErrorKind::Timeout))??;
     if !collected.connection_clean {
         return Err(connection());
     }

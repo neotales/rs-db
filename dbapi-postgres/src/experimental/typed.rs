@@ -17,6 +17,12 @@ pub(super) fn error(kind: ErrorKind) -> DbError {
     DbError::new(kind).with_driver("postgres")
 }
 
+fn incomplete_local_result(error: DbError) -> DbError {
+    // No terminal command status has been consumed; even a local RETURNING bound can
+    // interrupt a statement whose effects are already durable.
+    error.with_kind(ErrorKind::WriteOutcomeUnknown)
+}
+
 pub(super) fn classify_sqlstate(code: Option<&str>, dispatched: bool) -> DbError {
     let parsed_state = code.and_then(SqlState::from_ascii);
     let mut err = match code {
@@ -629,8 +635,11 @@ impl Lease {
                 .await
                 .map_err(|cause| driver_error(&cause, true))?
             {
-                let detached = detach(&row, &shared_names, &collector, limit.bytes(), policy)?;
-                collector.push_row(detached)?;
+                let detached = detach(&row, &shared_names, &collector, limit.bytes(), policy)
+                    .map_err(incomplete_local_result)?;
+                collector
+                    .push_row(detached)
+                    .map_err(incomplete_local_result)?;
             }
             completed(
                 stream.command_tag(),
@@ -1024,6 +1033,168 @@ fn decode_pg_rich_cell(
 
 #[cfg(test)]
 mod tests {
+    async fn backend_message(socket: &mut tokio::net::TcpStream, tag: u8, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(&[tag]).await.unwrap();
+        socket
+            .write_all(&u32::try_from(body.len() + 4).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        socket.write_all(body).await.unwrap();
+    }
+
+    async fn frontend_message(socket: &mut tokio::net::TcpStream) -> Option<u8> {
+        use tokio::io::AsyncReadExt;
+        let tag = socket.read_u8().await.ok()?;
+        let length = socket.read_u32().await.unwrap();
+        assert!((4..=4096).contains(&length));
+        let mut body = vec![0; usize::try_from(length - 4).unwrap()];
+        socket.read_exact(&mut body).await.unwrap();
+        Some(tag)
+    }
+
+    async fn returning_peer(mut socket: tokio::net::TcpStream, preflight: bool) {
+        use tokio::io::AsyncReadExt;
+        let length = socket.read_u32().await.unwrap();
+        let mut startup = vec![0; usize::try_from(length - 4).unwrap()];
+        socket.read_exact(&mut startup).await.unwrap();
+        backend_message(&mut socket, b'R', &0u32.to_be_bytes()).await;
+        backend_message(&mut socket, b'K', &[0; 8]).await;
+        backend_message(&mut socket, b'Z', b"I").await;
+        // Parse, Describe, Sync: no Execute has been sent.
+        while frontend_message(&mut socket)
+            .await
+            .expect("prepare must reach Sync")
+            != b'S'
+        {}
+        backend_message(&mut socket, b'1', &[]).await;
+        backend_message(&mut socket, b't', &0u16.to_be_bytes()).await;
+        let count: u16 = if preflight { 2 } else { 1 };
+        let mut description = count.to_be_bytes().to_vec();
+        for name in ["id", "extra"].iter().take(usize::from(count)) {
+            description.extend_from_slice(name.as_bytes());
+            description.push(0);
+            description.extend_from_slice(&0u32.to_be_bytes());
+            description.extend_from_slice(&0u16.to_be_bytes());
+            description.extend_from_slice(&20u32.to_be_bytes()); // INT8
+            description.extend_from_slice(&8u16.to_be_bytes());
+            description.extend_from_slice(&(-1i32).to_be_bytes());
+            description.extend_from_slice(&0u16.to_be_bytes());
+        }
+        backend_message(&mut socket, b'T', &description).await;
+        backend_message(&mut socket, b'Z', b"I").await;
+        if preflight {
+            while let Some(tag) = frontend_message(&mut socket).await {
+                assert_ne!(
+                    tag, b'B',
+                    "column preflight must reject before Bind/Execute"
+                );
+                assert_ne!(tag, b'E');
+            }
+        } else {
+            while frontend_message(&mut socket)
+                .await
+                .expect("execute must reach Sync")
+                != b'S'
+            {}
+            backend_message(&mut socket, b'2', &[]).await;
+            for id in [1i64, 2] {
+                let mut row = 1u16.to_be_bytes().to_vec();
+                row.extend_from_slice(&8u32.to_be_bytes());
+                row.extend_from_slice(&id.to_be_bytes());
+                backend_message(&mut socket, b'D', &row).await;
+            }
+            // Deliberately withhold CommandComplete/ReadyForQuery.
+            while frontend_message(&mut socket).await.is_some() {}
+        }
+    }
+
+    #[tokio::test]
+    async fn returning_overflow_before_terminal_status_is_unknown_and_preflight_is_clean() {
+        use super::super::{Config, Lease, Pool, Profile, TransactionState, spawn_driver};
+        for preflight in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = tokio::spawn(async move {
+                returning_peer(listener.accept().await.unwrap().0, preflight).await;
+            });
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(port)
+                .user("app")
+                .dbname("app");
+            let pool = Pool::loopback_plaintext_for_tests(
+                config,
+                1,
+                Profile::normal(Duration::from_secs(2), Duration::from_millis(100)).unwrap(),
+            )
+            .unwrap();
+            // Build a lease around the real transport without unrelated initializer queries.
+            let (client, driver, canceller) = pool.establish().await.unwrap();
+            let permit = pool.0.slots.clone().acquire_owned().await.unwrap();
+            let connection = spawn_driver(client, driver, permit, canceller);
+            let mut lease = Lease {
+                pool,
+                connection: Some(connection),
+                in_flight: false,
+                poisoned: false,
+                transaction: TransactionState::Autocommit,
+            };
+            let limit = neotales_dbapi::RowLimit::new(1, 1024)
+                .unwrap()
+                .with_max_columns(1)
+                .unwrap();
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                lease.fetch("INSERT INTO t VALUES (1), (2) RETURNING id", &[], limit),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                if preflight {
+                    ErrorKind::Overflow
+                } else {
+                    ErrorKind::WriteOutcomeUnknown
+                }
+            );
+            drop(lease);
+            tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    #[test]
+    fn returning_local_overflow_is_unknown_but_preflight_and_sqlstate_are_not() {
+        use neotales_dbapi::collect::BoundedRowCollector;
+        use neotales_dbapi::{DbError, ErrorKind, Row, RowLimit, Value};
+        let mut collector = BoundedRowCollector::new(RowLimit::new(1, 1024).unwrap());
+        collector
+            .push_row(Row::new(vec![("id".into(), Value::I64(1))]).unwrap())
+            .unwrap();
+        let overflow = collector
+            .push_row(Row::new(vec![("id".into(), Value::I64(2))]).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            super::incomplete_local_result(overflow).kind(),
+            ErrorKind::WriteOutcomeUnknown
+        );
+        assert_eq!(
+            super::error(ErrorKind::Overflow).kind(),
+            ErrorKind::Overflow
+        );
+        assert_eq!(
+            super::classify_sqlstate(Some("22003"), true).kind(),
+            ErrorKind::Overflow
+        );
+        assert_eq!(
+            super::incomplete_local_result(DbError::new(ErrorKind::Decode)).kind(),
+            ErrorKind::WriteOutcomeUnknown
+        );
+    }
     use super::pg::types::{Kind, Type};
     use super::{
         DecodePolicy, PG_EPOCH_UNIX_DAYS, bind, decode_pg_cell, parameter_type, supported,

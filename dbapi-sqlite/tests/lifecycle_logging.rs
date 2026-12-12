@@ -139,7 +139,7 @@ fn a_permissive_capture_sees_no_sql_values_paths_or_errors() {
         QueryOptions::new(),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     assert!(!format!("{error:?}").contains(PATH_SENTINEL));
 
     drop(session);

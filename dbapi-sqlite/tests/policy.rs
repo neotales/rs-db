@@ -196,11 +196,14 @@ async fn unknown_write_outcomes_are_never_retried() {
         },
     );
 
-    // A statement that cannot be prepared is conservative for a possible write: its outcome is
-    // unknown, so the policy must not replay it even with an explicit replay-safe assertion.
+    inspector(&path)
+        .execute_batch("CREATE TABLE returning_probe(value INTEGER)")
+        .unwrap();
+    // ExecuteReturnedResults occurs after stepping the write, so the policy must
+    // not replay it even with an explicit replay-safe assertion.
     let error = db
         .execute_async(
-            "INSERT INTO missing_table VALUES (1)",
+            "INSERT INTO returning_probe VALUES (1) RETURNING value",
             QueryOptions::new().replay_safe(),
         )
         .await

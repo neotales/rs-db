@@ -10,7 +10,7 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncBufReadExt, Lines};
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
 
 #[derive(Serialize)]
@@ -88,7 +88,19 @@ pub struct ErrorEntry {
 }
 
 pub struct Cursor<S> {
-    stream: Lines<StreamReader<S, Bytes>>,
+    stream: FramedRead<StreamReader<S, Bytes>, LinesCodec>,
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_cursor_line_is_rejected_without_waiting_for_eof() {
+        let chunks = futures::stream::iter([Ok(Bytes::from(vec![b'x'; 8 * 1024 * 1024 + 1]))])
+            .chain(futures::stream::pending());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), Cursor::open(chunks)).await.unwrap().is_err());
+    }
 }
 
 impl<S> Cursor<S>
@@ -96,7 +108,7 @@ where
     S: Stream<Item = std::io::Result<Bytes>> + Unpin,
 {
     pub(super) async fn open(stream: S) -> Result<(Self, CursorResp)> {
-        let stream = StreamReader::new(stream).lines();
+        let stream = FramedRead::new(StreamReader::new(stream), LinesCodec::new_with_max_length(8 * 1024 * 1024));
         let mut cursor = Cursor { stream };
         match cursor.next_line().await? {
             None => Err(HranaError::CursorError(CursorResponseError::CursorClosed)),
@@ -112,9 +124,14 @@ where
         //FIXME: this is for the compatibility with the current libsql client API,
         //       which expects BatchResult to be returned
         let mut step_results = Vec::new();
-        let mut step_errors = Vec::new();
+        let step_errors = Vec::new();
 
-        while let Ok(mut step) = self.next_step().await {
+        loop {
+            let mut step = match self.next_step().await {
+                Ok(step) => step,
+                Err(HranaError::CursorError(CursorResponseError::CursorClosed)) => break,
+                Err(error) => return Err(error),
+            };
             let cols = step.state.cols.to_vec();
             let mut rows = Vec::new();
             while let Some(res) = step.next().await {
@@ -122,10 +139,7 @@ where
                     Ok(row) => {
                         rows.push(crate::hrana::proto::Row { values: row.inner });
                     }
-                    Err(err) => step_errors.push(Some(crate::hrana::proto::Error {
-                        message: err.to_string(),
-                        code: String::default(),
-                    })),
+                    Err(err) => return Err(err),
                 }
             }
             let affected_row_count = step.affected_rows() as u64;
@@ -173,7 +187,7 @@ where
     }
 
     fn poll_next_line(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<Option<String>>> {
-        let ret = ready!(Pin::new(&mut self.stream).poll_next_line(cx))
+        let ret = ready!(Pin::new(&mut self.stream).poll_next(cx)).transpose()
             .map_err(|e| HranaError::CursorError(CursorResponseError::Other(e.to_string())));
         Poll::Ready(ret)
     }
@@ -272,11 +286,9 @@ where
         match ready!(cursor.poll_next(cx)) {
             None => {
                 self.cursor = None;
-                Poll::Ready(None)
+                Poll::Ready(Some(Err(HranaError::CursorError(CursorResponseError::CursorClosed))))
             }
-            Some(Err(e)) => Poll::Ready(Some(Err(HranaError::CursorError(
-                CursorResponseError::Other(e.to_string()),
-            )))),
+            Some(Err(e)) => Poll::Ready(Some(Err(e))),
             Some(Ok(entry)) => {
                 let result = self.state.update(entry);
                 if result.is_none() {
@@ -386,7 +398,7 @@ where
         match ready!(cursor.poll_next(cx)) {
             None => {
                 self.cursor = None;
-                Poll::Ready(None)
+                Poll::Ready(Some(Err(HranaError::CursorError(CursorResponseError::CursorClosed))))
             }
             Some(Err(e)) => Poll::Ready(Some(Err(e))),
             Some(Ok(entry)) => {
@@ -441,6 +453,27 @@ impl CursorStepState {
 
 #[cfg(test)]
 mod test {
+    #[tokio::test]
+    async fn batch_and_cursor_step_errors_preserve_codes_and_reject_truncation() {
+        use crate::hrana::cursor::Cursor;
+        use futures::StreamExt;
+        for begin in [false, true] {
+            let mut entries = vec![serde_json::json!({"baton":null,"base_url":null})];
+            if begin {
+                entries.push(serde_json::json!({"type":"step_begin","step":0,"cols":[]}));
+            }
+            entries.push(serde_json::json!({"type":"step_error","step":0,"error":{"code":"SQLITE_CONSTRAINT_UNIQUE","message":"rejected"}}));
+            let (cursor, _) = Cursor::open(byte_stream(entries)).await.unwrap();
+            let error: crate::Error = cursor.into_batch_result().await.unwrap_err().into();
+            assert_eq!(error.hrana_code(), Some("SQLITE_CONSTRAINT_UNIQUE"));
+        }
+        let (cursor, _) = Cursor::open(byte_stream(vec![
+            serde_json::json!({"baton":null,"base_url":null}),
+            serde_json::json!({"type":"step_begin","step":0,"cols":[]}),
+        ])).await.unwrap();
+        let mut step = cursor.next_step_owned().await.unwrap();
+        assert!(step.next().await.unwrap().is_err(), "EOF without StepEnd is incomplete");
+    }
     use crate::hrana::cursor::Cursor;
     use crate::rows::RowInner;
     use crate::Value;

@@ -241,15 +241,6 @@ impl<'a> Cursor<'a> {
         let len = usize::try_from(len).map_err(|_| DbError::new(ErrorKind::Overflow))?;
         self.read_bytes(len).map(Some)
     }
-
-    pub(crate) fn read_lenenc_string(&mut self) -> Result<String, DbError> {
-        let bytes = self
-            .read_lenenc_bytes()?
-            .ok_or_else(|| DbError::new(ErrorKind::Connection))?;
-        std::str::from_utf8(bytes)
-            .map(ToOwned::to_owned)
-            .map_err(|_| DbError::new(ErrorKind::Decode))
-    }
 }
 
 pub(crate) fn write_lenenc_int(buf: &mut BytesMut, value: u64) {
@@ -347,6 +338,24 @@ where
     S: AsyncRead + Unpin,
 {
     let mut payload = Vec::new();
+    read_packet_into(stream, seq, max_bytes, &mut payload).await?;
+    Ok(payload)
+}
+
+pub(crate) async fn read_packet_into<S>(
+    stream: &mut S,
+    seq: &mut u8,
+    max_bytes: usize,
+    payload: &mut Vec<u8>,
+) -> Result<(), DbError>
+where
+    S: AsyncRead + Unpin,
+{
+    if payload.capacity() > 64 * 1024 {
+        *payload = Vec::new();
+    } else {
+        payload.clear();
+    }
     loop {
         let mut header = [0u8; 4];
         stream
@@ -371,7 +380,7 @@ where
             .await
             .map_err(|e| map_io(&e))?;
         if len < MAX_PACKET_LEN {
-            return Ok(payload);
+            return Ok(());
         }
     }
 }

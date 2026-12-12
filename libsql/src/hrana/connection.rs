@@ -78,6 +78,10 @@ where
         &self.0.conn_stream
     }
 
+    pub(crate) fn transport(&self) -> &T {
+        &self.0.inner
+    }
+
     pub(crate) fn open_stream(&self) -> HranaStream<T> {
         let client = self.0.deref();
         HranaStream::open(

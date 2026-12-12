@@ -156,7 +156,7 @@ async fn durable_policy_verifies_a_replacement_connection() {
     let mut first = provider.acquire_sqlite().await.unwrap();
     first
         .execute_trusted_script_async(
-            "CREATE TEMP TABLE connection_marker(value INTEGER);",
+            "CREATE TEMP TABLE connection_marker(value INTEGER); CREATE TABLE write_probe(value INTEGER);",
             QueryOptions::new(),
         )
         .await
@@ -165,7 +165,7 @@ async fn durable_policy_verifies_a_replacement_connection() {
     assert_eq!(
         first
             .execute_async(
-                "INSERT INTO main.missing_table VALUES (1)",
+                "INSERT INTO main.write_probe VALUES (1) RETURNING value",
                 QueryOptions::new()
             )
             .await
@@ -179,8 +179,8 @@ async fn durable_policy_verifies_a_replacement_connection() {
     let (journal_mode, synchronous) = pragmas(replacement.as_mut()).await;
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
     assert_eq!(synchronous, 2);
-    // A temp table lives on one physical connection. Its absence proves this is a replacement,
-    // not the discarded connection, and the readback above proves the replacement was verified.
+    // The uncertain execution discards the physical worker; the replacement is verified
+    // above and must not expose the preceding borrower's temporary objects.
     assert_eq!(
         replacement
             .fetch_all_async(
@@ -190,7 +190,7 @@ async fn durable_policy_verifies_a_replacement_connection() {
             .await
             .unwrap_err()
             .kind(),
-        ErrorKind::WriteOutcomeUnknown
+        ErrorKind::InvalidArgument
     );
 }
 

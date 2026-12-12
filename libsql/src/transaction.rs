@@ -25,12 +25,17 @@ pub struct Transaction {
 impl Transaction {
     /// Consume this transaction and commit.
     pub async fn commit(mut self) -> Result<()> {
-        self.inner.commit().await
+        self.inner.commit().await?;
+        // A confirmed terminal operation has no drop-triggered rollback work.
+        self.close.take();
+        Ok(())
     }
 
     /// Consume this transaction and rollback.
     pub async fn rollback(mut self) -> Result<()> {
-        self.inner.rollback().await
+        self.inner.rollback().await?;
+        self.close.take();
+        Ok(())
     }
 }
 

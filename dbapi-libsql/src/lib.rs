@@ -201,6 +201,29 @@ fn map_code(code: i32) -> DbError {
 #[allow(clippy::needless_pass_by_value)]
 fn map_error(error: libsql::Error) -> DbError {
     use libsql::Error;
+    if let Some(code) = error.hrana_code() {
+        let numeric = match code {
+            "SQLITE_CONSTRAINT_UNIQUE" => Some(2067),
+            "SQLITE_CONSTRAINT_PRIMARYKEY" => Some(1555),
+            "SQLITE_CONSTRAINT_FOREIGNKEY" => Some(787),
+            "SQLITE_CONSTRAINT_NOTNULL" => Some(1299),
+            "SQLITE_CONSTRAINT_CHECK" => Some(275),
+            code if code == "SQLITE_CONSTRAINT" || code.starts_with("SQLITE_CONSTRAINT_") => {
+                Some(19)
+            }
+            code if code == "SQLITE_BUSY" || code.starts_with("SQLITE_BUSY_") => Some(5),
+            code if code == "SQLITE_LOCKED" || code.starts_with("SQLITE_LOCKED_") => Some(6),
+            "SQLITE_ERROR" | "SQL_PARSE_ERROR" | "SQLITE_MISUSE" | "ARGS_INVALID" => Some(1),
+            "SQLITE_TOOBIG" => Some(18),
+            "SQLITE_MISMATCH" => Some(20),
+            "SQLITE_RANGE" => Some(25),
+            _ => None,
+        };
+        if let Some(numeric) = numeric {
+            return map_code(numeric);
+        }
+        return libsql_error(ErrorKind::Server);
+    }
     match error {
         Error::SqliteFailure(code, _) | Error::RemoteSqliteFailure(code, _, _) => map_code(code),
         Error::Misuse(_)
@@ -290,6 +313,8 @@ pub struct LibsqlPoolProvider {
     database: Arc<libsql::Database>,
     permits: Arc<Semaphore>,
     acquire_timeout: Duration,
+    cleanup: Arc<libsql::RemoteCleanup>,
+    remote_cleanups: Arc<std::sync::Mutex<Vec<std::sync::Weak<libsql::RemoteCleanup>>>>,
 }
 
 impl fmt::Debug for LibsqlPoolProvider {
@@ -323,6 +348,13 @@ impl LibsqlPoolProvider {
             silent(connection.query("SELECT 1", ()))
                 .await
                 .map_err(map_error)?;
+            let cleanup = connection.remote_cleanup();
+            drop(connection);
+            if let Some(cleanup) = cleanup
+                && !cleanup.wait().await
+            {
+                return Err(connection_error());
+            }
             Ok::<(), DbError>(())
         };
         match tokio::time::timeout(config.acquire_timeout, probe).await {
@@ -333,6 +365,11 @@ impl LibsqlPoolProvider {
             database,
             permits: Arc::new(Semaphore::new(config.max_connections as usize)),
             acquire_timeout: config.acquire_timeout,
+            cleanup: libsql::RemoteCleanup::new(
+                config.max_connections as usize,
+                Duration::from_secs(12),
+            ),
+            remote_cleanups: Arc::default(),
         })
     }
 
@@ -356,9 +393,23 @@ impl LibsqlPoolProvider {
             Err(_) => return Err(DbError::new(ErrorKind::Timeout)),
         };
         let connection = self.database.connect().map_err(map_error)?;
+        if self.permits.is_closed() {
+            return Err(connection_error());
+        }
+        let remote_cleanup = connection.remote_cleanup();
+        if let Some(cleanup) = &remote_cleanup {
+            let mut owners = self
+                .remote_cleanups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            owners.retain(|owner| owner.strong_count() != 0);
+            owners.push(Arc::downgrade(cleanup));
+        }
         Ok(LibsqlSession {
+            remote_cleanup,
+            cleanup: Arc::clone(&self.cleanup),
             connection: Some(connection),
-            _permit: permit,
+            permit: Some(permit),
             interrupted: Arc::new(AtomicBool::new(false)),
             poisoned: false,
         })
@@ -375,6 +426,33 @@ impl LibsqlPoolProvider {
 }
 
 impl Pool for LibsqlPoolProvider {
+    fn close(&self) {
+        self.permits.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        Box::pin(async move {
+            // A poisoned session can still be held by its caller while its driver
+            // cleanup runs. Observe those owners as well as dropped-session joiners.
+            let owners: Vec<_> = self
+                .remote_cleanups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
+            let mut clean = true;
+            for owner in owners {
+                clean &= owner.wait().await;
+            }
+            if self.cleanup.wait().await && clean {
+                Ok(())
+            } else {
+                Err(DbError::new(ErrorKind::Timeout))
+            }
+        })
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::LibSql)
     }
@@ -401,9 +479,28 @@ impl Pool for LibsqlPoolProvider {
 /// remote statement failed is poisoned and refuses further calls; acquire a new session instead.
 pub struct LibsqlSession {
     connection: Option<Connection>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    remote_cleanup: Option<Arc<libsql::RemoteCleanup>>,
+    cleanup: Arc<libsql::RemoteCleanup>,
     interrupted: Arc<AtomicBool>,
     poisoned: bool,
+}
+
+impl Drop for LibsqlSession {
+    fn drop(&mut self) {
+        // Dropping the driver initiates rollback/close synchronously. Keep admission
+        // capacity until its tracked tasks have completed or been cancelled.
+        self.connection.take();
+        if let (Some(remote), Some(permit)) = (self.remote_cleanup.take(), self.permit.take()) {
+            let cleanup = Arc::clone(&self.cleanup);
+            self.cleanup.spawn(async move {
+                if !remote.wait().await {
+                    cleanup.record_failure();
+                }
+                drop(permit);
+            });
+        }
+    }
 }
 
 impl fmt::Debug for LibsqlSession {
@@ -466,15 +563,15 @@ impl LibsqlSession {
             if col_count > limit.max_columns() {
                 return Err(DbError::new(ErrorKind::Overflow));
             }
-            let names = if let Some(cached) = &shared_names
-                && cached.len() == col_count
-                && (0..row.column_count()).all(|index| {
-                    cached
-                        .get(usize::try_from(index).unwrap_or(usize::MAX))
-                        .is_some_and(|name| {
-                            name.as_ref() == row.column_name(index).unwrap_or_default()
-                        })
-                }) {
+            // HranaRows owns exactly one OwnedCursorStep. Its immutable Arc schema is
+            // shared by all rows; a new StepBegin within that step is a driver error.
+            if shared_names
+                .as_ref()
+                .is_some_and(|names| names.len() != col_count)
+            {
+                return Err(DbError::new(ErrorKind::Decode));
+            }
+            let names = if let Some(cached) = &shared_names {
                 Arc::clone(cached)
             } else {
                 let built: Arc<[Arc<str>]> = (0..row.column_count())
@@ -1236,6 +1333,149 @@ impl Drop for Flight {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn remote_step_error_fixtures_preserve_definitive_codes_including_batches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (code, expected) in [
+            (
+                "SQLITE_CONSTRAINT_UNIQUE",
+                neotales_dbapi::ErrorKind::Constraint,
+            ),
+            ("SQLITE_BUSY_RECOVERY", neotales_dbapi::ErrorKind::Busy),
+            ("SQLITE_ERROR", neotales_dbapi::ErrorKind::InvalidArgument),
+        ] {
+            for batch in [false, true] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoint = format!("http://{}", listener.local_addr().unwrap());
+                let peer = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    loop {
+                        let mut buffer = [0; 4096];
+                        let count = socket.read(&mut buffer).await.unwrap();
+                        assert!(count > 0);
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+                            let headers = std::str::from_utf8(&request[..end]).unwrap();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    key.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            if request.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let body = serde_json::json!({"baton":null,"base_url":null,"results":[
+                        {"type":"ok","response":{"type":"batch","result":{"step_results":[null],"step_errors":[{"code":code,"message":"private detail"}]}}},
+                        {"type":"ok","response":{"type":"get_autocommit","is_autocommit":true}},
+                        {"type":"ok","response":{"type":"close"}}
+                    ]}).to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                });
+                let database = libsql::Builder::new_remote(endpoint, String::new())
+                    .build()
+                    .await
+                    .unwrap();
+                let connection = database.connect().unwrap();
+                let error = if batch {
+                    match connection.execute_batch("INSERT INTO t VALUES (1)").await {
+                        Ok(_) => panic!("fixture should reject"),
+                        Err(error) => error,
+                    }
+                } else {
+                    connection
+                        .execute("INSERT INTO t VALUES (1)", ())
+                        .await
+                        .unwrap_err()
+                };
+                assert_eq!(error.hrana_code(), Some(code));
+                let mapped = super::map_write_error(error);
+                assert_eq!(mapped.kind(), expected);
+                assert!(!format!("{mapped:?}").contains("private detail"));
+                peer.await.unwrap();
+            }
+        }
+    }
+    async fn lazy_pool() -> super::LibsqlPoolProvider {
+        super::LibsqlPoolProvider {
+            database: std::sync::Arc::new(
+                libsql::Builder::new_remote("http://127.0.0.1:1".into(), String::new())
+                    .build()
+                    .await
+                    .unwrap(),
+            ),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            acquire_timeout: std::time::Duration::from_secs(1),
+            cleanup: libsql::RemoteCleanup::new(1, std::time::Duration::from_secs(12)),
+            remote_cleanups: std::sync::Arc::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn close_rejects_queued_waiter_and_clone() {
+        use neotales_dbapi::Pool;
+        let pool = lazy_pool().await;
+        let _held = pool.permits.acquire().await.unwrap();
+        let clone = pool.clone();
+        let waiter = tokio::spawn(async move { clone.acquire_libsql_session().await });
+        tokio::task::yield_now().await;
+        pool.close();
+        pool.close();
+        assert_eq!(
+            waiter.await.unwrap().unwrap_err().kind(),
+            neotales_dbapi::ErrorKind::Connection
+        );
+        assert_eq!(
+            pool.clone()
+                .acquire_libsql_session()
+                .await
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Connection
+        );
+    }
+
+    #[tokio::test]
+    async fn session_capacity_is_held_through_driver_cleanup() {
+        use neotales_dbapi::Pool;
+        let pool = lazy_pool().await;
+        let session = pool.acquire_libsql_session().await.unwrap();
+        let remote = session.remote_cleanup.as_ref().unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        remote.spawn(async move {
+            let _ = receive.await;
+        });
+        drop(session);
+        assert_eq!(pool.permits.available_permits(), 0);
+        send.send(()).unwrap();
+        pool.wait_for_cleanup_async().await.unwrap();
+        assert_eq!(pool.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_wait_observes_cleanup_even_while_session_is_still_owned() {
+        use neotales_dbapi::Pool;
+        let pool = lazy_pool().await;
+        let session = pool.acquire_libsql_session().await.unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        session.remote_cleanup.as_ref().unwrap().spawn(async move {
+            let _ = receive.await;
+        });
+        let clone = pool.clone();
+        let waiter = tokio::spawn(async move { clone.wait_for_cleanup_async().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        assert_eq!(pool.permits.available_permits(), 0);
+        send.send(()).unwrap();
+        waiter.await.unwrap().unwrap();
+        drop(session);
+        pool.wait_for_cleanup_async().await.unwrap();
+    }
     // Public configuration contract: reject malformed HTTP auth before connecting.
     #[test]
     fn token_controls_are_invalid_arguments() {

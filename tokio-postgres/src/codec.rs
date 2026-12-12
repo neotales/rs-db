@@ -5,6 +5,9 @@ use postgres_protocol::message::frontend::CopyData;
 use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
+// Independent of detached RowLimit: reject a declared frame before buffering its body.
+const MAX_BACKEND_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
 pub enum FrontendMessage {
     Raw(Bytes),
     CopyData(CopyData<Box<dyn Buf + Send>>),
@@ -60,6 +63,12 @@ impl Decoder for PostgresCodec {
 
         while let Some(header) = backend::Header::parse(&src[idx..])? {
             let len = header.len() as usize + 1;
+            if len > MAX_BACKEND_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend frame exceeds ingress limit",
+                ));
+            }
             if src[idx..].len() < len {
                 break;
             }
@@ -94,5 +103,20 @@ impl Decoder for PostgresCodec {
                 request_complete,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_declared_frame_is_rejected_without_body() {
+        let mut bytes = BytesMut::from(&b"D\x02\x00\x00\x00"[..]);
+        assert_eq!(
+            PostgresCodec.decode(&mut bytes).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(bytes.len(), 5);
     }
 }

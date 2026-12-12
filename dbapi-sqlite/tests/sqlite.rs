@@ -293,14 +293,14 @@ async fn row_and_byte_limits_fail_without_returning_partial_rows() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Overflow);
-    // The worker was discarded, so the next use reports the poisoned session.
+    // A local bound is a clean rejection; the connection remains intact.
     assert_eq!(
         session
             .fetch_all_async("SELECT 1", QueryOptions::new())
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Connection
+            .unwrap()
+            .len(),
+        1
     );
 
     let mut session = provider.acquire_async().await.unwrap();
@@ -468,7 +468,7 @@ async fn sqlite_policy_pool_preserves_immediate_transactions_and_sanitized_event
         .execute_async("INSERT INTO missing_table VALUES (1)", QueryOptions::new())
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     let event_snapshot = events.lock().unwrap().clone();
     assert!(event_snapshot.len() >= 3);
     assert!(event_snapshot.iter().all(|event| event.sql.is_none()));
@@ -478,19 +478,19 @@ async fn sqlite_policy_pool_preserves_immediate_transactions_and_sanitized_event
             .any(|event| event.outcome == TelemetryOutcome::Success)
     );
     assert!(
-        event_snapshot.iter().any(|event| {
-            event.outcome == TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
-        })
+        event_snapshot
+            .iter()
+            .any(|event| { event.outcome == TelemetryOutcome::Error(ErrorKind::InvalidArgument) })
     );
     assert_eq!(
         event_snapshot
             .iter()
             .filter(|event| {
-                event.outcome == TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
+                event.outcome == TelemetryOutcome::Error(ErrorKind::InvalidArgument)
             })
             .count(),
         1,
-        "a dispatched unknown write outcome must not be retried"
+        "a pre-execution rejection must not be retried"
     );
     let mut session = pool.acquire_sqlite_async().await.unwrap();
     let mut transaction = session.begin_immediate_async().await.unwrap();
@@ -498,7 +498,7 @@ async fn sqlite_policy_pool_preserves_immediate_transactions_and_sanitized_event
         .execute_async("INSERT INTO missing_table VALUES (2)", QueryOptions::new())
         .await
         .unwrap_err();
-    assert_eq!(transaction_error.kind(), ErrorKind::WriteOutcomeUnknown);
+    assert_eq!(transaction_error.kind(), ErrorKind::InvalidArgument);
     let _ = transaction.rollback_async().await;
     assert_eq!(
         events
@@ -506,7 +506,7 @@ async fn sqlite_policy_pool_preserves_immediate_transactions_and_sanitized_event
             .unwrap()
             .iter()
             .filter(|event| {
-                event.outcome == TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
+                event.outcome == TelemetryOutcome::Error(ErrorKind::InvalidArgument)
             })
             .count(),
         2,
@@ -568,7 +568,7 @@ async fn assert_cancellation_event(
                 event.outcome == TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
             })
             .count(),
-        3,
+        1,
         "dropping an in-flight query records an unknown outcome after dispatch"
     );
 }
@@ -601,7 +601,7 @@ async fn assert_sql_capture(provider: SqlitePoolProvider) {
     );
     assert_eq!(
         captured[0].outcome,
-        TelemetryOutcome::Error(ErrorKind::WriteOutcomeUnknown)
+        TelemetryOutcome::Error(ErrorKind::InvalidArgument)
     );
 }
 
@@ -684,7 +684,7 @@ fn sync_session_fetch_accounts_each_rows_names_and_payloads() {
 }
 
 #[tokio::test]
-async fn constraint_errors_are_sanitized_and_discard_the_worker() {
+async fn constraint_errors_are_sanitized_and_retain_the_worker() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("constraints.sqlite");
     let provider = provider(&path).await;
@@ -715,11 +715,11 @@ async fn constraint_errors_are_sanitized_and_discard_the_worker() {
     assert!(format!("{error:?}").find("same").is_none());
     assert_eq!(
         session
-            .execute_async("SELECT 1", QueryOptions::new())
+            .fetch_all_async("SELECT 1", QueryOptions::new())
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Connection
+            .unwrap()
+            .len(),
+        1
     );
 
     let mut session = provider.acquire_async().await.unwrap();

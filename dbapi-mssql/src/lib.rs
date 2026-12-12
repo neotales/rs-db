@@ -446,7 +446,9 @@ impl ConnectionManager for MssqlManager {
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(&self.host);
             let port = self.port;
-            let deadline = tokio::time::Instant::now() + self.connect_timeout;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(self.connect_timeout)
+                .ok_or_else(invalid)?;
             let cfg = Config::clone(&self.tiberius_config);
             let client = Box::pin(
                 async {
@@ -605,6 +607,15 @@ impl fmt::Debug for MssqlSession {
 
 impl MssqlSession {
     async fn acquire(pool: &AsyncPool<MssqlManager>) -> Result<Self, DbError> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(pool.config().connect_timeout)
+            .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+        tokio::time::timeout_at(deadline, Self::establish(pool))
+            .await
+            .map_err(|_| DbError::new(ErrorKind::Timeout))?
+    }
+
+    async fn establish(pool: &AsyncPool<MssqlManager>) -> Result<Self, DbError> {
         let mut connection = pool.acquire().await?;
         {
             let mut guard = connection.guard()?;
@@ -675,9 +686,7 @@ impl MssqlSession {
             .conn_mut()
             .query_one_i64_pair("SELECT CAST(@@TRANCOUNT AS BIGINT), CAST(XACT_STATE() AS BIGINT)")
             .await;
-        let Ok((count, state)) = res else {
-            return Err(DbError::new(ErrorKind::Connection));
-        };
+        let (count, state) = res?;
         if count == expected && state == expected {
             guard.finish(true);
             Ok(())
@@ -1282,11 +1291,11 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
                 return Err(error);
             }
             let flight = Flight::new(&this.session.interrupted);
-            if this.session.verify_transaction_state(1).await.is_err() {
+            if let Err(error) = this.session.verify_transaction_state(1).await {
                 this.session.invalidate();
                 this.session.in_transaction = false;
                 this.done = true;
-                return Err(DbError::new(ErrorKind::CommitOutcomeUnknown));
+                return Err(error);
             }
             let result = match this.session.connection.guard() {
                 Ok(mut guard) => {
@@ -3220,14 +3229,14 @@ fn decode_tiberius_row(
     if cols.len() > max_columns {
         return Err(DbError::new(ErrorKind::Overflow));
     }
-    let needs_refresh = shared_names.as_ref().is_none_or(|names| {
-        names.len() != cols.len()
-            || !names
-                .iter()
-                .zip(cols)
-                .all(|(cached, col)| cached.as_ref() == col.name())
-    });
-    if needs_refresh {
+    // ResultMetadata resets this cache at every result-set boundary.
+    if shared_names
+        .as_ref()
+        .is_some_and(|names| names.len() != cols.len())
+    {
+        return Err(DbError::new(ErrorKind::Decode));
+    }
+    if shared_names.is_none() {
         *shared_names = Some(
             cols.iter()
                 .map(|col| Arc::<str>::from(col.name()))
@@ -3402,7 +3411,8 @@ fn classify_mssql_code(code: u32) -> DbError {
     let base = match code {
         2601 | 2627 => DbError::constraint(ConstraintKind::Unique),
         515 => DbError::constraint(ConstraintKind::NotNull),
-        530 | 547 | 3621 => DbError::new(ErrorKind::Constraint),
+        547 => DbError::new(ErrorKind::Constraint),
+        8115 => DbError::new(ErrorKind::Overflow),
         // Lock deadlock, lock timeout, snapshot update conflict, transaction isolation errors.
         1205 | 1222 | 3960 | 3961 | 3971 => DbError::new(ErrorKind::Busy),
         // Azure SQL & SQL Server transient, failover, throttling, and serverless wakeup codes.
@@ -3424,6 +3434,22 @@ fn classify_mssql_code(code: u32) -> DbError {
         _ => DbError::new(ErrorKind::Server),
     };
     base.with_driver("mssql").with_numeric_code(i64::from(code))
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    #[test]
+    fn server_codes_do_not_confuse_termination_recursion_and_overflow() {
+        for code in [547, 2601, 2627, 515] {
+            assert_eq!(classify_mssql_code(code).kind(), ErrorKind::Constraint);
+        }
+        for code in [530, 3621] {
+            assert_eq!(classify_mssql_code(code).kind(), ErrorKind::Server);
+        }
+        assert_eq!(classify_mssql_code(8115).kind(), ErrorKind::Overflow);
+    }
 }
 
 fn map_error(error: tiberius::error::Error) -> DbError {

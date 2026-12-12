@@ -135,6 +135,20 @@ impl SqliteSession {
         self.worker = None;
     }
 
+    fn reject(&mut self, error: &DbError) {
+        if !matches!(
+            error.kind(),
+            ErrorKind::Constraint
+                | ErrorKind::Busy
+                | ErrorKind::Overflow
+                | ErrorKind::InvalidArgument
+                | ErrorKind::Unsupported
+                | ErrorKind::Server
+        ) {
+            self.invalidate();
+        }
+    }
+
     fn sender_and_interrupt(
         &self,
     ) -> Result<(std::sync::mpsc::Sender<Command>, Arc<InterruptHandle>), DbError> {
@@ -421,7 +435,7 @@ impl SqliteSession {
     /// discovering the conflict at commit.
     ///
     /// # Errors
-    /// Returns a sanitized provider error; a failed begin discards the worker.
+    /// Returns a sanitized provider error; clean rejections retain the worker.
     pub fn begin_immediate(&mut self) -> Result<Box<dyn SyncTransaction<'_> + '_>, DbError> {
         self.begin_sync(true)
     }
@@ -441,7 +455,7 @@ impl SqliteSession {
                 }))
             }
             Err(error) => {
-                self.invalidate();
+                self.reject(&error);
                 Err(error)
             }
         }
@@ -499,8 +513,8 @@ impl Session for SqliteSession {
             prepare_execute(&mut options)?;
             let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
             let result = self.dispatch_execute(sql, parameters, durable, false).await;
-            if result.is_err() {
-                self.invalidate();
+            if let Err(error) = &result {
+                self.reject(error);
             }
             result
         })
@@ -520,7 +534,7 @@ impl Session for SqliteSession {
             {
                 Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
                 Err(error) => {
-                    self.invalidate();
+                    self.reject(&error);
                     Err(error)
                 }
             }
@@ -536,8 +550,8 @@ impl Session for SqliteSession {
             prepare_script(&mut options)?;
             let (sql, durable) = self.prepare_script(sql)?;
             let result = self.dispatch_script(sql, durable, false).await;
-            if result.is_err() {
-                self.invalidate();
+            if let Err(error) = &result {
+                self.reject(error);
             }
             result
         })
@@ -562,7 +576,7 @@ impl Session for SqliteSession {
                     }) as Box<dyn Transaction<'a> + 'a>)
                 }
                 Err(error) => {
-                    self.invalidate();
+                    self.reject(&error);
                     Err(error)
                 }
             }
@@ -584,7 +598,7 @@ impl ImmediateTransaction for SqliteSession {
                     }) as Box<dyn Transaction<'a> + 'a>)
                 }
                 Err(error) => {
-                    self.invalidate();
+                    self.reject(&error);
                     Err(error)
                 }
             }
@@ -601,8 +615,8 @@ impl SyncSession for SqliteSession {
         prepare_execute(&mut options)?;
         let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
         let result = self.dispatch_execute_sync(sql, parameters, durable, false);
-        if result.is_err() {
-            self.invalidate();
+        if let Err(error) = &result {
+            self.reject(error);
         }
         result
     }
@@ -617,7 +631,7 @@ impl SyncSession for SqliteSession {
         match self.dispatch_fetch_sync(sql, parameters, limit, durable, false) {
             Ok(rows) => Ok(Box::new(SyncBufferedReader::new(rows))),
             Err(error) => {
-                self.invalidate();
+                self.reject(&error);
                 Err(error)
             }
         }
@@ -631,8 +645,8 @@ impl SyncSession for SqliteSession {
         prepare_script(&mut options)?;
         let (sql, durable) = self.prepare_script(sql)?;
         let result = self.dispatch_script_sync(sql, durable, false);
-        if result.is_err() {
-            self.invalidate();
+        if let Err(error) = &result {
+            self.reject(error);
         }
         result
     }
@@ -676,10 +690,8 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
                 .session
                 .dispatch_execute(sql, parameters, durable, true)
                 .await;
-            if let Err(ref error) = result
-                && !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint)
-            {
-                self.session.invalidate();
+            if let Err(ref error) = result {
+                self.session.reject(error);
             }
             result
         })
@@ -700,9 +712,7 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
             {
                 Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
                 Err(error) => {
-                    if !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint) {
-                        self.session.invalidate();
-                    }
+                    self.session.reject(&error);
                     Err(error)
                 }
             }
@@ -718,8 +728,8 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
             prepare_script(&mut options)?;
             let (sql, durable) = self.session.prepare_script(sql)?;
             let result = self.session.dispatch_script(sql, durable, true).await;
-            if result.is_err() {
-                self.session.invalidate();
+            if let Err(error) = &result {
+                self.session.reject(error);
             }
             result
         })
@@ -837,10 +847,8 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         let result = self
             .session
             .dispatch_execute_sync(sql, parameters, durable, true);
-        if let Err(ref error) = result
-            && !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint)
-        {
-            self.session.invalidate();
+        if let Err(ref error) = result {
+            self.session.reject(error);
         }
         result
     }
@@ -858,9 +866,7 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         {
             Ok(rows) => Ok(Box::new(SyncBufferedReader::new(rows))),
             Err(error) => {
-                if !(self.savepoint_depth > 0 && error.kind() == ErrorKind::Constraint) {
-                    self.session.invalidate();
-                }
+                self.session.reject(&error);
                 Err(error)
             }
         }
@@ -874,8 +880,8 @@ impl<'session> SyncTransaction<'session> for SqliteSyncTransaction<'session> {
         prepare_script(&mut options)?;
         let (sql, durable) = self.session.prepare_script(sql)?;
         let result = self.session.dispatch_script_sync(sql, durable, true);
-        if result.is_err() {
-            self.session.invalidate();
+        if let Err(error) = &result {
+            self.session.reject(error);
         }
         result
     }

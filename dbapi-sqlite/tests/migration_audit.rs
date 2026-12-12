@@ -290,11 +290,11 @@ async fn audit_writes_survive_a_constraint_failure_on_the_same_logical_table() {
     assert_eq!(error.kind(), ErrorKind::Constraint);
     assert_eq!(
         session
-            .execute_async("SELECT 1", QueryOptions::new())
+            .fetch_all_async("SELECT 1", QueryOptions::new())
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Connection
+            .unwrap()
+            .len(),
+        1
     );
     drop(session);
 

@@ -7,9 +7,10 @@
 //! workers, reuses clean workers for an idle TTL, and releases capacity only when a worker thread
 //! has actually stopped.
 //!
-//! A worker that sees a failed, interrupted, or abandoned command is quarantined: it reports the
-//! result, then closes. Its connection is never reused, and SQLite rolls back any open transaction
-//! when the connection is dropped. Capacity remains held until the worker exits.
+//! Clean standalone rejections retain the connection. Interrupted, abandoned, or uncertain work
+//! is quarantined; SQLite rolls back open transactions when that worker closes. Capacity remains
+//! held until the worker exits. Losing a private in-memory worker closes its pool generation,
+//! because replacing that connection would silently create a different database.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -276,10 +277,19 @@ impl PoolShared {
 
     /// Releases one worker slot and wakes both synchronous and asynchronous waiters.
     fn release(&self) {
-        {
+        let idle = {
             let mut inner = self.lock();
             inner.total = inner.total.saturating_sub(1);
-        }
+            if crate::is_in_memory_database(&self.config.database_path) {
+                // A lost private worker is a lost database generation, never fresh capacity.
+                inner.closed = true;
+                self.closed.store(true, Ordering::Release);
+                std::mem::take(&mut inner.idle)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(idle);
         self.condvar.notify_all();
         self.notified.notify_waiters();
         self.cleanup_notified.notify_waiters();
@@ -874,6 +884,26 @@ fn run_ping(connection: &Connection, config: &WorkerConfig, durable: bool) -> Re
         return Err(DbError::new(ErrorKind::Connection));
     }
     connection
+        .busy_timeout(config.busy_timeout)
+        .map_err(|error| map_sqlite_error(&error))?;
+    // Drop triggers/views before tables. Indexes disappear with their owning table.
+    let objects: Vec<(String, String)> = {
+        let mut statement = connection
+            .prepare("SELECT type, name FROM sqlite_temp_master WHERE type IN ('trigger','view','table') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END")
+            .map_err(|error| map_sqlite_error(&error))?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| map_sqlite_error(&error))?
+            .collect::<Result<_, _>>()
+            .map_err(|error| map_sqlite_error(&error))?
+    };
+    for (kind, name) in objects {
+        let quoted = name.replace('"', "\"\"");
+        connection
+            .execute_batch(&format!("DROP {kind} IF EXISTS temp.\"{quoted}\""))
+            .map_err(|error| map_sqlite_error(&error))?;
+    }
+    connection
         .execute_batch("PRAGMA foreign_keys = ON")
         .map_err(|_| DbError::new(ErrorKind::Connection))?;
     {
@@ -924,7 +954,7 @@ fn run_execute(
         (|| {
             let mut statement = connection
                 .prepare_cached(sql)
-                .map_err(|error| map_write_error(&error))?;
+                .map_err(|error| map_sqlite_error(&error))?;
             bind_parameters(&mut statement, parameters)?;
             let changed = statement
                 .raw_execute()
@@ -964,28 +994,36 @@ fn run_fetch(
     let result = (|| {
         let mut statement = connection
             .prepare_cached(sql)
-            .map_err(|error| map_write_error(&error))?;
+            .map_err(|error| map_sqlite_error(&error))?;
         bind_parameters(&mut statement, parameters)?;
-        let columns: Vec<(String, DbType)> = statement
-            .columns()
-            .map(|column| (column.name().to_owned(), null_type(column.decl_type())))
-            .collect();
-        if columns.len() > limit.max_columns() {
+        let mut rows = statement.raw_query();
+        let Some(first) = rows.next().map_err(|error| map_write_error(&error))? else {
+            drop(rows);
+            if statement.column_count() > limit.max_columns() {
+                return Err(DbError::new(ErrorKind::Overflow));
+            }
+            return Ok(Vec::new());
+        };
+        // SQLite may reprepare a cached VM on the first step after schema changes.
+        if first.as_ref().column_count() > limit.max_columns() {
             return Err(DbError::new(ErrorKind::Overflow));
         }
-        let shared_names: Arc<[Arc<str>]> = columns
-            .iter()
-            .map(|(name, _)| Arc::<str>::from(name.as_str()))
+        let columns: Vec<(Arc<str>, DbType)> = first
+            .as_ref()
+            .columns()
+            .map(|column| (Arc::from(column.name()), null_type(column.decl_type())))
             .collect();
+        let shared_names: Arc<[Arc<str>]> =
+            columns.iter().map(|(name, _)| Arc::clone(name)).collect();
         let column_name_bytes = columns
             .iter()
             .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
             .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
 
-        let mut rows = statement.raw_query();
         let mut result = Vec::new();
         let mut bytes = 0usize;
-        while let Some(row) = rows.next().map_err(|error| map_write_error(&error))? {
+        let mut next = Some(first);
+        while let Some(row) = next {
             if result.len() == limit.rows() {
                 return Err(DbError::new(ErrorKind::Overflow));
             }
@@ -998,6 +1036,7 @@ fn run_fetch(
                 limit.bytes(),
                 decode_value,
             )?);
+            next = rows.next().map_err(|error| map_write_error(&error))?;
         }
         Ok(result)
     })();
@@ -1018,13 +1057,13 @@ fn run_script(
     if durable {
         verify_durable(connection, &config.durability)?;
     }
-    run_script_boundaries(connection, sql, cancelled, |_| {})?;
+    let result = run_script_boundaries(connection, sql, cancelled, |_| {});
     if (!in_transaction && !connection.is_autocommit())
         || (in_transaction && connection.is_autocommit())
     {
         return Err(DbError::new(ErrorKind::Connection));
     }
-    Ok(())
+    result
 }
 
 /// Use SQLite's parser (including trigger bodies), not a semicolon split. Like rusqlite's
@@ -1044,7 +1083,14 @@ fn run_script_boundaries(
         if cancelled.load(Ordering::Acquire) {
             return Err(unknown());
         }
-        let Some(mut statement) = batch.next().map_err(|_| unknown())? else {
+        let Some(mut statement) = batch.next().map_err(|error| {
+            if completed == 0 {
+                map_sqlite_error(&error)
+            } else {
+                unknown()
+            }
+        })?
+        else {
             return Ok(());
         };
         // Preparation can execute some PRAGMAs, and cancellation can race this check too.
@@ -1052,7 +1098,13 @@ fn run_script_boundaries(
         if cancelled.load(Ordering::Acquire) {
             return Err(unknown());
         }
-        statement.raw_query().next().map_err(|_| unknown())?;
+        statement.raw_query().next().map_err(|error| {
+            if completed == 0 {
+                map_write_error(&error)
+            } else {
+                unknown()
+            }
+        })?;
         completed += 1;
     }
 }
@@ -1091,7 +1143,7 @@ fn checked_row_bytes<'row>(
 /// Checks a row's complete borrowed byte cost before allocating owned values or column names.
 fn materialize_row(
     row: &rusqlite::Row<'_>,
-    columns: &[(String, DbType)],
+    columns: &[(Arc<str>, DbType)],
     shared_names: &Arc<[Arc<str>]>,
     names_bytes: usize,
     total_bytes: &mut usize,
@@ -1303,9 +1355,9 @@ mod tests {
         let mut statement = connection
             .prepare("SELECT zeroblob(1000000) AS payload")
             .expect("query");
-        let columns: Vec<(String, DbType)> = statement
+        let columns: Vec<(std::sync::Arc<str>, DbType)> = statement
             .columns()
-            .map(|column| (column.name().to_owned(), DbType::Bytes))
+            .map(|column| (std::sync::Arc::from(column.name()), DbType::Bytes))
             .collect();
         let mut rows = statement.raw_query();
         let row = rows.next().expect("step succeeds").expect("one row");

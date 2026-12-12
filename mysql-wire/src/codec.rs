@@ -63,7 +63,7 @@ pub enum DecodePolicy {
 /// Parsed MySQL `ColumnDefinition41` packet metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ColumnDef {
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     pub(crate) charset: u16,
     pub(crate) column_type: u8,
     pub(crate) flags: u16,
@@ -76,7 +76,11 @@ impl ColumnDef {
         let _schema = cur.read_lenenc_bytes()?;
         let _table = cur.read_lenenc_bytes()?;
         let _org_table = cur.read_lenenc_bytes()?;
-        let name = cur.read_lenenc_string()?;
+        let name = cur
+            .read_lenenc_bytes()?
+            .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+        let name: Arc<str> =
+            Arc::from(std::str::from_utf8(name).map_err(|_| DbError::new(ErrorKind::Decode))?);
         let _org_name = cur.read_lenenc_bytes()?;
         let fixed_len = cur.read_lenenc_int()?;
         if fixed_len < 12 {
@@ -317,14 +321,14 @@ fn encode_binary_datetime(buf: &mut BytesMut, micros: i64) -> Result<(), DbError
 pub(crate) fn build_stmt_execute_packet(
     stmt_id: u32,
     params: &[Parameter],
-) -> Result<Vec<u8>, DbError> {
+) -> Result<BytesMut, DbError> {
     let mut buf = BytesMut::with_capacity(64);
     buf.put_u8(0x17); // COM_STMT_EXECUTE
     buf.put_u32_le(stmt_id);
     buf.put_u8(0x00); // CURSOR_TYPE_NO_CURSOR
     buf.put_u32_le(1); // iteration_count = 1
     encode_execute_params(&mut buf, params)?;
-    Ok(buf.to_vec())
+    Ok(buf)
 }
 
 /// Builds a `COM_STMT_CLOSE` payload for `stmt_id`.
@@ -744,7 +748,7 @@ mod tests {
 
     fn col(name: &str, column_type: u8, flags: u16, charset: u16) -> ColumnDef {
         ColumnDef {
-            name: name.to_owned(),
+            name: Arc::from(name),
             charset,
             column_type,
             flags,
@@ -773,10 +777,7 @@ mod tests {
         write_lenenc_bytes(&mut text_pkt, &[0x0A]);
         text_pkt.put_u8(0xFB); // NULL
 
-        let names: Arc<[Arc<str>]> = cols
-            .iter()
-            .map(|c| Arc::<str>::from(c.name.as_str()))
-            .collect();
+        let names: Arc<[Arc<str>]> = cols.iter().map(|c| Arc::clone(&c.name)).collect();
         let row = decode_text_row(&text_pkt, &cols, &names, DecodePolicy::StrictDbapi).unwrap();
         assert_eq!(row.get::<i64>("i8").unwrap(), -5);
         assert_eq!(row.get::<i64>("u64_ok").unwrap(), 42);

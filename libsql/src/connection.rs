@@ -24,6 +24,9 @@ pub enum Op {
 
 #[async_trait::async_trait]
 pub(crate) trait Conn {
+    fn remote_cleanup(&self) -> Option<Arc<crate::RemoteCleanup>> {
+        None
+    }
     async fn execute(&self, sql: &str, params: Params) -> Result<u64>;
 
     async fn execute_batch(&self, sql: &str) -> Result<BatchRows>;
@@ -135,6 +138,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Returns the owner of remote drop-triggered cleanup, when supported.
+    pub fn remote_cleanup(&self) -> Option<Arc<crate::RemoteCleanup>> {
+        self.conn.remote_cleanup()
+    }
+
     /// Execute sql query provided some type that implements [`IntoParams`] returning
     /// on success the number of rows that were changed.
     ///

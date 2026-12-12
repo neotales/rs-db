@@ -118,21 +118,14 @@ impl ClickHousePoolProvider {
             usize::try_from(config.configured_max_connections()).map_err(|_| invalid())?;
         let tls_config = connect::build_tls_config(&config).await?;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns));
-        let permit = tokio::time::timeout(
-            config.configured_connect_timeout(),
-            Arc::clone(&semaphore).acquire_owned(),
-        )
-        .await
-        .map_err(|_| DbError::new(ErrorKind::Timeout))?
-        .map_err(|_| DbError::new(ErrorKind::Connection))?;
-        drop(connect::connect(&config, tls_config.as_ref()).await?);
-        drop(permit);
-        Ok(Self {
+        let provider = Self {
             config,
             telemetry: None,
             tls_config,
             semaphore,
-        })
+        };
+        drop(provider.acquire_clickhouse().await?);
+        Ok(provider)
     }
 
     /// Installs a provider-level observer for concrete no-count writes.
@@ -152,14 +145,22 @@ impl ClickHousePoolProvider {
     /// `Connection` when the connection or version probe fails, and `Unsupported` for a server
     /// that is not ClickHouse 24.8.
     pub async fn acquire_clickhouse(&self) -> Result<ClickHouseSession, DbError> {
-        let permit = tokio::time::timeout(
-            self.config.configured_connect_timeout(),
-            Arc::clone(&self.semaphore).acquire_owned(),
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.config.configured_connect_timeout())
+            .ok_or_else(invalid)?;
+        let permit = tokio::time::timeout_at(deadline, Arc::clone(&self.semaphore).acquire_owned())
+            .await
+            .map_err(|_| DbError::new(ErrorKind::Timeout))?
+            .map_err(|_| DbError::new(ErrorKind::Connection))?;
+        let client = tokio::time::timeout_at(
+            deadline,
+            connect::connect(&self.config, self.tls_config.as_ref()),
         )
         .await
-        .map_err(|_| DbError::new(ErrorKind::Timeout))?
-        .map_err(|_| DbError::new(ErrorKind::Connection))?;
-        let client = connect::connect(&self.config, self.tls_config.as_ref()).await?;
+        .map_err(|_| DbError::new(ErrorKind::Timeout))??;
+        if self.semaphore.is_closed() {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
         Ok(ClickHouseSession {
             client,
             defaults: self.config.defaults(),
@@ -171,6 +172,10 @@ impl ClickHousePoolProvider {
 }
 
 impl Pool for ClickHousePoolProvider {
+    fn close(&self) {
+        self.semaphore.close();
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::ClickHouse)
     }
@@ -470,6 +475,66 @@ impl Drop for PoisonGuard {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn stalled_native_hello_is_a_checkout_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0];
+            while socket.read(&mut byte).await.unwrap() > 0 {}
+        });
+        let config =
+            crate::ClickHouseConfig::plaintext_loopback("127.0.0.1", port, "default", "default")
+                .unwrap()
+                .connect_timeout(std::time::Duration::from_millis(50));
+        assert_eq!(
+            super::ClickHousePoolProvider::connect(config)
+                .await
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Timeout
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), peer)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn close_rejects_queued_waiter_and_clone() {
+        let provider = super::ClickHousePoolProvider {
+            config: crate::ClickHouseConfig::plaintext_loopback(
+                "127.0.0.1",
+                9000,
+                "default",
+                "default",
+            )
+            .unwrap(),
+            telemetry: None,
+            tls_config: None,
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let _held = provider.semaphore.acquire().await.unwrap();
+        let clone = provider.clone();
+        let waiter = tokio::spawn(async move { clone.acquire_clickhouse().await });
+        tokio::task::yield_now().await;
+        neotales_dbapi::Pool::close(&provider);
+        neotales_dbapi::Pool::close(&provider);
+        assert_eq!(
+            waiter.await.unwrap().unwrap_err().kind(),
+            neotales_dbapi::ErrorKind::Connection
+        );
+        assert_eq!(
+            provider
+                .clone()
+                .acquire_clickhouse()
+                .await
+                .unwrap_err()
+                .kind(),
+            neotales_dbapi::ErrorKind::Connection
+        );
+    }
     use super::{ClickHousePoolProvider, budget, dispatch_failure};
     use neotales_dbapi::{ErrorKind, ExecuteOptions, Pool};
     use std::time::Duration;

@@ -451,7 +451,7 @@ async fn plain_paths_with_uri_characters_remain_file_backed() {
 }
 
 #[tokio::test]
-async fn a_failed_worker_is_not_returned_to_the_idle_pool() {
+async fn a_clean_rejection_retains_worker_but_checkout_removes_temp_objects() {
     let directory = tempfile::tempdir().unwrap();
     let provider = provider(&directory.path().join("dirty.sqlite"), 1);
     let mut session = provider.acquire_async().await.unwrap();
@@ -473,7 +473,7 @@ async fn a_failed_worker_is_not_returned_to_the_idle_pool() {
         .execute_async("INSERT INTO durable_marker VALUES (1)", QueryOptions::new())
         .await
         .unwrap();
-    // A known constraint error still discards the worker rather than reusing it.
+    // A known constraint rejection retains the worker; checkout still clears temporary state.
     let error = session
         .execute_async("INSERT INTO durable_marker VALUES (1)", QueryOptions::new())
         .await
@@ -481,11 +481,11 @@ async fn a_failed_worker_is_not_returned_to_the_idle_pool() {
     assert_eq!(error.kind(), ErrorKind::Constraint);
     assert_eq!(
         session
-            .execute_async("SELECT 1", QueryOptions::new())
+            .fetch_all_async("SELECT 1", QueryOptions::new())
             .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Connection
+            .unwrap()
+            .len(),
+        1
     );
     drop(session);
 
@@ -497,7 +497,7 @@ async fn a_failed_worker_is_not_returned_to_the_idle_pool() {
         )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 0, "the failed worker must not be reused");
+    assert_eq!(rows.len(), 0, "temporary objects must not cross checkouts");
     drop(session);
     provider.close();
     provider.wait_for_cleanup().await.unwrap();

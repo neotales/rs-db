@@ -83,21 +83,24 @@ where
                     failure = Some(ErrorKind::Overflow);
                     continue;
                 }
-                let current_schema = block
-                    .column_types
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), ty.clone()))
-                    .collect::<Vec<_>>();
-                if schema
-                    .as_ref()
-                    .is_some_and(|previous| *previous != current_schema)
-                {
+                if schema.as_ref().is_some_and(|previous| {
+                    !previous
+                        .iter()
+                        .map(|(name, ty)| (name, ty))
+                        .eq(block.column_types.iter())
+                }) {
                     rows.clear();
                     failure = Some(ErrorKind::Decode);
                     continue;
                 }
                 if schema.is_none() {
-                    schema = Some(current_schema);
+                    schema = Some(
+                        block
+                            .column_types
+                            .iter()
+                            .map(|(name, ty)| (name.clone(), ty.clone()))
+                            .collect(),
+                    );
                 }
                 let names_arc = if let Some(cached) = &shared_names {
                     Arc::clone(cached)
