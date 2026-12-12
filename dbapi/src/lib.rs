@@ -79,6 +79,10 @@ pub mod bind;
 pub mod blocking;
 pub mod collect;
 pub mod local;
+#[cfg(feature = "model")]
+pub mod model;
+#[cfg(feature = "model-macros")]
+pub use neotales_dbapi_macros::model;
 pub mod paging;
 #[cfg(all(feature = "pool", not(target_arch = "wasm32")))]
 pub mod pool;

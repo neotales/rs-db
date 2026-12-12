@@ -1664,6 +1664,18 @@ fn check_statement_start(sql: &str, start: usize) -> Result<(), DbError> {
 }
 
 fn check_single_insert(sql: &str) -> Result<(), DbError> {
+    // The model layer emits this single fixed database-clock expression. Keep the
+    // exception local to INSERT values; do not broaden the general value grammar.
+    fn insert_value(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
+        if parser.take(RestrictedToken::Open) {
+            if !parser.take(RestrictedToken::Word("CURRENT_TIMESTAMP")) {
+                return Err(unsupported());
+            }
+            parser.expect(RestrictedToken::Close)
+        } else {
+            parser.value()
+        }
+    }
     let tokens = restricted_tokens(sql)?;
     let mut parser = RestrictedParser::new(&tokens);
     if !parser.take_word("insert") || !parser.take_word("into") {
@@ -1687,9 +1699,9 @@ fn check_single_insert(sql: &str) -> Result<(), DbError> {
         }
         loop {
             parser.expect(RestrictedToken::Open)?;
-            parser.value()?;
+            insert_value(&mut parser)?;
             while parser.take(RestrictedToken::Comma) {
-                parser.value()?;
+                insert_value(&mut parser)?;
             }
             parser.expect(RestrictedToken::Close)?;
             if !parser.take(RestrictedToken::Comma) {
@@ -3629,6 +3641,37 @@ mod tests {
                 super::check_single_insert(sql).unwrap_err().kind(),
                 ErrorKind::Unsupported,
                 "{sql}"
+            );
+        }
+    }
+
+    // Private parser branching: only the model's fixed timestamp expression is admitted.
+    #[test]
+    fn single_insert_accepts_model_database_timestamps_only() {
+        let query = neotales_dbapi::query::Insert::into("events").row(
+            neotales_dbapi::query::NamedRow::new()
+                .set(
+                    "created_at",
+                    neotales_dbapi::query::Expr::raw("CURRENT_TIMESTAMP", vec![]),
+                )
+                .set(
+                    "updated_at",
+                    neotales_dbapi::query::Expr::raw("CURRENT_TIMESTAMP", vec![]),
+                ),
+        );
+        let built =
+            neotales_dbapi::query::Query::render(&query, neotales_dbapi::Dialect::Mssql).unwrap();
+        let (sql, _) = built.into_sql_and_options();
+        assert!(super::check_single_insert(&sql).is_ok());
+        for value in [
+            "(CURRENT_TIMESTAMP())",
+            "((CURRENT_TIMESTAMP))",
+            "(GETDATE())",
+            "(CURRENT_TIMESTAMP + 1)",
+        ] {
+            assert!(
+                super::check_single_insert(&format!("INSERT INTO events VALUES ({value})"))
+                    .is_err()
             );
         }
     }

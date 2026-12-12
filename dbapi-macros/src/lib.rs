@@ -2,11 +2,28 @@
 #![forbid(unsafe_code)]
 
 mod from_row;
+mod model;
 mod sql_macro;
 mod table;
 mod to_row;
 
 use proc_macro::TokenStream;
+
+/// Defines a checked, explicit-executor model with typed columns and row conversion.
+///
+/// Put this attribute before derives. `table`, `schema`, `primary_key` and `crate` take
+/// strings; `timestamps`, `soft_deletes` and `hooks` are flags. Keys are never mass assignable.
+///
+/// ```compile_fail
+/// #[neotales_dbapi_macros::model(unknown)]
+/// struct Invalid { id: i64 }
+/// ```
+#[proc_macro_attribute]
+pub fn model(args: TokenStream, item: TokenStream) -> TokenStream {
+    model::expand(args.into(), item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Derives `neotales_dbapi::FromRow` for a struct.
 ///

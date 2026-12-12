@@ -87,6 +87,10 @@ fn parse_field_args(attrs: &[syn::Attribute]) -> syn::Result<FieldArgs> {
 }
 
 pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
+    expand_mode(input, false)
+}
+
+pub(crate) fn expand_mode(input: &DeriveInput, model: bool) -> syn::Result<TokenStream> {
     let Data::Struct(data_struct) = &input.data else {
         return Err(syn::Error::new_spanned(
             input,
@@ -115,8 +119,38 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         if args.skip {
             continue;
         }
-        let col_name = args.rename.unwrap_or_else(|| field_ident.to_string());
+        let col_name = args.rename.unwrap_or_else(|| {
+            let name = field_ident.to_string();
+            if model {
+                name.trim_start_matches("r#").to_owned()
+            } else {
+                name
+            }
+        });
         let span = field.span();
+        let cast = if model {
+            field
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("__model_cast"))
+                .map(syn::Attribute::parse_args::<syn::Type>)
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(wire) = cast {
+            let field_ty = &field.ty;
+            let setter = quote_spanned! { span =>
+                row = row.set(#col_name, <#field_ty as ::core::convert::Into<#wire>>::into(
+                    ::core::clone::Clone::clone(&self.#field_ident)));
+            };
+            setters.push(if args.skip_if_none {
+                quote_spanned! { span => if self.#field_ident.is_some() { #setter } }
+            } else {
+                setter
+            });
+            continue;
+        }
         if args.skip_if_none {
             setters.push(quote_spanned! { span =>
                 if let ::core::option::Option::Some(ref value) = self.#field_ident {

@@ -20,6 +20,8 @@ blocking = ["dep:tokio"]
 pool = ["dep:tokio"]
 # Procedural macros (`FromRow`, `Table`, and `sql!`).
 macros = ["dep:neotales-dbapi-macros"]
+model = []
+model-macros = ["model", "macros"]
 # Optional ecosystem type conversions for `uuid`, `chrono`, `time`, `rust_decimal`, and `serde_json`.
 uuid = ["dep:uuid"]
 chrono = ["dep:chrono"]
