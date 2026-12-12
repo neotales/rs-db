@@ -93,11 +93,14 @@ pub mod pool;
 pub mod query;
 pub mod schema;
 pub mod sync;
+mod transaction_error;
 pub mod types;
 pub mod wire;
+pub use transaction_error::TransactionError;
 
 /// Everyday async query, schema, row and model imports without local/sync collisions.
 pub mod prelude {
+    pub use crate::TransactionError;
     #[cfg(feature = "model")]
     pub use crate::model::{Fill, Model, ModelError};
     pub use crate::query::{
@@ -1473,6 +1476,32 @@ pub struct RowLimit {
     max_columns: usize,
 }
 impl RowLimit {
+    /// Intersects every bound without widening either budget.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            rows: if self.rows < other.rows {
+                self.rows
+            } else {
+                other.rows
+            },
+            bytes: if self.bytes < other.bytes {
+                self.bytes
+            } else {
+                other.bytes
+            },
+            max_sets: if self.max_sets < other.max_sets {
+                self.max_sets
+            } else {
+                other.max_sets
+            },
+            max_columns: if self.max_columns < other.max_columns {
+                self.max_columns
+            } else {
+                other.max_columns
+            },
+        }
+    }
     /// Default row limit: 1,000 rows, 1 MiB, 1 result set, 16,384 columns per row.
     pub const DEFAULT: Self = Self {
         rows: 1_000,
@@ -3262,6 +3291,7 @@ pub trait Transaction<'session>: Send {
     }
     /// Marks this transaction unusable so subsequent operations and commits fail closed and
     /// discard the underlying physical connection instead of committing abandoned savepoint work.
+    /// Implementations advertising savepoints must override this method and reject subsequent commit.
     fn poison(&mut self) {}
     /// Commits and consumes this transaction. Before reuse, the provider must establish transaction
     /// closure and cleanup or discard the connection, including if this future is interrupted. If
@@ -3530,6 +3560,28 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
 
 /// Extension trait adding fluent query runners and builders to concrete [`Pool`] implementations.
 pub trait PoolQueryExt: Pool + Sized {
+    /// Runs fallible domain work on one lease, preserving rollback failures separately.
+    fn try_transaction<F, T, E>(
+        &self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, TransactionError<E>>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, E>,
+    {
+        async move {
+            let mut session = self
+                .acquire_async()
+                .await
+                .map_err(TransactionError::Acquire)?;
+            transaction_error::run(session.as_mut(), options, work).await
+        }
+    }
+    /// Starts unfiltered model operations without acquiring a session.
+    #[cfg(feature = "model")]
+    fn model<M: model::Model>(&self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::pool(self)
+    }
     /// Starts trusted indexed SQL (`?1`, `?2`, ...). Never concatenate user input into SQL.
     fn sql(
         &self,
@@ -3588,6 +3640,29 @@ pub trait PoolQueryExt: Pool + Sized {
 impl<P: Pool> PoolQueryExt for P {}
 
 impl dyn Pool + '_ {
+    /// Runs domain work on one lease without losing either work or rollback errors.
+    ///
+    /// # Errors
+    /// Distinguishes acquisition, begin, work/rollback and commit failures.
+    pub async fn try_transaction<F, T, E>(
+        &self,
+        options: TxOptions,
+        work: F,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, E>,
+    {
+        let mut session = self
+            .acquire_async()
+            .await
+            .map_err(TransactionError::Acquire)?;
+        transaction_error::run(session.as_mut(), options, work).await
+    }
+    /// Starts unfiltered model operations.
+    #[cfg(feature = "model")]
+    pub fn model<M: model::Model>(&self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::pool(self)
+    }
     /// Starts trusted indexed SQL; bind user values separately.
     pub fn sql(
         &self,
@@ -3775,6 +3850,22 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
 
 /// Extension trait adding fluent query runners and builders to concrete [`Session`] implementations.
 pub trait SessionQueryExt: Session + Sized {
+    /// Runs domain work in a transaction on this lease, preserving cleanup failures.
+    fn try_transaction<F, T, E>(
+        &mut self,
+        options: TxOptions,
+        work: F,
+    ) -> impl Future<Output = Result<T, TransactionError<E>>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, E>,
+    {
+        transaction_error::run(self, options, work)
+    }
+    /// Starts model operations on this same lease.
+    #[cfg(feature = "model")]
+    fn model<M: model::Model>(&mut self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::session(self)
+    }
     /// Starts trusted indexed SQL; bind user values separately.
     fn sql(
         &mut self,
@@ -3836,6 +3927,25 @@ pub trait SessionQueryExt: Session + Sized {
 impl<S: Session> SessionQueryExt for S {}
 
 impl dyn Session + '_ {
+    /// Runs domain work on this lease, retaining original and rollback errors.
+    ///
+    /// # Errors
+    /// Distinguishes begin, work/rollback and commit failures.
+    pub async fn try_transaction<F, T, E>(
+        &mut self,
+        options: TxOptions,
+        work: F,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn Transaction<'s> + 's)) -> Result<T, E>,
+    {
+        transaction_error::run(self, options, work).await
+    }
+    /// Starts model operations on this same lease.
+    #[cfg(feature = "model")]
+    pub fn model<M: model::Model>(&mut self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::session(self)
+    }
     /// Starts trusted indexed SQL; bind user values separately.
     pub fn sql(
         &mut self,
@@ -4018,6 +4128,27 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
 /// Extension trait adding fluent query runners and builders to concrete [`Transaction`]
 /// implementations.
 pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'session {
+    /// Runs savepoint work, preserving callback and cleanup errors separately.
+    fn try_savepoint<F, T>(
+        &mut self,
+        name: &str,
+        work: F,
+    ) -> impl Future<Output = Result<T, SavepointError>>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        async move { run_try_savepoint(self, name, work).await }
+    }
+    /// Starts model operations in this transaction.
+    #[cfg(feature = "model")]
+    fn model<'a, M: model::Model>(&'a mut self) -> model::ModelEntry<'a, M>
+    where
+        'session: 'a,
+    {
+        model::ModelEntry::<'a, M>::transaction::<'session, Self>(self)
+    }
     /// Starts trusted indexed SQL; bind user values separately.
     fn sql(
         &mut self,
@@ -4083,6 +4214,23 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
 impl<'session, T: Transaction<'session> + 'session> TransactionQueryExt<'session> for T {}
 
 impl<'session> dyn Transaction<'session> + 'session {
+    /// Runs savepoint work, preserving callback and cleanup errors separately.
+    ///
+    /// # Errors
+    /// Reports creation, work/cleanup, or release failures and poisons uncertain leases.
+    pub async fn try_savepoint<F, T>(&mut self, name: &str, work: F) -> Result<T, SavepointError>
+    where
+        F: for<'tx> AsyncFnOnce(
+            &'tx mut (dyn Transaction<'session> + 'session),
+        ) -> Result<T, DbError>,
+    {
+        run_try_savepoint(self, name, work).await
+    }
+    /// Starts model operations in this transaction.
+    #[cfg(feature = "model")]
+    pub fn model<M: model::Model>(&mut self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::transaction::<'session, Self>(self)
+    }
     /// Starts trusted indexed SQL; bind user values separately.
     pub fn sql(
         &mut self,
@@ -4171,24 +4319,84 @@ async fn run_savepoint<'session, F, T>(
 where
     F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
 {
-    tx.savepoint_async(name).await?;
+    run_try_savepoint(tx, name, work)
+        .await
+        .map_err(|err| match err {
+            SavepointError::Create(err) | SavepointError::Release(err) => err,
+            SavepointError::Work { source, .. } => source,
+        })
+}
+
+/// Savepoint failure stages. Formatting includes safe database causes only.
+#[derive(Debug)]
+pub enum SavepointError {
+    /// Creation failed; the lease is poisoned conservatively.
+    Create(DbError),
+    /// Work failed, optionally followed by a cleanup failure.
+    Work {
+        /// Original callback cause.
+        source: DbError,
+        /// Rollback or release failure. A failed rollback prevents release.
+        cleanup: Option<Box<DbError>>,
+    },
+    /// Work succeeded but release failed; commit is forbidden.
+    Release(DbError),
+}
+impl fmt::Display for SavepointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "savepoint failed: {self:?}")
+    }
+}
+impl std::error::Error for SavepointError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Create(err) | Self::Release(err) | Self::Work { source: err, .. } => err,
+        })
+    }
+}
+async fn run_try_savepoint<'session, F, T>(
+    tx: &mut (dyn Transaction<'session> + 'session),
+    name: &str,
+    work: F,
+) -> Result<T, SavepointError>
+where
+    F: for<'tx> AsyncFnOnce(&'tx mut (dyn Transaction<'session> + 'session)) -> Result<T, DbError>,
+{
     let mut guard = SavepointGuard { tx, armed: true };
+    guard
+        .tx
+        .savepoint_async(name)
+        .await
+        .map_err(SavepointError::Create)?;
     let outcome = work(guard.tx).await;
     match outcome {
         Ok(value) => {
-            guard.tx.release_savepoint_async(name).await?;
+            guard
+                .tx
+                .release_savepoint_async(name)
+                .await
+                .map_err(SavepointError::Release)?;
             guard.armed = false;
             Ok(value)
         }
         Err(err) => {
-            guard.tx.rollback_to_savepoint_async(name).await?;
-            if let Err(release_err) = guard.tx.release_savepoint_async(name).await
-                && release_err.kind() != ErrorKind::Unsupported
-            {
-                return Err(release_err);
+            if let Err(cleanup) = guard.tx.rollback_to_savepoint_async(name).await {
+                return Err(SavepointError::Work {
+                    source: err,
+                    cleanup: Some(Box::new(cleanup)),
+                });
+            }
+            if let Err(cleanup) = guard.tx.release_savepoint_async(name).await {
+                return Err(SavepointError::Work {
+                    source: err,
+                    cleanup: Some(Box::new(cleanup)),
+                });
             }
             guard.armed = false;
-            Err(err)
+            Err(SavepointError::Work {
+                source: err,
+                cleanup: None,
+            })
         }
     }
 }
@@ -4228,6 +4436,10 @@ where
 /// This lets generic repositories and query builders operate inside a [`Transaction`] or against a
 /// standalone [`Pool`] without duplicating query logic.
 pub trait Executor: Send {
+    /// Effective inherited detached-fetch budget. Adapters must forward their target's defaults.
+    fn fetch_defaults(&self) -> RowLimit {
+        RowLimit::DEFAULT
+    }
     /// Returns the provider's SQL dialect, if known.
     fn dialect(&self) -> Option<Dialect>;
 
@@ -4309,6 +4521,11 @@ pub trait Executor: Send {
 }
 
 impl dyn Executor + '_ {
+    /// Starts model operations on this executor.
+    #[cfg(feature = "model")]
+    pub fn model<M: model::Model>(&mut self) -> model::ModelEntry<'_, M> {
+        model::ModelEntry::executor(self)
+    }
     /// Executes a borrowed AST using the existing four executor operations.
     pub fn query<'a, 'q>(
         &'a mut self,
@@ -4330,6 +4547,9 @@ impl dyn Executor + '_ {
 }
 
 impl<P: Pool + ?Sized> Executor for &P {
+    fn fetch_defaults(&self) -> RowLimit {
+        Pool::defaults(*self).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Pool::dialect(*self)
     }
@@ -4359,7 +4579,39 @@ impl<P: Pool + ?Sized> Executor for &P {
     }
 }
 
+impl<E: Executor + ?Sized> Executor for &mut E {
+    fn dialect(&self) -> Option<Dialect> {
+        (**self).dialect()
+    }
+    fn fetch_defaults(&self) -> RowLimit {
+        (**self).fetch_defaults()
+    }
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        (**self).execute_async(sql, options)
+    }
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        (**self).fetch_all_async(sql, options)
+    }
+    fn fetch_first_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Option<Row>> {
+        (**self).fetch_first_async(sql, options)
+    }
+    fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        (**self).fetch_one_async(sql, options)
+    }
+}
+
 impl<P: Pool + ?Sized> Executor for Arc<P> {
+    fn fetch_defaults(&self) -> RowLimit {
+        Pool::defaults(&**self).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Pool::dialect(&**self)
     }
@@ -4390,6 +4642,9 @@ impl<P: Pool + ?Sized> Executor for Arc<P> {
 }
 
 impl Executor for dyn Session + '_ {
+    fn fetch_defaults(&self) -> RowLimit {
+        Session::defaults(self).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Session::dialect(self)
     }
@@ -4420,6 +4675,9 @@ impl Executor for dyn Session + '_ {
 }
 
 impl Executor for Box<dyn Session> {
+    fn fetch_defaults(&self) -> RowLimit {
+        Session::defaults(self.as_ref()).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Session::dialect(self.as_ref())
     }
@@ -4450,6 +4708,9 @@ impl Executor for Box<dyn Session> {
 }
 
 impl Executor for dyn Transaction<'_> + '_ {
+    fn fetch_defaults(&self) -> RowLimit {
+        Transaction::defaults(self).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Transaction::dialect(self)
     }
@@ -4480,6 +4741,9 @@ impl Executor for dyn Transaction<'_> + '_ {
 }
 
 impl Executor for Box<dyn Transaction<'_> + '_> {
+    fn fetch_defaults(&self) -> RowLimit {
+        Transaction::defaults(self.as_ref()).limit
+    }
     fn dialect(&self) -> Option<Dialect> {
         Transaction::dialect(self.as_ref())
     }

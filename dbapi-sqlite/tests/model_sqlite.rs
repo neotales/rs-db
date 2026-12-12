@@ -159,6 +159,262 @@ struct DefaultsOnly {
     id: i64,
 }
 
+#[neotales_dbapi::model(table = "defaults_only", hooks)]
+struct AfterHookRecord {
+    #[default]
+    id: i64,
+}
+impl neotales_dbapi::model::ModelHooks for AfterHookRecord {
+    fn created(_: &Fill<Self>) -> Result<(), neotales_dbapi::DbError> {
+        Err(neotales_dbapi::DbError::new(
+            neotales_dbapi::ErrorKind::Busy,
+        ))
+    }
+}
+#[tokio::test]
+async fn domain_transaction_preserves_after_hook_and_rolls_back_successful_sql() {
+    use neotales_dbapi::prelude::*;
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.sql("CREATE TABLE defaults_only (id INTEGER PRIMARY KEY)")
+        .execute()
+        .await
+        .unwrap();
+    // Outside a transaction AfterHook means SQL has already succeeded.
+    assert!(matches!(
+        pool.model::<AfterHookRecord>().create().returning().await,
+        Err(ModelError::AfterHook(_))
+    ));
+    assert_eq!(pool.model::<AfterHookRecord>().count().await.unwrap(), 1);
+    let error = pool
+        .try_transaction(TxOptions::default(), async |tx| {
+            tx.model::<AfterHookRecord>().create().execute().await
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TransactionError::Work {
+            source: ModelError::AfterHook(_),
+            rollback: None
+        }
+    ));
+    assert_eq!(pool.model::<AfterHookRecord>().count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn sqlite_failed_savepoint_release_forbids_outer_commit() {
+    use neotales_dbapi::SavepointError;
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    let failure = tx
+        .try_savepoint("boundary", async |step| {
+            // Simulate a missing provider savepoint at the helper's release boundary.
+            step.release_savepoint_async("boundary").await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(failure, SavepointError::Release(_)));
+    assert!(tx.commit_async().await.is_err());
+}
+
+#[tokio::test]
+async fn model_entry_all_native_targets_use_the_same_one_slot_lease() {
+    use neotales_dbapi::prelude::*;
+    use std::sync::Arc;
+    fn send<T: Send>(value: T) -> T {
+        value
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+            .await
+            .unwrap();
+        pool.sql("CREATE TABLE defaults_only (id INTEGER PRIMARY KEY)")
+            .execute()
+            .await
+            .unwrap();
+        let user = send(pool.model::<DefaultsOnly>().create().returning())
+            .await
+            .unwrap();
+        assert_eq!(user.id, 1);
+        let pool: Arc<dyn Pool> = Arc::new(pool);
+        assert_eq!(send(pool.model::<DefaultsOnly>().count()).await.unwrap(), 1);
+        assert_eq!(
+            send(pool.as_ref().model::<DefaultsOnly>().first_or_fail())
+                .await
+                .unwrap()
+                .id,
+            1
+        );
+        let mut session = pool.acquire_async().await.unwrap();
+        assert!(
+            send(session.as_mut().model::<DefaultsOnly>().exists())
+                .await
+                .unwrap()
+        );
+        let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+        assert_eq!(
+            send(tx.as_mut().model::<DefaultsOnly>().find_or_fail(1))
+                .await
+                .unwrap()
+                .id,
+            1
+        );
+        let executor: &mut dyn neotales_dbapi::Executor = &mut tx;
+        assert_eq!(
+            send(executor.model::<DefaultsOnly>().all())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        tx.commit_async().await.unwrap();
+        drop(session);
+        let found = pool
+            .try_transaction(TxOptions::default(), async |tx| {
+                tx.model::<DefaultsOnly>().find_or_fail(1).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.id, 1);
+        let error = pool
+            .try_transaction(TxOptions::default(), async |tx| {
+                tx.model::<DefaultsOnly>().create().execute().await?;
+                tx.model::<DefaultsOnly>().find_or_fail(999).await
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            TransactionError::Work {
+                source: neotales_dbapi::model::ModelError::NotFound { .. },
+                rollback: None
+            }
+        ));
+        assert_eq!(pool.model::<DefaultsOnly>().count().await.unwrap(), 1);
+    })
+    .await
+    .expect("model operations must not perform a nested pool checkout");
+}
+
+#[tokio::test]
+async fn model_entry_inherits_policy_limits_for_reads_probes_and_returning() {
+    use neotales_dbapi::{Executor, PolicyPool, PoolPolicy, prelude::*};
+    let raw = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    raw.sql("CREATE TABLE defaults_only (id INTEGER PRIMARY KEY)")
+        .execute()
+        .await
+        .unwrap();
+    raw.sql("INSERT INTO defaults_only VALUES (1), (2)")
+        .execute()
+        .await
+        .unwrap();
+    let cap = RowLimit::new(1, 64).unwrap().with_max_columns(1).unwrap();
+    let pool = PolicyPool::new(
+        raw,
+        PoolPolicy {
+            default_limit: cap,
+            ..Default::default()
+        },
+    );
+    let mut executor = &pool;
+    assert_eq!(Executor::fetch_defaults(&executor), cap);
+    assert!(pool.model::<DefaultsOnly>().all().await.is_err());
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .first()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(pool.model::<DefaultsOnly>().exists().await.unwrap());
+    assert!(pool.model::<DefaultsOnly>().count().await.is_err());
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .create()
+            .returning()
+            .await
+            .is_err()
+    );
+    assert!(DefaultsOnly::query(&mut executor).all().await.is_err());
+    let mut session = pool.acquire_async().await.unwrap();
+    assert_eq!(Executor::fetch_defaults(session.as_ref()), cap);
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    assert_eq!(Executor::fetch_defaults(tx.as_ref()), cap);
+    assert!(tx.model::<DefaultsOnly>().all().await.is_err());
+    tx.rollback_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_model_probes_follow_soft_delete_visibility() {
+    use neotales_dbapi::prelude::*;
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, nickname TEXT DEFAULT 'fallback', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)").execute().await.unwrap();
+    let ada = pool
+        .model::<User>()
+        .create()
+        .fill(Fill::new().set(User::name, "Ada"))
+        .returning()
+        .await
+        .unwrap();
+    assert_eq!(ada.nickname.as_deref(), Some("fallback"));
+    assert_eq!(pool.model::<User>().count().await.unwrap(), 1);
+    assert!(
+        pool.model::<User>()
+            .filter(User::id.eq(ada.id))
+            .exists()
+            .await
+            .unwrap()
+    );
+    pool.model::<User>().delete(ada.id).await.unwrap();
+    assert_eq!(pool.model::<User>().count().await.unwrap(), 0);
+    assert!(!pool.model::<User>().exists().await.unwrap());
+    assert!(pool.model::<User>().only_trashed().exists().await.unwrap());
+    assert_eq!(
+        pool.model::<User>().only_trashed().count().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        pool.model::<User>().with_trashed().count().await.unwrap(),
+        1
+    );
+    assert!(
+        pool.model::<User>()
+            .filter(User::id.eq(999))
+            .only_trashed()
+            .first_or_fail()
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .only_trashed()
+            .exists()
+            .await
+            .is_err()
+    );
+    pool.model::<User>().restore(ada.id).await.unwrap();
+    assert_eq!(
+        pool.model::<User>().only_trashed().count().await.unwrap(),
+        0
+    );
+    pool.model::<User>().force_delete(ada.id).await.unwrap();
+    assert_eq!(
+        pool.model::<User>().with_trashed().count().await.unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn model_create_using_only_database_defaults() {
     let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))

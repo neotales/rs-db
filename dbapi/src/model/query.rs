@@ -8,10 +8,10 @@ use std::{fmt, marker::PhantomData};
 /// An owned predicate/options builder borrowing exactly one executor.
 #[must_use]
 pub struct ModelQuery<'a, M: Model> {
-    pub(super) executor: &'a mut dyn Executor,
+    pub(super) executor: super::entry::ModelTarget<'a>,
     predicates: Vec<Expr>,
     orders: Vec<OrderBy>,
-    limit: RowLimit,
+    limit: Option<RowLimit>,
     pub(super) visibility: SoftDeleteScope,
     pub(super) quiet: bool,
     marker: PhantomData<M>,
@@ -25,11 +25,14 @@ impl<M: Model> fmt::Debug for ModelQuery<'_, M> {
 }
 impl<'a, M: Model> ModelQuery<'a, M> {
     pub(super) fn new(executor: &'a mut dyn Executor) -> Self {
+        Self::from_target(super::entry::ModelTarget::Executor(executor))
+    }
+    pub(super) fn from_target(executor: super::entry::ModelTarget<'a>) -> Self {
         Self {
             executor,
             predicates: Vec::new(),
             orders: Vec::new(),
-            limit: RowLimit::DEFAULT,
+            limit: None,
             visibility: SoftDeleteScope::ActiveOnly,
             quiet: false,
             marker: PhantomData,
@@ -62,7 +65,7 @@ impl<'a, M: Model> ModelQuery<'a, M> {
     }
     /// Bounds each fetch without truncating overflow.
     pub const fn row_limit(mut self, limit: RowLimit) -> Self {
-        self.limit = limit;
+        self.limit = Some(limit);
         self
     }
     /// Suppresses this operation's hooks, not validation or managed timestamps.
@@ -93,6 +96,58 @@ impl<'a, M: Model> ModelQuery<'a, M> {
             Err(invalid())
         }
     }
+    fn effective_limit(&self) -> RowLimit {
+        self.limit.unwrap_or_else(|| self.executor.fetch_defaults())
+    }
+    fn scoped_selector(&self) -> Result<Select, ModelError> {
+        Ok(Select::new()
+            .from(table::<M>()?)
+            .where_expr(self.predicate(None)?))
+    }
+    /// Requires the first matching row; only absence becomes `NotFound`.
+    ///
+    /// # Errors
+    /// Preserves provider and decode failures.
+    pub async fn first_or_fail(self) -> Result<M, ModelError> {
+        self.first()
+            .await?
+            .ok_or(ModelError::NotFound { table: M::TABLE })
+    }
+    /// Tests the scoped selector without materializing a model.
+    ///
+    /// # Errors
+    /// Preserves validation, budget and provider failures.
+    pub async fn exists(mut self) -> Result<bool, ModelError> {
+        let query = self.scoped_selector()?;
+        let limit = self.effective_limit().intersect(RowLimit::ONE);
+        let dialect = self.executor.dialect().ok_or_else(unsupported)?;
+        let (sql, options) = query
+            .render_exists_with(crate::query::dialect::dialect_for(dialect))?
+            .into_sql_and_options();
+        Ok(self
+            .executor
+            .fetch_first_async(&sql, options.row_limit(limit))
+            .await?
+            .is_some())
+    }
+    /// Counts the scoped selector without materializing models. Ordering is rejected.
+    ///
+    /// # Errors
+    /// Rejects invalid scopes, ordering, budgets and invalid or negative counts.
+    pub async fn count(mut self) -> Result<u64, ModelError> {
+        self.check_write()?;
+        let query = self.scoped_selector()?.select_expr(Expr::count_all());
+        let limit = self.effective_limit().intersect(RowLimit::ONE);
+        // Exactly-one probes need room for a second row to detect provider violations.
+        if limit.rows() < 2 {
+            return Err(invalid());
+        }
+        let row = self.executor.fetch_one_query_async(&query, limit).await?;
+        match row.value_ref_at(0)? {
+            crate::Value::I64(value) => u64::try_from(*value).map_err(|_| invalid()),
+            _ => Err(invalid()),
+        }
+    }
     fn select(&self, key: Option<&M::Key>, first: bool) -> Result<Select, ModelError> {
         let query = Select::new()
             .from(table::<M>()?)
@@ -105,13 +160,11 @@ impl<'a, M: Model> ModelQuery<'a, M> {
     ///
     /// # Errors
     /// Returns render, provider, bound or decoding failures.
-    pub async fn all(self) -> Result<Vec<M>, ModelError> {
+    pub async fn all(mut self) -> Result<Vec<M>, ModelError> {
         let query = self.select(None, false)?;
+        let limit = self.effective_limit();
         Ok(M::from_rows(
-            &self
-                .executor
-                .fetch_all_query_async(&query, self.limit)
-                .await?,
+            &self.executor.fetch_all_query_async(&query, limit).await?,
         )?)
     }
     /// Fetches at most one row using SQL LIMIT 1.
@@ -128,10 +181,11 @@ impl<'a, M: Model> ModelQuery<'a, M> {
     pub async fn find(self, key: M::Key) -> Result<Option<M>, ModelError> {
         self.fetch_first(Some(key)).await
     }
-    async fn fetch_first(self, key: Option<M::Key>) -> Result<Option<M>, ModelError> {
+    async fn fetch_first(mut self, key: Option<M::Key>) -> Result<Option<M>, ModelError> {
         let query = self.select(key.as_ref(), true)?;
+        let limit = self.effective_limit().intersect(RowLimit::ONE);
         self.executor
-            .fetch_first_query_async(&query, self.limit)
+            .fetch_first_query_async(&query, limit)
             .await?
             .as_ref()
             .map(M::from_row)
@@ -203,7 +257,7 @@ impl<'a, M: Model> ModelQuery<'a, M> {
         self.dispatch_delete_or_restore(key, &query, true).await
     }
     async fn dispatch_delete_or_restore(
-        self,
+        mut self,
         key: M::Key,
         query: &dyn Query,
         deleting: bool,

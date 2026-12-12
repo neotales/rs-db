@@ -115,6 +115,42 @@ assert_eq!(manifest.baseline().version(), 10);
 # Ok::<(), neotales_migration::Error>(())
 ```
 
+**Inspect status and SQL without a writer.** `None` means an inspected, absent
+ledger. Status validates history and the binding fingerprint before reporting.
+
+```rust
+use neotales_migration::{Migration, Migrations};
+let suite = Migrations::new(vec![
+    Migration::new(1, "users", "CREATE TABLE users (id INTEGER)", Some("DROP TABLE users".into()))?,
+])?;
+let status = suite.status(None, "app-v1")?;
+assert_eq!(status.pending()[0].version(), 1);
+let sql = status.dry_run_up()?;
+assert_eq!(sql.len(), 1);
+assert!(status.dry_run_down(0)?.is_empty());
+# Ok::<(), neotales_migration::Error>(())
+```
+
+Dry runs reuse `plan_up` and `plan_down`; rollback still respects missing downs
+and baseline barriers. Backends must revalidate under their lock before execution.
+`TemplateDialect` names the four-way identifier-template dialect;
+`SchemaDialect` is the eight-way DDL dialect.
+
+**Adapt named async seed functions.** `seeder!` checks that the future is `Send`.
+Supply a transaction executor when all seed effects must roll back together.
+
+```rust,no_run
+use neotales_dbapi::{DbError, Executor};
+use neotales_migration::{seeder, Seeders};
+async fn seed_roles(db: &mut dyn Executor) -> Result<(), DbError> {
+    db.sql("INSERT INTO roles (name) VALUES (?1)").bind("reader").execute().await?;
+    Ok(())
+}
+async fn seed(db: &mut dyn Executor) -> Result<(), DbError> {
+    Seeders::new().push(seeder!(seed_roles)).run(db).await
+}
+```
+
 ## Schema defaults and existing ledgers
 
 `SchemaMigration::compile_with_options` and `SchemaMigrations::compile_with_options`

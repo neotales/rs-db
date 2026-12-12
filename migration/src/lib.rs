@@ -14,10 +14,14 @@ use std::{
 pub mod schema;
 pub mod seed;
 mod sql_server_batches;
+#[doc(hidden)]
+pub use neotales_dbapi as __seeder_dbapi;
 pub use neotales_dbapi::Dialect as SchemaDialect;
 pub use neotales_dbapi::schema::SchemaCompileOptions;
-pub use schema::{SchemaMigration, SchemaMigrations};
+pub use schema::{SchemaDirection, SchemaMigration, SchemaMigrationError, SchemaMigrations};
 pub use seed::{Seeder, Seeders};
+/// Four-way identifier-template dialect, distinct from the eight-way [`SchemaDialect`].
+pub type TemplateDialect = Dialect;
 pub use sql_server_batches::{BatchError, split_sql_server_batches};
 pub type Checksum = String;
 fn hash(domain: &[u8], parts: &[&[u8]]) -> Checksum {
@@ -33,7 +37,7 @@ fn hash(domain: &[u8], parts: &[&[u8]]) -> Checksum {
     }
     hex
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Migration {
     version: u64,
     name: String,
@@ -43,6 +47,15 @@ pub struct Migration {
     baseline: bool,
 }
 impl Migration {
+    pub fn up_sql(&self) -> &str {
+        &self.up
+    }
+    pub fn down_sql(&self) -> Option<&str> {
+        self.down.as_deref()
+    }
+    pub fn is_reversible(&self) -> bool {
+        !self.baseline && self.down.is_some()
+    }
     pub fn new(
         version: u64,
         name: impl Into<String>,
@@ -129,6 +142,22 @@ fn applied(m: &Migration) -> Applied {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Migrations(Vec<Migration>);
 impl Migrations {
+    /// Validates inspected history (absence means empty) and its binding before reporting.
+    pub fn status<'a>(
+        &'a self,
+        persisted: Option<&PersistedHistory>,
+        fingerprint: &str,
+    ) -> Result<MigrationStatus<'a>, Error> {
+        let state = match persisted {
+            Some(history) => self.validate_persisted(history)?,
+            None => self.validate_state(Vec::new(), fingerprint.into(), None)?,
+        };
+        state.check_binding(fingerprint)?;
+        Ok(MigrationStatus {
+            definitions: self,
+            state,
+        })
+    }
     pub fn new(mut v: Vec<Migration>) -> Result<Self, Error> {
         v.sort_by_key(Migration::version);
         let mut names = BTreeSet::new();
@@ -278,10 +307,66 @@ impl HistoryState {
         }
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Planned {
     pub version: u64,
     pub sql: String,
+}
+impl std::fmt::Debug for Migration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Migration")
+            .field("version", &self.version)
+            .field("name", &self.name)
+            .field("checksum", &self.checksum)
+            .field("baseline", &self.baseline)
+            .field("up", &"[redacted sql]")
+            .field("down", &self.down.as_ref().map(|_| "[redacted sql]"))
+            .finish()
+    }
+}
+impl std::fmt::Debug for Planned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planned")
+            .field("version", &self.version)
+            .field("sql", &"[redacted sql]")
+            .finish()
+    }
+}
+impl Planned {
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+/// Validated, writer-free view borrowing definitions without cloning their SQL.
+#[derive(Debug)]
+pub struct MigrationStatus<'a> {
+    definitions: &'a Migrations,
+    state: HistoryState,
+}
+impl<'a> MigrationStatus<'a> {
+    pub fn state(&self) -> &HistoryState {
+        &self.state
+    }
+    pub fn applied(&self) -> &'a [Migration] {
+        &self.definitions.0[..self.state.applied.len()]
+    }
+    pub fn pending(&self) -> &'a [Migration] {
+        &self.definitions.0[self.state.applied.len()..]
+    }
+    pub fn barrier(&self) -> Option<&Applied> {
+        self.state.barrier()
+    }
+    pub fn head(&self) -> Option<&'a Migration> {
+        self.applied().last()
+    }
+    pub fn dry_run_up(&self) -> Result<Vec<Planned>, Error> {
+        self.definitions
+            .plan_up(&self.state, self.state.binding_fingerprint())
+    }
+    pub fn dry_run_down(&self, steps: usize) -> Result<Vec<Planned>, Error> {
+        self.definitions
+            .plan_down(&self.state, self.state.binding_fingerprint(), steps)
+    }
 }
 /// Validated replacement of an exact ordered legacy prefix with a newer baseline migration.
 #[derive(Clone, Debug, Eq, PartialEq)]

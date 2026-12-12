@@ -94,7 +94,7 @@ impl Migration {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum DownMode {
     Auto,
     Explicit(SchemaPlan),
@@ -103,7 +103,7 @@ enum DownMode {
 }
 
 /// A dialect-independent Rust schema migration that compiles into a checksum-pinned [`Migration`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchemaMigration {
     version: u64,
     name: String,
@@ -111,8 +111,87 @@ pub struct SchemaMigration {
     down: DownMode,
     baseline: bool,
 }
+impl std::fmt::Debug for SchemaMigration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaMigration")
+            .field("version", &self.version)
+            .field("name", &self.name)
+            .field("baseline", &self.baseline)
+            .field("sql", &"[redacted sql]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Direction of a failed schema compilation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchemaDirection {
+    Up,
+    Down,
+}
+
+/// Detailed, redacted compilation failure. Legacy compilation methods retain their error type.
+#[derive(Debug)]
+pub enum SchemaMigrationError {
+    Compile {
+        version: u64,
+        op_index: usize,
+        direction: SchemaDirection,
+        cause: ErrorKind,
+    },
+    Definition(Error),
+}
+impl std::fmt::Display for SchemaMigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "schema migration error: {self:?}")
+    }
+}
+impl std::error::Error for SchemaMigrationError {}
 
 impl SchemaMigration {
+    /// Compiles with version, operation index, direction and safe error kind on failure.
+    pub fn compile_detailed(
+        &self,
+        dialect: impl Into<SchemaDialect>,
+        options: &SchemaCompileOptions,
+    ) -> Result<Migration, SchemaMigrationError> {
+        let dialect = dialect.into();
+        let check = |plan: &SchemaPlan, direction| -> Result<(), SchemaMigrationError> {
+            let preview =
+                plan.preview(dialect, options)
+                    .map_err(|err| SchemaMigrationError::Compile {
+                        version: self.version,
+                        op_index: 0,
+                        direction,
+                        cause: err.kind(),
+                    })?;
+            for operation in preview.operations {
+                let cause = match operation.outcome {
+                    neotales_dbapi::schema::SchemaOpPreview::Static(_) => continue,
+                    neotales_dbapi::schema::SchemaOpPreview::Invalid(err) => err.kind(),
+                    _ => ErrorKind::Unsupported,
+                };
+                return Err(SchemaMigrationError::Compile {
+                    version: self.version,
+                    op_index: operation.op_index,
+                    direction,
+                    cause,
+                });
+            }
+            Ok(())
+        };
+        check(&self.up, SchemaDirection::Up)?;
+        match &self.down {
+            DownMode::Auto => {
+                if let Some(plan) = self.up.to_down_plan() {
+                    check(&plan, SchemaDirection::Down)?;
+                }
+            }
+            DownMode::Explicit(plan) => check(plan, SchemaDirection::Down)?,
+            DownMode::ExplicitSql(_) | DownMode::Irreversible => {}
+        }
+        self.compile_with_options(dialect, options)
+            .map_err(SchemaMigrationError::Definition)
+    }
     /// Defines a schema migration using a [`SchemaBuilder`] closure with automatic reversible `down`.
     #[must_use]
     pub fn new(

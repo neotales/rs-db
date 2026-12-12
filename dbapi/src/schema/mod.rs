@@ -95,7 +95,8 @@ pub mod prelude {
         CreateView, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
         ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind, Lock,
         PartialIndexFallback, ReferentialAction, RenameIndex, RenameTable, Schema, SchemaBuilder,
-        SchemaCompileOptions, SchemaOp, SchemaPlan, TruncateTable, check,
+        SchemaCompileOptions, SchemaOp, SchemaOpPreview, SchemaOperationPreview, SchemaPlan,
+        SchemaPlanPreview, TruncateTable, check,
     };
     pub use crate::query::{Expr, TableRef, prelude::col};
     pub use crate::{PoolQueryExt, SessionQueryExt, TransactionQueryExt};
@@ -108,7 +109,94 @@ pub struct SchemaPlan {
     ops: Vec<SchemaOp>,
 }
 
+/// Ordered offline preview. Execution still requires revalidation on the target.
+#[derive(Debug)]
+pub struct SchemaPlanPreview {
+    /// One result for each original operation, in order.
+    pub operations: Vec<SchemaOperationPreview>,
+}
+/// Original operation location and its dialect-specific compilation outcome.
+#[derive(Debug)]
+pub struct SchemaOperationPreview {
+    /// Zero-based operation index.
+    pub op_index: usize,
+    /// Explicit compilation dialect.
+    pub dialect: Dialect,
+    /// Static SQL or the reason static compilation cannot complete.
+    pub outcome: SchemaOpPreview,
+}
+/// Offline compilation classification; a live SQLite rebuild is not unsupported DDL.
+pub enum SchemaOpPreview {
+    /// Exact statements, including configured qualification.
+    Static(Vec<String>),
+    /// Execution needs live schema inspection (for example a SQLite table rebuild).
+    RequiresLiveInspection,
+    /// Valid operation not supported on this dialect.
+    Unsupported,
+    /// Invalid operation with a safe database error.
+    Invalid(DbError),
+}
+impl std::fmt::Debug for SchemaOpPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(sql) => f
+                .debug_struct("Static")
+                .field("statements", &sql.len())
+                .field("sql", &"[redacted sql]")
+                .finish(),
+            Self::RequiresLiveInspection => f.write_str("RequiresLiveInspection"),
+            Self::Unsupported => f.write_str("Unsupported"),
+            Self::Invalid(err) => f.debug_tuple("Invalid").field(err).finish(),
+        }
+    }
+}
+
 impl SchemaPlan {
+    /// Classifies every operation without a connection; static APIs remain strict.
+    ///
+    /// # Errors
+    /// Reserved for whole-plan validation failures. Per-operation failures appear in the preview.
+    pub fn preview(
+        &self,
+        dialect: Dialect,
+        options: &SchemaCompileOptions,
+    ) -> Result<SchemaPlanPreview, DbError> {
+        let operations = self
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(op_index, op)| {
+                let outcome = match compile::plan_with_options(dialect, op, options) {
+                    Ok(steps)
+                        if steps
+                            .iter()
+                            .any(|step| matches!(step, compile::Step::Sqlite(_))) =>
+                    {
+                        SchemaOpPreview::RequiresLiveInspection
+                    }
+                    Ok(steps) => SchemaOpPreview::Static(
+                        steps
+                            .into_iter()
+                            .filter_map(|step| match step {
+                                compile::Step::Sql(sql) => Some(sql),
+                                compile::Step::Sqlite(_) => None,
+                            })
+                            .collect(),
+                    ),
+                    Err(err) if err.kind() == ErrorKind::Unsupported => {
+                        SchemaOpPreview::Unsupported
+                    }
+                    Err(err) => SchemaOpPreview::Invalid(err),
+                };
+                SchemaOperationPreview {
+                    op_index,
+                    dialect,
+                    outcome,
+                }
+            })
+            .collect();
+        Ok(SchemaPlanPreview { operations })
+    }
     /// Wraps a sequence of [`SchemaOp`]s into a [`SchemaPlan`].
     #[must_use]
     pub const fn from_ops(ops: Vec<SchemaOp>) -> Self {

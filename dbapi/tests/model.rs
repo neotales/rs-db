@@ -147,6 +147,8 @@ impl Model for Plain {
 }
 #[derive(Debug, Default)]
 struct Counting {
+    cap: Option<neotales_dbapi::RowLimit>,
+    limits: Vec<neotales_dbapi::RowLimit>,
     sql: Vec<String>,
     params: Vec<usize>,
     rows: Vec<Row>,
@@ -159,6 +161,9 @@ struct Counting {
     trace_dispatch: bool,
 }
 impl Executor for Counting {
+    fn fetch_defaults(&self) -> neotales_dbapi::RowLimit {
+        self.cap.unwrap_or(neotales_dbapi::RowLimit::DEFAULT)
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.dialect_reads.fetch_add(1, Ordering::SeqCst);
         if self.unknown {
@@ -187,6 +192,11 @@ impl Executor for Counting {
     ) -> DbFuture<'a, Vec<Row>> {
         self.sql.push(sql.to_owned());
         self.params.push(options.parameters.len());
+        self.limits
+            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
+                limit: self.fetch_defaults(),
+                ..Default::default()
+            }));
         let rows = self
             .batches
             .pop_front()
@@ -196,12 +206,28 @@ impl Executor for Counting {
     fn fetch_first_async<'a>(
         &'a mut self,
         sql: &'a str,
-        _: QueryOptions,
+        options: QueryOptions,
     ) -> DbFuture<'a, Option<Row>> {
         self.sql.push(sql.to_owned());
-        Box::pin(async { Ok(self.rows.first().cloned()) })
+        self.limits
+            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
+                limit: self.fetch_defaults(),
+                ..Default::default()
+            }));
+        Box::pin(async {
+            if self.failure {
+                Err(DbError::new(ErrorKind::Server))
+            } else {
+                Ok(self.rows.first().cloned())
+            }
+        })
     }
     fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
+        self.limits
+            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
+                limit: self.fetch_defaults(),
+                ..Default::default()
+            }));
         if self.trace_dispatch {
             assert_eq!(
                 options.limit,
@@ -217,6 +243,122 @@ impl Executor for Counting {
                 .ok_or_else(|| DbError::new(ErrorKind::Missing))
         })
     }
+}
+
+#[test]
+fn scoped_probes_never_materialize_models_and_inherit_all_budget_dimensions() {
+    use neotales_dbapi::{RowLimit, model::SoftDeleteScope};
+    let cap = RowLimit::new(4, 64).unwrap().with_max_columns(2).unwrap();
+    // This row cannot decode as Record, proving probes only inspect the projection.
+    let mut exec = Counting {
+        cap: Some(cap),
+        rows: vec![Row::new(vec![("n".into(), Value::I64(3))]).unwrap()],
+        ..Counting::default()
+    };
+    for visibility in [
+        SoftDeleteScope::ActiveOnly,
+        SoftDeleteScope::WithTrashed,
+        SoftDeleteScope::OnlyTrashed,
+    ] {
+        let query = Record::query(&mut exec).filter(ID.eq(7_i64)).scope(Named);
+        let query = match visibility {
+            SoftDeleteScope::ActiveOnly => query,
+            SoftDeleteScope::WithTrashed => query.with_trashed(),
+            SoftDeleteScope::OnlyTrashed => query.only_trashed(),
+        };
+        assert!(run(query.exists()).unwrap());
+        let sql = exec.sql.last().unwrap();
+        assert!(sql.starts_with("SELECT 1 "));
+        assert!(sql.contains("\"id\" ="));
+        match visibility {
+            SoftDeleteScope::ActiveOnly => assert!(sql.contains("\"deleted\" IS NULL")),
+            SoftDeleteScope::OnlyTrashed => assert!(sql.contains("\"deleted\" IS NOT NULL")),
+            SoftDeleteScope::WithTrashed => assert!(!sql.contains("\"deleted\"")),
+        }
+        let query = Record::query(&mut exec).filter(ID.eq(7_i64));
+        let query = match visibility {
+            SoftDeleteScope::ActiveOnly => query,
+            SoftDeleteScope::WithTrashed => query.with_trashed(),
+            SoftDeleteScope::OnlyTrashed => query.only_trashed(),
+        };
+        assert_eq!(run(query.count()).unwrap(), 3);
+        assert!(exec.sql.last().unwrap().starts_with("SELECT COUNT(*)"));
+    }
+    assert!(
+        exec.limits
+            .iter()
+            .all(|limit| *limit == cap.intersect(RowLimit::ONE))
+    );
+    let calls = exec.sql.len();
+    assert!(run(Plain::query(&mut exec).only_trashed().exists()).is_err());
+    assert!(run(Plain::query(&mut exec).only_trashed().count()).is_err());
+    assert!(run(Record::query(&mut exec).order_by(ID.asc()).count()).is_err());
+    assert_eq!(exec.sql.len(), calls);
+    assert!(matches!(
+        run(Record::query(&mut exec).first_or_fail()),
+        Err(ModelError::Db(_))
+    ));
+    exec.rows.clear();
+    assert!(matches!(
+        run(Record::query(&mut exec).first_or_fail()),
+        Err(ModelError::NotFound { .. })
+    ));
+    exec.failure = true;
+    assert!(
+        matches!(run(Record::query(&mut exec).first_or_fail()), Err(ModelError::Db(err)) if err.kind() == ErrorKind::Server)
+    );
+}
+
+#[test]
+fn strict_probe_budget_is_not_widened_and_defaults_flow_into_loaders() {
+    use neotales_dbapi::RowLimit;
+    fn assert_send<T: Send>(_: T) {}
+
+    let cap = RowLimit::new(1, 48).unwrap().with_max_columns(1).unwrap();
+    let mut exec = Counting {
+        cap: Some(cap),
+        rows: vec![row(1)],
+        ..Counting::default()
+    };
+    run(Record::query(&mut exec).all()).unwrap();
+    run(Record::query(&mut exec).first()).unwrap();
+    assert!(run(Record::query(&mut exec).exists()).unwrap());
+    assert!(exec.limits.iter().all(|limit| *limit == cap));
+    let calls = exec.sql.len();
+    assert!(run(Record::query(&mut exec).count()).is_err());
+    assert!(run(DefaultsOnly::create(&mut exec).returning()).is_err());
+    assert_eq!(exec.sql.len(), calls);
+    let parents = [Record {
+        id: 1,
+        name: "Ada".into(),
+        deleted: None,
+    }];
+    run(load_has_many(
+        &mut exec,
+        &parents,
+        HasMany::<Record, Record>::new("id"),
+    ))
+    .unwrap();
+    assert_eq!(*exec.limits.last().unwrap(), cap);
+    let exec: &mut dyn Executor = &mut exec;
+    assert_send(exec.model::<Record>().filter(ID.eq(1_i64)).all());
+}
+
+#[test]
+fn count_extraction_rejects_negative_noninteger_and_missing_values() {
+    for value in [
+        Value::I64(-1),
+        Value::Text("3".into()),
+        Value::Null(neotales_dbapi::DbType::I64),
+    ] {
+        let mut exec = Counting {
+            rows: vec![Row::new(vec![("n".into(), value)]).unwrap()],
+            ..Counting::default()
+        };
+        assert!(run(Record::query(&mut exec).count()).is_err());
+    }
+    let mut exec = Counting::default();
+    assert!(run(Record::query(&mut exec).count()).is_err());
 }
 fn row(id: i64) -> Row {
     Row::new(vec![

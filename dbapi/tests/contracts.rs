@@ -19,7 +19,7 @@ use neotales_dbapi::{
 
 fn assert_send<T: Send>(_: &T) {}
 fn assert_future_send<T: Future + Send>(_: T) {}
-fn block_on<T, F: Future<Output = Result<T, DbError>>>(future: F) -> Result<T, DbError> {
+fn block_on<T, F: Future<Output = T>>(future: F) -> T {
     let mut future = Box::pin(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
@@ -980,8 +980,10 @@ fn convenience_cardinality_and_late_errors_are_reported() {
     assert_eq!(first.read::<i64>("value").unwrap(), 7);
 }
 
+#[derive(Default)]
 struct SavepointProbeTx<'session> {
-    fail_rollback: bool,
+    failure: Option<&'static str>,
+    stall: Option<&'static str>,
     poisoned: bool,
     rollback_calls: usize,
     _borrow: PhantomData<&'session mut ()>,
@@ -1006,15 +1008,37 @@ impl<'session> Transaction<'session> for SavepointProbeTx<'session> {
         Box::pin(async { Ok(()) })
     }
     fn savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.stall == Some("create") {
+                pending::<()>().await;
+            }
+            if self.failure == Some("create") {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn release_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.stall == Some("release") {
+                pending::<()>().await;
+            }
+            if self.failure == Some("release") {
+                Err(DbError::new(ErrorKind::Connection))
+            } else {
+                Ok(())
+            }
+        })
     }
     fn rollback_to_savepoint_async<'a>(&'a mut self, _: &'a str) -> DbFuture<'a, ()> {
         self.rollback_calls += 1;
-        let fail = self.fail_rollback;
+        let fail = self.failure == Some("rollback");
+        let stall = self.stall == Some("rollback");
         Box::pin(async move {
+            if stall {
+                pending::<()>().await;
+            }
             if fail {
                 Err(DbError::new(ErrorKind::Connection))
             } else {
@@ -1044,19 +1068,19 @@ impl<'session> Transaction<'session> for SavepointProbeTx<'session> {
 fn with_savepoint_poisons_on_drop_and_propagates_rollback_failure() {
     use neotales_dbapi::TransactionQueryExt;
 
-    // 1. Rollback failure propagates Connection error instead of masking with closure Busy error,
-    // and poisons the outer transaction.
+    // 1. Rollback failure preserves the callback Busy error and poisons the outer transaction.
     let mut tx = SavepointProbeTx {
-        fail_rollback: true,
+        failure: Some("rollback"),
         poisoned: false,
         rollback_calls: 0,
         _borrow: PhantomData,
+        ..Default::default()
     };
     let err = block_on(tx.with_savepoint("sp1", async |_inner| {
         Err::<(), _>(DbError::new(ErrorKind::Busy))
     }))
     .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Connection);
+    assert_eq!(err.kind(), ErrorKind::Busy);
     assert_eq!(tx.rollback_calls, 1);
     assert!(tx.poisoned);
     assert_eq!(
@@ -1066,10 +1090,11 @@ fn with_savepoint_poisons_on_drop_and_propagates_rollback_failure() {
 
     // 2. Dropping the savepoint future mid-flight after SAVEPOINT runs poisons the outer transaction.
     let mut tx2 = SavepointProbeTx {
-        fail_rollback: false,
+        failure: None,
         poisoned: false,
         rollback_calls: 0,
         _borrow: PhantomData,
+        ..Default::default()
     };
     {
         let mut fut = Box::pin(
@@ -1085,6 +1110,74 @@ fn with_savepoint_poisons_on_drop_and_propagates_rollback_failure() {
         block_on(Box::new(tx2).commit_async()).unwrap_err().kind(),
         ErrorKind::Connection
     );
+}
+
+#[test]
+fn savepoint_creation_release_and_cleanup_fail_closed_with_both_causes() {
+    use neotales_dbapi::{SavepointError, TransactionQueryExt};
+    let mut tx = SavepointProbeTx {
+        failure: Some("create"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        block_on(tx.try_savepoint("sp", async |_| Ok(()))),
+        Err(SavepointError::Create(_))
+    ));
+    assert!(tx.poisoned);
+    let mut tx = SavepointProbeTx {
+        failure: Some("release"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        block_on(tx.try_savepoint("sp", async |_| Ok(()))),
+        Err(SavepointError::Release(_))
+    ));
+    assert!(tx.poisoned);
+    assert!(block_on(Box::new(tx).commit_async()).is_err());
+    for rollback_failure in [true, false] {
+        let mut tx = SavepointProbeTx {
+            failure: Some(if rollback_failure {
+                "rollback"
+            } else {
+                "release"
+            }),
+            ..Default::default()
+        };
+        let error =
+            block_on(tx.try_savepoint("sp", async |_| Err::<(), _>(DbError::new(ErrorKind::Busy))))
+                .unwrap_err();
+        assert!(
+            matches!(error, SavepointError::Work { source, cleanup: Some(cleanup) } if source.kind() == ErrorKind::Busy && cleanup.kind() == ErrorKind::Connection)
+        );
+        assert!(tx.poisoned);
+    }
+}
+
+#[test]
+fn savepoint_cancellation_at_every_async_boundary_forbids_commit() {
+    use neotales_dbapi::TransactionQueryExt;
+    for stage in ["create", "callback", "rollback", "release"] {
+        let mut tx = SavepointProbeTx {
+            stall: Some(stage),
+            ..Default::default()
+        };
+        {
+            let mut future = Box::pin(tx.with_savepoint("sp", async |_| {
+                if stage == "callback" {
+                    pending::<()>().await;
+                }
+                if stage == "rollback" {
+                    Err(DbError::new(ErrorKind::Busy))
+                } else {
+                    Ok(())
+                }
+            }));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(tx.poisoned, "{stage}");
+        assert!(block_on(Box::new(tx).commit_async()).is_err(), "{stage}");
+    }
 }
 
 #[test]

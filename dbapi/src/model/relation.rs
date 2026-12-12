@@ -1,7 +1,7 @@
 //! Batch loaders use bounded per-chunk fetches, not queries per record.
 use super::{Model, ModelError, column, invalid, table, table_named, unsupported};
 use crate::query::{Expr, IntoQueryValue, Select};
-use crate::{DbError, ErrorKind, Executor, Row, RowLimit};
+use crate::{DbError, ErrorKind, Executor, Row};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -11,7 +11,7 @@ use std::{
 /// Cumulative item bounds across every query in a relation load.
 ///
 /// Defaults to 10,000 in each dimension. These are item, not byte/heap bounds;
-/// per-query `RowLimit::DEFAULT` also applies. Zero permits only empty results.
+/// The executor's effective per-query fetch defaults also apply. Zero permits only empty results.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelationBudget {
     /// Maximum child associations or unique pivot edges retained.
@@ -151,7 +151,7 @@ async fn fetch<M: Model, K: IntoQueryValue + Clone>(
         query = query.where_expr(column(deleted)?.is_null());
     }
     Ok(exec
-        .fetch_all_query_async(&query, RowLimit::DEFAULT)
+        .fetch_all_query_async(&query, exec.fetch_defaults())
         .await?)
 }
 /// Loads unique non-null parents in batches of at most 500 dialect-bound parameters.
@@ -334,7 +334,7 @@ pub async fn load_belongs_to_many_with_budget<P: Model, R: Model + Clone>(
                 )?,
             );
         for row in exec
-            .fetch_all_query_async(&query, RowLimit::DEFAULT)
+            .fetch_all_query_async(&query, exec.fetch_defaults())
             .await?
         {
             let edge = (

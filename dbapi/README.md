@@ -19,7 +19,7 @@ cargo add tokio --features macros,rt-multi-thread
 
 ## What you can do 🔧
 
-**Use typed models with an explicit executor.** `features = ["model"]` enables the
+**Read and create typed models.** `features = ["model"]` enables the
 model traits and builders without procedural macros. `features = ["model-macros"]`
 also enables `#[model]`.
 
@@ -38,19 +38,40 @@ struct User {
 }
 
 async fn create_user(pool: &dyn Pool) -> Result<u64, ModelError> {
-    let mut executor = pool;
-    User::create(&mut executor)
+    pool.model::<User>().create()
         .set(User::name, "Ada")
         .execute()
         .await
+}
+
+async fn find_user(pool: &dyn Pool, id: i64) -> Result<User, TransactionError<ModelError>> {
+    pool.try_transaction(TxOptions::default(), async |tx| {
+        tx.model::<User>().find_or_fail(id).await
+    }).await
 }
 ```
 
 Model `.returning()` rejects MSSQL, although the lower-level `Insert` and `Update`
 builders support its `OUTPUT` clause.
 
-Read models with `User::query(&mut executor).all().await?`; `.all()` is bounded,
-`.first()` is optional, and `.one()` on query runners rejects duplicates.
+Read with `pool.model::<User>().filter(User::name.eq("Ada")).all().await?`.
+Model reads inherit the effective pool limit. `.exists()` and `.count()` retain
+filters and soft-delete scopes without decoding models. Repository code can still
+use `User::query(executor)`. `try_transaction` retains domain and rollback errors;
+an uncertain commit must not be retried.
+
+**Preview schema operations without a connection.** SQLite rebuilds report
+`RequiresLiveInspection`; strict `to_sql` still rejects them.
+
+```rust
+use neotales_dbapi::{Dialect, schema::{SchemaBuilder, SchemaCompileOptions, SchemaOpPreview}};
+let plan = SchemaBuilder::new().table("users", |t| {
+    t.string("name").length(160).change();
+}).build();
+let preview = plan.preview(Dialect::Sqlite, &SchemaCompileOptions::default())?;
+assert!(matches!(preview.operations[0].outcome, SchemaOpPreview::RequiresLiveInspection));
+# Ok::<(), neotales_dbapi::DbError>(())
+```
 
 **Bind indexed SQL without macros.** SQL text must be trusted. Bind user values;
 never concatenate them into the statement.

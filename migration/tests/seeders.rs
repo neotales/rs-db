@@ -5,6 +5,29 @@ use std::sync::{Arc, Mutex};
 use neotales_dbapi::{DbError, DbFuture, Dialect, ErrorKind, Executor, QueryOptions, Row};
 use neotales_migration::{Seeder, Seeders};
 
+async fn named_noop(_: &mut dyn Executor) -> Result<(), DbError> {
+    Ok(())
+}
+async fn named_failure(_: &mut dyn Executor) -> Result<(), DbError> {
+    Err(DbError::new(ErrorKind::Busy))
+}
+async fn named_must_not_run(_: &mut dyn Executor) -> Result<(), DbError> {
+    panic!("seeding must stop on the preceding error");
+}
+
+#[tokio::test]
+async fn named_functions_are_hygienic_send_seeders() {
+    fn assert_send<T: Send>(_: &T) {}
+    let mut executor = NoopExecutor;
+    let seeders = Seeders::new()
+        .push(neotales_migration::seeder!(named_noop))
+        .push(neotales_migration::seeder!(named_failure))
+        .push(neotales_migration::seeder!(named_must_not_run));
+    let future = seeders.run(&mut executor);
+    assert_send(&future);
+    assert_eq!(future.await.unwrap_err().kind(), ErrorKind::Busy);
+}
+
 struct NoopExecutor;
 
 impl Executor for NoopExecutor {

@@ -2,6 +2,24 @@
 
 use neotales_dbapi::{DbError, DbFuture, Executor};
 
+/// Adapts a named `async fn(&mut dyn Executor) -> Result<(), DbError>` into a seeder.
+/// The generated implementation requires its future to be `Send`; no transaction is implicit.
+#[macro_export]
+macro_rules! seeder {
+    ($function:path) => {{
+        struct FunctionSeeder;
+        impl $crate::Seeder for FunctionSeeder {
+            fn run<'a>(
+                &'a self,
+                executor: &'a mut dyn $crate::__seeder_dbapi::Executor,
+            ) -> $crate::__seeder_dbapi::DbFuture<'a, ()> {
+                ::std::boxed::Box::pin($function(executor))
+            }
+        }
+        FunctionSeeder
+    }};
+}
+
 /// A repeatable unit of caller-invoked database seeding.
 ///
 /// Implementations are responsible for their own idempotency.

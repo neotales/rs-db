@@ -140,7 +140,7 @@ pub(super) fn timestamp() -> Expr {
 /// A single-statement insert. No hidden connection or insert-then-select fallback.
 #[must_use]
 pub struct Create<'a, M: Model> {
-    executor: &'a mut dyn Executor,
+    executor: super::entry::ModelTarget<'a>,
     values: Fill<M>,
     quiet: bool,
 }
@@ -153,6 +153,9 @@ impl<M: Model> fmt::Debug for Create<'_, M> {
 }
 impl<'a, M: Model> Create<'a, M> {
     pub(super) fn new(executor: &'a mut dyn Executor) -> Self {
+        Self::from_target(super::entry::ModelTarget::Executor(executor))
+    }
+    pub(super) fn from_target(executor: super::entry::ModelTarget<'a>) -> Self {
         Self {
             executor,
             values: Fill::new(),
@@ -224,9 +227,13 @@ impl<'a, M: Model> Create<'a, M> {
             M::creating(&self.values)?;
         }
         let (sql, options) = built.into_sql_and_options();
+        let limit = self.executor.fetch_defaults().intersect(RowLimit::ONE);
+        if limit.rows() < 2 {
+            return Err(invalid());
+        }
         let row = self
             .executor
-            .fetch_one_async(&sql, options.limit(RowLimit::ONE))
+            .fetch_one_async(&sql, options.limit(limit))
             .await?;
         if !self.quiet {
             M::created(&self.values).map_err(ModelError::AfterHook)?;

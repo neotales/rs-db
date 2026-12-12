@@ -57,10 +57,12 @@
 //! let _ = Fill::<Person>::new().set(Person::name, 42_i64);
 //! ```
 
+mod entry;
 mod query;
 mod relation;
 mod write;
 
+pub use entry::ModelEntry;
 pub use query::ModelQuery;
 pub use relation::*;
 pub use write::{Create, Fill, ModelFactory, ModelHooks, Update};

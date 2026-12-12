@@ -48,7 +48,7 @@ pub(crate) fn plan(dialect: Dialect, op: &SchemaOp) -> Result<Vec<Step>, DbError
     plan_with_options(dialect, op, &super::SchemaCompileOptions::default())
 }
 
-fn plan_with_options(
+pub(crate) fn plan_with_options(
     dialect: Dialect,
     op: &SchemaOp,
     options: &super::SchemaCompileOptions,
