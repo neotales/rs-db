@@ -34,22 +34,56 @@ use crate::{
 };
 
 pub mod blueprint;
+pub mod check;
 mod compile;
 pub mod inspect;
 pub mod local;
+mod mssql;
 mod sqlite;
 
 pub use blueprint::{
     AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable, CreateView,
     Deferral, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
     ForeignColumns, ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind,
-    IndexRef, IntoColumns, IntoIndexName, IntoSchemaTable, Lock, ReferentialAction, RenameIndex,
-    RenameTable, SchemaOp, Timestamps, TruncateTable,
+    IndexRef, IntoColumns, IntoIndexName, IntoSchemaTable, Lock, PartialIndexFallback,
+    ReferentialAction, RenameIndex, RenameTable, SchemaOp, Timestamps, TruncateTable,
 };
 pub use inspect::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, TypeKind, UserTypeInfo, ViewInfo,
 };
 pub use local::{LocalSchema, LocalSchemaChange};
+#[doc(hidden)]
+pub use mssql::DROP_DEFAULT_PREFIX;
+
+/// Opt-in rendering defaults. Explicit qualifiers always take precedence.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaCompileOptions {
+    schemas: Vec<(Dialect, crate::query::Ident)>,
+    mssql_restrict: bool,
+}
+
+impl SchemaCompileOptions {
+    /// Sets the default qualifier for a dialect; the last setting wins.
+    ///
+    /// Explicit qualifiers win, then this default, then no qualifier. Resolution happens
+    /// separately for each DDL object and foreign-key target, in both migration directions.
+    /// Raw SQL, embedded SELECTs, schema objects and temporary tables are not prefixed.
+    /// Use `public` for PostgreSQL runners with `search_path = pg_catalog`, or `dbo`
+    /// for MSSQL; neither is an implicit default.
+    #[must_use]
+    pub fn default_schema(mut self, dialect: Dialect, schema: crate::query::Ident) -> Self {
+        self.schemas.retain(|(key, _)| *key != dialect);
+        self.schemas.push((dialect, schema));
+        self
+    }
+
+    /// Maps MSSQL foreign-key RESTRICT actions to NO ACTION, on delete and update.
+    #[must_use]
+    pub const fn mssql_restrict_as_no_action(mut self) -> Self {
+        self.mssql_restrict = true;
+        self
+    }
+}
 
 use compile::{Step, plan, requires_non_transactional_postgres};
 use sqlite::SqliteTask;
@@ -59,8 +93,9 @@ pub mod prelude {
     pub use super::{
         AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable,
         CreateView, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
-        ForeignKeyDefinition, IndexDefinition, IndexKind, Lock, ReferentialAction, RenameIndex,
-        RenameTable, Schema, SchemaBuilder, SchemaOp, SchemaPlan, TruncateTable,
+        ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind, Lock,
+        PartialIndexFallback, ReferentialAction, RenameIndex, RenameTable, Schema, SchemaBuilder,
+        SchemaCompileOptions, SchemaOp, SchemaPlan, TruncateTable, check,
     };
     pub use crate::query::{Expr, TableRef, prelude::col};
 }
@@ -103,9 +138,21 @@ impl SchemaPlan {
     /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] if any operation is
     /// invalid, unsupported on `dialect`, or requires live SQLite schema inspection.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
+        self.to_sql_with_options(dialect, &SchemaCompileOptions::default())
+    }
+
+    /// Renders with opt-in defaults, leaving raw SQL and embedded SELECTs unchanged.
+    ///
+    /// # Errors
+    /// Returns validation or unsupported-operation errors.
+    pub fn to_sql_with_options(
+        &self,
+        dialect: Dialect,
+        options: &SchemaCompileOptions,
+    ) -> Result<Vec<String>, DbError> {
         let mut all = Vec::new();
         for op in &self.ops {
-            all.extend(op.to_sql(dialect)?);
+            all.extend(compile::render_sql_only_with_options(dialect, op, options)?);
         }
         Ok(all)
     }
@@ -117,6 +164,20 @@ impl SchemaPlan {
     pub fn to_script(&self, dialect: Dialect) -> Result<String, DbError> {
         let statements = self.to_sql(dialect)?;
         Ok(join_sql_script(&statements))
+    }
+
+    /// Renders a script with opt-in compilation defaults.
+    ///
+    /// # Errors
+    /// Returns errors from [`Self::to_sql_with_options`].
+    pub fn to_script_with_options(
+        &self,
+        dialect: Dialect,
+        options: &SchemaCompileOptions,
+    ) -> Result<String, DbError> {
+        Ok(join_sql_script(
+            &self.to_sql_with_options(dialect, options)?,
+        ))
     }
 
     /// Automatically synthesizes a rollback [`SchemaPlan`] by reversing every operation in reverse
@@ -138,9 +199,21 @@ impl SchemaPlan {
         &self,
         dialect: Dialect,
     ) -> Result<(String, Option<String>), DbError> {
-        let up = self.to_script(dialect)?;
+        self.to_migration_scripts_with_options(dialect, &SchemaCompileOptions::default())
+    }
+
+    /// Renders up and automatic down using the same opt-in defaults.
+    ///
+    /// # Errors
+    /// Returns validation or unsupported-operation errors in either direction.
+    pub fn to_migration_scripts_with_options(
+        &self,
+        dialect: Dialect,
+        options: &SchemaCompileOptions,
+    ) -> Result<(String, Option<String>), DbError> {
+        let up = self.to_script_with_options(dialect, options)?;
         let down = match self.to_down_plan() {
-            Some(down_plan) => Some(down_plan.to_script(dialect)?),
+            Some(down_plan) => Some(down_plan.to_script_with_options(dialect, options)?),
             None => None,
         };
         Ok((up, down))

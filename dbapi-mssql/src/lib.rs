@@ -2446,11 +2446,99 @@ fn check_single_write(sql: &str) -> Result<(), DbError> {
 /// execution would return for this batch, without any SQL text.
 pub fn preflight_trusted_script(sql: &str) -> Result<(), DbError> {
     let scan = scan_sql(sql)?;
+    let mut validated = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for statement in &scan.statements {
+        if is_drop_default_statement(sql[statement.start..statement.end].trim_end()) {
+            validated.push_str(&sql[copied..statement.start]);
+            validated.push_str("SELECT 1");
+            copied = statement.end;
+        }
+    }
+    validated.push_str(&sql[copied..]);
+    let sql = validated.as_str();
+    let scan = scan_sql(sql)?;
     check_arity(sql, &[])?;
     check_no_transaction_control(&scan)?;
     check_no_indirect(&scan)?;
     check_set_usage(sql, &scan)?;
     check_batch_start(sql, &scan)
+}
+
+// A critical parser: only the shared fixed template may bypass the general EXEC rejection.
+fn is_drop_default_statement(statement: &str) -> bool {
+    let Some(arguments) = statement.strip_prefix(neotales_dbapi::schema::DROP_DEFAULT_PREFIX)
+    else {
+        return false;
+    };
+    let Some((object, rest)) = parse_unicode_literal(arguments) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(", ") else {
+        return false;
+    };
+    let Some((column, rest)) = parse_unicode_literal(rest) else {
+        return false;
+    };
+    rest.is_empty()
+        && neotales_dbapi::query::Ident::new(column).is_ok()
+        && valid_drop_default_object(&object)
+}
+
+fn parse_unicode_literal(input: &str) -> Option<(String, &str)> {
+    let input = input.strip_prefix("N'")?;
+    let mut decoded = String::new();
+    let mut position = 0;
+    while position < input.len() {
+        let tail = &input[position..];
+        if tail.starts_with("''") {
+            decoded.push('\'');
+            position += 2;
+        } else if let Some(rest) = tail.strip_prefix('\'') {
+            return Some((decoded, rest));
+        } else {
+            let character = tail.chars().next()?;
+            decoded.push(character);
+            position += character.len_utf8();
+        }
+    }
+    None
+}
+
+fn valid_drop_default_object(mut object: &str) -> bool {
+    for part in 0..2 {
+        let Some(mut tail) = object.strip_prefix('[') else {
+            return false;
+        };
+        let mut name = String::new();
+        loop {
+            if let Some(rest) = tail.strip_prefix("]]") {
+                name.push(']');
+                tail = rest;
+            } else if let Some(rest) = tail.strip_prefix(']') {
+                if neotales_dbapi::query::Ident::new(name).is_err() {
+                    return false;
+                }
+                if rest.is_empty() {
+                    return true;
+                }
+                let Some(rest) = rest.strip_prefix('.') else {
+                    return false;
+                };
+                object = rest;
+                break;
+            } else if let Some(character) = tail.chars().next() {
+                name.push(character);
+                tail = &tail[character.len_utf8()..];
+            } else {
+                return false;
+            }
+        }
+        if part == 1 {
+            return false;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3435,5 +3523,75 @@ mod tests {
         ] {
             assert!(super::check_single_write(rejected).is_err(), "{rejected}");
         }
+    }
+}
+#[cfg(test)]
+mod wp1_tests {
+    // Critical parser boundary: generated DDL is accepted, never arbitrary EXEC.
+    #[test]
+    fn fixed_default_teardown_preflight_is_exact_and_parameter_bounded() {
+        use neotales_dbapi::Dialect;
+        use neotales_dbapi::query::Ident;
+        use neotales_dbapi::schema::prelude::*;
+        let options = SchemaCompileOptions::default()
+            .default_schema(Dialect::Mssql, Ident::new("d'bo").unwrap());
+        let plan = SchemaBuilder::new()
+            .table("t]x", |table| {
+                table.string("one").default("value");
+                table.integer("two").default(2);
+            })
+            .build();
+        let (_, down) = plan
+            .to_migration_scripts_with_options(Dialect::Mssql, &options)
+            .unwrap();
+        let down = down.unwrap();
+        super::preflight_trusted_script(&down).unwrap();
+        assert_eq!(
+            down.matches(neotales_dbapi::schema::DROP_DEFAULT_PREFIX)
+                .count(),
+            2
+        );
+        let prefix = neotales_dbapi::schema::DROP_DEFAULT_PREFIX;
+        for arguments in [
+            "N'[dbo].[t]', N'c'",
+            "N'[t]', N'c'",
+            "N'[d]]bo].[té]', N'c''é'",
+        ] {
+            let sql = format!("{prefix}{arguments}; SELECT 1;");
+            super::preflight_trusted_script(&sql).unwrap();
+        }
+        for arguments in [
+            "N'dbo.t', N'c'",
+            "N'[a].[b].[c]', N'c'",
+            "N'[]', N'c'",
+            "N'[t]', N''",
+            "'[t]', N'c'",
+            "N'[t]', 'c'",
+            "N'[t]', N'c', N'extra'",
+            "N'[t]', N'c' EXEC other",
+            "N'[t]--', N'c'",
+            "N'[t]', N'c\n'",
+        ] {
+            assert!(super::preflight_trusted_script(&format!("{prefix}{arguments}")).is_err());
+        }
+        assert!(
+            super::preflight_trusted_script(&down.replace("DECLARE @ddl", "DECLARE @evil"))
+                .is_err()
+        );
+        assert!(
+            super::preflight_trusted_script(&format!("{prefix}N'[t]', N'c'; EXEC other")).is_err()
+        );
+        assert!(super::preflight_trusted_script("EXEC sys.sp_executesql N'SELECT 1'").is_err());
+        assert!(super::preflight_trusted_script(&format!("{prefix}N'[t]', N'c'; COMMIT")).is_err());
+
+        let index = SchemaBuilder::new()
+            .op(CreateIndex::new("t", "c").name("i'x").if_not_exists())
+            .build();
+        super::preflight_trusted_script(
+            &index
+                .to_script_with_options(Dialect::Mssql, &options)
+                .unwrap(),
+        )
+        .unwrap();
     }
 }

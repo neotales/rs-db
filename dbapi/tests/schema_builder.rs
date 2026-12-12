@@ -6,6 +6,534 @@ use neotales_dbapi::query::{Select, SelectItem, TableRef, prelude::col};
 use neotales_dbapi::schema::prelude::*;
 use neotales_dbapi::{Dialect, ErrorKind};
 
+const WP1_DIALECTS: [Dialect; 8] = [
+    Dialect::Sqlite,
+    Dialect::LibSql,
+    Dialect::D1,
+    Dialect::Postgres,
+    Dialect::MySql,
+    Dialect::MariaDb,
+    Dialect::Mssql,
+    Dialect::ClickHouse,
+];
+
+#[test]
+fn wp1_default_qualifiers_cover_views_alters_drops_and_index_owners() {
+    use neotales_dbapi::query::Ident;
+    for dialect in [
+        Dialect::Postgres,
+        Dialect::Mssql,
+        Dialect::MySql,
+        Dialect::MariaDb,
+    ] {
+        let options =
+            SchemaCompileOptions::default().default_schema(dialect, Ident::new("chosen").unwrap());
+        let query = Select::new()
+            .from(TableRef::new("source").unwrap())
+            .select_item(SelectItem::Expr {
+                expr: col("id"),
+                alias: None,
+            });
+        let plan = SchemaBuilder::new()
+            .create_if_not_exists("items", |table| {
+                table.integer("id");
+            })
+            .table("items", |table| {
+                table.integer("extra");
+            })
+            .truncate("items")
+            .op(CreateIndex::new("items", "id").name("ix"))
+            .op(DropIndex::new("items", "ix"))
+            .create_view("view", query)
+            .drop_view("view")
+            .drop("items")
+            .build();
+        let sql = plan.to_sql_with_options(dialect, &options).unwrap();
+        for statement in &sql {
+            assert!(statement.contains("chosen"), "{dialect:?}: {statement}");
+        }
+        let view = sql
+            .iter()
+            .find(|statement| statement.starts_with("create view"))
+            .unwrap();
+        assert!(!view.contains("chosen\".\"source"));
+        assert!(!view.contains("chosen].[source"));
+        assert!(!view.contains("chosen`.`source"));
+        if dialect == Dialect::Postgres {
+            assert!(sql.iter().any(
+                |statement| statement == "create index \"ix\" on \"chosen\".\"items\" (\"id\")"
+            ));
+            assert!(
+                sql.iter()
+                    .any(|statement| statement == "drop index \"chosen\".\"ix\"")
+            );
+        }
+        if dialect == Dialect::Mssql {
+            assert!(sql[0].contains("object_id('[chosen].[items]'"));
+        }
+        let rename = SchemaBuilder::new()
+            .rename("old", "new")
+            .rename_index("new", "ix", "new_ix")
+            .build()
+            .to_script_with_options(dialect, &options)
+            .unwrap();
+        assert!(rename.contains("chosen"));
+        assert!(!rename.contains("chosen_new_ix"));
+    }
+    for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+        let options = SchemaCompileOptions::default()
+            .default_schema(dialect, Ident::new("attached").unwrap());
+        let plan = SchemaBuilder::new()
+            .op(CreateIndex::new("items", "id").name("ix"))
+            .op(DropIndex::new("items", "ix"))
+            .build();
+        assert_eq!(
+            plan.to_sql_with_options(dialect, &options).unwrap(),
+            [
+                "create index \"attached\".\"ix\" on \"items\" (\"id\")",
+                "drop index \"attached\".\"ix\"",
+            ]
+        );
+    }
+}
+
+#[test]
+fn wp1_prefix_validation_and_fallback() {
+    for dialect in WP1_DIALECTS {
+        let index = CreateIndex::new("files", "path")
+            .unique()
+            .columns([
+                IndexColumn::new("tenant"),
+                IndexColumn::new("path").prefix(255),
+            ])
+            .column_desc("path")
+            .where_expr(col("live").eq(true));
+        assert_eq!(
+            index.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let index = index.partial_index_fallback(PartialIndexFallback::DropPredicateNonUnique);
+        if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+            assert_eq!(
+                index.to_sql(dialect).unwrap(),
+                [
+                    "alter table `files` add index `files_tenant_path_unique`(`tenant`, `path`(255) desc)"
+                ]
+            );
+            let inverse = SchemaOp::from(index)
+                .reverse()
+                .unwrap()
+                .to_sql(dialect)
+                .unwrap();
+            assert!(!inverse[0].contains("constraint"));
+            assert!(inverse[0].contains("files_tenant_path_unique"));
+        } else {
+            assert_eq!(
+                index.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+        for columns in [
+            vec![],
+            vec![IndexColumn::new("")],
+            vec![IndexColumn::new("path").prefix(0)],
+        ] {
+            let index = CreateIndex::new("files", "path").columns(columns.clone());
+            assert_eq!(
+                index.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+            let create = CreateTable::new("files", |t| {
+                t.string("path");
+                t.primary("path").columns(columns.clone());
+            });
+            assert_eq!(
+                create.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+            let alter = AlterTable::new("files", |t| {
+                t.primary("path").columns(columns);
+            });
+            assert_eq!(
+                alter.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+    }
+    for dialect in [Dialect::MySql, Dialect::MariaDb] {
+        let no_predicate = CreateIndex::new("files", "path")
+            .unique()
+            .partial_index_fallback(PartialIndexFallback::DropPredicateNonUnique);
+        assert!(no_predicate.to_sql(dialect).unwrap()[0].contains("add unique"));
+        let partial_primary = CreateTable::new("files", |t| {
+            t.string("path");
+            t.primary("path")
+                .where_expr(col("path").is_not_null())
+                .partial_index_fallback(PartialIndexFallback::DropPredicateNonUnique);
+        });
+        assert_eq!(
+            partial_primary.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn wp1_physical_index_inverses() {
+    for index in [
+        CreateIndex::new("files", "path")
+            .unique()
+            .where_expr(col("live").eq(true)),
+        CreateIndex::new("files", "path").unique().include(["live"]),
+        CreateIndex::new("files", "path").unique().if_not_exists(),
+    ] {
+        let inverse = SchemaOp::from(index)
+            .reverse()
+            .unwrap()
+            .to_sql(Dialect::Postgres)
+            .unwrap();
+        assert!(inverse[0].starts_with("drop index"));
+    }
+    let true_constraint = SchemaOp::from(CreateIndex::new("files", "path").unique())
+        .reverse()
+        .unwrap();
+    assert!(true_constraint.to_sql(Dialect::Postgres).unwrap()[0].contains("drop constraint"));
+    let alter = SchemaBuilder::new()
+        .table("files", |t| {
+            t.unique("path").include(["live"]);
+        })
+        .build();
+    assert!(
+        alter
+            .to_migration_scripts(Dialect::Postgres)
+            .unwrap()
+            .1
+            .unwrap()
+            .contains("drop index")
+    );
+    let auto = SchemaOp::from(CreateIndex::new("files", "path"))
+        .reverse()
+        .unwrap();
+    assert_eq!(
+        auto.to_sql(Dialect::MySql).unwrap(),
+        ["alter table `files` drop index `files_path_index`"]
+    );
+    assert_eq!(
+        DropIndex::new("files", "ix")
+            .if_exists()
+            .to_sql(Dialect::MySql)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn wp1_prefixes_reject_non_secondary_kinds_before_extraction() {
+    for dialect in WP1_DIALECTS {
+        let primary = CreateTable::new("items", |table| {
+            table.string("path");
+            table
+                .primary("path")
+                .columns([IndexColumn::new("path").prefix(4)]);
+        });
+        assert_eq!(
+            primary.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let full_text = CreateIndex::new("items", "path")
+            .full_text()
+            .columns([IndexColumn::new("path").prefix(4)]);
+        assert_eq!(
+            full_text.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mssql] {
+        let index = CreateIndex::new("items", "path")
+            .unique()
+            .where_expr(col("live").eq(true))
+            .partial_index_fallback(PartialIndexFallback::DropPredicateNonUnique);
+        let sql = index.to_sql(dialect).unwrap().join("\n");
+        assert!(sql.contains("unique index"));
+        assert!(sql.contains("where"));
+    }
+}
+
+#[test]
+fn wp1_check_helpers_cover_dialects_bounds_and_escaping() {
+    use check::{Length, Storage};
+    for dialect in WP1_DIALECTS {
+        let create = CreateTable::new("checks", |t| {
+            t.binary("payload");
+            t.string("text");
+            t.check(
+                "binary_len",
+                check::byte_len("payload", Storage::Binary, Length::Exact(16)),
+            );
+            t.check(
+                "text_len",
+                check::nullable_byte_len(
+                    "text",
+                    Storage::Text,
+                    Length::Between { min: 2, max: 30 },
+                ),
+            );
+            t.check(
+                "max_len",
+                check::byte_len("text", Storage::Text, Length::AtMost(30)),
+            );
+            t.check("hex_value", col("payload").ne(check::hex(&[0, 255])));
+            t.check("zero_value", col("payload").ne(check::zero_bytes(2)));
+        });
+        if dialect == Dialect::ClickHouse {
+            assert_eq!(
+                create.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+            continue;
+        }
+        let sql = create.to_sql(dialect).unwrap().join("\n");
+        assert!(
+            sql.to_ascii_lowercase().contains("between 2 and 30"),
+            "{sql}"
+        );
+        assert!(sql.to_ascii_lowercase().contains("is null"));
+        assert!(sql.contains("<= 30"));
+        let (length, hex, zeros) = match dialect {
+            Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+                ("length(CAST(\"text\" AS BLOB))", "X'00ff'", "X'0000'")
+            }
+            Dialect::Postgres => (
+                "octet_length(\"text\")",
+                "decode('00ff','hex')",
+                "decode('0000','hex')",
+            ),
+            Dialect::MySql | Dialect::MariaDb => ("octet_length(`text`)", "X'00ff'", "X'0000'"),
+            Dialect::Mssql => ("(DATALENGTH([text]) / 2)", "0x00ff", "0x0000"),
+            Dialect::ClickHouse => unreachable!(),
+        };
+        assert!(sql.contains(length), "{dialect:?}");
+        assert!(sql.contains(hex), "{dialect:?}");
+        assert!(sql.contains(zeros), "{dialect:?}");
+        for expression in [
+            check::hex(&[]),
+            check::hex(&vec![0; 65_536]),
+            check::zero_bytes(0),
+            check::zero_bytes(65_536),
+            check::byte_len("", Storage::Binary, Length::Exact(2)),
+            check::byte_len("text", Storage::Text, Length::Between { min: 2, max: 1 }),
+        ] {
+            let invalid = CreateTable::new("invalid", |t| {
+                t.string("text");
+                t.check("invalid", expression);
+            });
+            assert_eq!(
+                invalid.to_sql(dialect).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+        let boundary = CreateTable::new("boundary", |t| {
+            t.binary("data");
+            t.check("large", col("data").ne(check::zero_bytes(65_535)));
+        });
+        assert!(boundary.to_sql(dialect).is_ok());
+    }
+    for dialect in WP1_DIALECTS {
+        assert!(check::pattern(dialect, "text", "\0", "").is_err());
+        let pattern = check::pattern(dialect, "text", "[a-z]*'x", "^[a-z]+'x$");
+        match dialect {
+            Dialect::ClickHouse => assert_eq!(pattern.unwrap_err().kind(), ErrorKind::Unsupported),
+            Dialect::MySql | Dialect::MariaDb | Dialect::Mssql => {
+                assert!(pattern.unwrap().is_none());
+            }
+            _ => {
+                let create = CreateTable::new("patterns", |t| {
+                    t.string("text");
+                    t.check("pattern", pattern.unwrap().unwrap());
+                });
+                let sql = create.to_sql(dialect).unwrap().join("\n");
+                assert!(sql.contains("''x"));
+                assert!(sql.contains(if dialect == Dialect::Postgres {
+                    " ~ "
+                } else {
+                    " GLOB "
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn wp1_indexed_string_cap_survives_length_changes() {
+    let create = CreateTable::new("strings", |t| {
+        t.indexed_string("key", 900).length(700);
+        t.indexed_string("short", 12);
+        t.string("ordinary").length(700);
+    });
+    let sql = create.to_sql(Dialect::Mssql).unwrap().join("\n");
+    assert!(sql.contains("[key] nvarchar(450)"));
+    assert!(sql.contains("[short] nvarchar(12)"));
+    assert!(sql.contains("[ordinary] nvarchar(700)"));
+    assert!(create.to_sql(Dialect::Postgres).unwrap()[0].contains("\"key\" varchar(700)"));
+    for dialect in WP1_DIALECTS {
+        let invalid = CreateTable::new("strings", |t| {
+            t.indexed_string("key", 1).length(0);
+        });
+        assert_eq!(
+            invalid.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn wp1_schema_defaults_resolve_each_object_and_reverse() {
+    use neotales_dbapi::query::Ident;
+    let plan = SchemaBuilder::new()
+        .create("items", |t| {
+            t.big_integer("id");
+            t.foreign_id("owner_id")
+                .constrained_on("owners")
+                .restrict_on_delete()
+                .restrict_on_update();
+            t.index("owner_id");
+        })
+        .build();
+    for dialect in WP1_DIALECTS {
+        let options = SchemaCompileOptions::default()
+            .default_schema(dialect, Ident::new("ignored").unwrap())
+            .default_schema(dialect, Ident::new("chosen").unwrap());
+        if dialect == Dialect::ClickHouse {
+            assert!(plan.to_sql_with_options(dialect, &options).is_err());
+            continue;
+        }
+        let sql = plan.to_script_with_options(dialect, &options).unwrap();
+        assert!(!sql.contains("ignored"));
+        assert!(sql.contains("chosen"));
+        assert!(sql.contains("items_owner_id_index"));
+        let (_, down) = plan
+            .to_migration_scripts_with_options(dialect, &options)
+            .unwrap();
+        assert!(down.unwrap().contains("chosen"));
+        if matches!(dialect, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) {
+            assert!(sql.contains("references \"owners\""));
+            assert!(sql.contains("index \"chosen\".\"items_owner_id_index\" on \"items\""));
+        }
+    }
+    let options = SchemaCompileOptions::default()
+        .default_schema(Dialect::Mssql, Ident::new("dbo").unwrap())
+        .mssql_restrict_as_no_action();
+    let sql = plan
+        .to_script_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    assert!(sql.contains("references [dbo].[owners]"));
+    assert!(sql.contains("on delete no action on update no action"));
+    assert!(
+        plan.to_script(Dialect::Mssql)
+            .unwrap()
+            .contains("on delete restrict")
+    );
+    let explicit = SchemaBuilder::new()
+        .create("other.items", |t| {
+            t.foreign_id("owner_id").constrained_on("different.owners");
+        })
+        .build()
+        .to_script_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    assert!(explicit.contains("create table [other].[items]"));
+    assert!(explicit.contains("references [different].[owners]"));
+    assert!(!explicit.contains("[dbo]"));
+    let sqlite_options = SchemaCompileOptions::default()
+        .default_schema(Dialect::Sqlite, Ident::new("attached").unwrap());
+    let cross_fk = SchemaBuilder::new()
+        .create("items", |t| {
+            t.foreign_id("owner_id").constrained_on("other.owners");
+        })
+        .build();
+    assert_eq!(
+        cross_fk
+            .to_sql_with_options(Dialect::Sqlite, &sqlite_options)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    let cross_rename = SchemaBuilder::new().rename("a.items", "b.items").build();
+    assert_eq!(
+        cross_rename.to_sql(Dialect::ClickHouse).unwrap(),
+        ["rename table `a`.`items` to `b`.`items`"]
+    );
+    for dialect in [
+        Dialect::Sqlite,
+        Dialect::LibSql,
+        Dialect::D1,
+        Dialect::Postgres,
+        Dialect::Mssql,
+    ] {
+        assert_eq!(
+            cross_rename.to_sql(dialect).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    let untouched = SchemaBuilder::new()
+        .raw("CREATE TABLE raw (id int)")
+        .op(CreateTable::new("scratch", |t| {
+            t.integer("id");
+            t.index("id");
+        })
+        .temporary())
+        .build()
+        .to_script_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    assert!(!untouched.contains("[dbo]"));
+}
+
+#[test]
+fn wp1_mssql_guard_and_default_teardown_are_qualified_and_fixed() {
+    use neotales_dbapi::query::Ident;
+    let options =
+        SchemaCompileOptions::default().default_schema(Dialect::Mssql, Ident::new("dbo").unwrap());
+    let create = SchemaBuilder::new()
+        .op(CreateIndex::new("t", "c")
+            .name("ix")
+            .unique()
+            .include(["extra"])
+            .where_expr(col("live").eq(true))
+            .if_not_exists())
+        .build();
+    let sql = create
+        .to_script_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    assert!(sql.starts_with("IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[dbo].[t]', N'U') AND name = N'ix') create unique index [ix] on [dbo].[t]"));
+    assert!(sql.contains("include ([extra]) where"));
+    let alter = SchemaBuilder::new()
+        .table("t", |t| {
+            t.integer("first").default(1);
+            t.string("second").default("x");
+        })
+        .build();
+    let (_, down) = alter
+        .to_migration_scripts_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    let explicit = SchemaBuilder::new()
+        .table("t", |t| {
+            t.drop_column(["first", "second"]);
+        })
+        .build()
+        .to_script_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    assert_eq!(down.unwrap(), explicit);
+    assert_eq!(
+        explicit
+            .matches(neotales_dbapi::schema::DROP_DEFAULT_PREFIX)
+            .count(),
+        2
+    );
+    assert!(
+        explicit.contains("N'[dbo].[t]', N'first';\nalter table [dbo].[t] drop column [first]")
+    );
+}
+
 #[test]
 fn create_table_renders_across_all_eight_dialects() {
     let create = CreateTable::new("analytics.posts", |t| {

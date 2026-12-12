@@ -4,6 +4,182 @@ use neotales_dbapi::query::prelude::col;
 use neotales_migration::schema::*;
 use neotales_migration::{Dialect, Error, FlattenManifest, Migration};
 
+#[tokio::test]
+async fn sqlite_check_helpers_measure_utf8_bytes_and_allow_explicit_nulls() {
+    use check::{Length, Storage};
+    use neotales_dbapi::{Pool, QueryOptions};
+    use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+    let migration = SchemaMigration::new(1, "checks", |builder| {
+        builder.create("checked", |table| {
+            table.indexed_string("text", 20).nullable();
+            table.binary("payload");
+            table.check(
+                "text_bytes",
+                check::nullable_byte_len("text", Storage::Text, Length::Exact(2)),
+            );
+            table.check(
+                "payload_bytes",
+                check::byte_len("payload", Storage::Binary, Length::Exact(2)),
+            );
+            table.check("not_zero", col("payload").ne(check::zero_bytes(2)));
+        })
+    })
+    .compile(Dialect::Sqlite)
+    .unwrap();
+    // A constraint error discards the provider session, so every case owns its fixture.
+    for (sql, valid) in [
+        ("INSERT INTO checked VALUES ('é', X'00ff')", true),
+        ("INSERT INTO checked VALUES (NULL, X'ff00')", true),
+        ("INSERT INTO checked VALUES ('€', X'00ff')", false),
+        ("INSERT INTO checked VALUES ('a', X'00ff')", false),
+        ("INSERT INTO checked VALUES ('ab', X'00')", false),
+        ("INSERT INTO checked VALUES ('ab', X'0000')", false),
+    ] {
+        let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+            .await
+            .unwrap();
+        let mut session = pool.acquire_async().await.unwrap();
+        session
+            .execute_trusted_script_async(migration.up(), QueryOptions::new())
+            .await
+            .unwrap();
+        let result = session.execute_async(sql, QueryOptions::new()).await;
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                neotales_dbapi::ErrorKind::Constraint
+            );
+        }
+    }
+}
+
+#[test]
+fn compile_options_cover_all_rollback_modes_and_default_checksums() {
+    use neotales_dbapi::query::Ident;
+    use neotales_migration::SchemaCompileOptions;
+    for dialect in [
+        SchemaDialect::Sqlite,
+        SchemaDialect::LibSql,
+        SchemaDialect::D1,
+        SchemaDialect::Postgres,
+        SchemaDialect::MySql,
+        SchemaDialect::MariaDb,
+        SchemaDialect::Mssql,
+        SchemaDialect::ClickHouse,
+    ] {
+        let definition = SchemaMigration::new(1, "items", |builder| {
+            builder.create("items", |table| {
+                table.integer("id");
+            })
+        });
+        let defaults = SchemaCompileOptions::default();
+        let original = definition.compile(dialect).unwrap();
+        assert_eq!(
+            original,
+            definition.compile_with_options(dialect, &defaults).unwrap()
+        );
+        let frozen = Migration::new(
+            1,
+            "items",
+            original.up(),
+            original.down().map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(original.checksum(), frozen.checksum());
+        let options = defaults.default_schema(dialect, Ident::new("chosen").unwrap());
+        let compiled = definition.compile_with_options(dialect, &options).unwrap();
+        assert!(compiled.up().contains("chosen"));
+        assert!(compiled.down().unwrap().contains("chosen"));
+        assert_ne!(compiled.checksum(), original.checksum());
+        let explicit = definition
+            .clone()
+            .with_down(|builder| builder.drop("items"))
+            .compile_with_options(dialect, &options)
+            .unwrap();
+        assert!(explicit.down().unwrap().contains("chosen"));
+        let raw = "DROP TABLE frozen_items;\n-- keep these bytes\n";
+        let explicit_sql = definition
+            .clone()
+            .with_down_sql(raw)
+            .compile_with_options(dialect, &options)
+            .unwrap();
+        assert_eq!(explicit_sql.down(), Some(raw));
+        assert!(explicit_sql.up().contains("chosen"));
+        let irreversible = definition
+            .clone()
+            .irreversible()
+            .compile_with_options(dialect, &options)
+            .unwrap();
+        assert!(irreversible.down().is_none());
+        assert!(irreversible.up().contains("chosen"));
+        let baseline = definition
+            .clone()
+            .into_baseline()
+            .compile_with_options(dialect, &options)
+            .unwrap();
+        assert_eq!(
+            baseline,
+            Migration::new(1, "items", baseline.up(), None)
+                .unwrap()
+                .into_baseline()
+        );
+        assert!(baseline.down().is_none());
+        let collection = SchemaMigrations::new().push(definition);
+        assert_eq!(
+            collection
+                .compile_with_options(dialect, &options)
+                .unwrap()
+                .as_slice(),
+            [compiled]
+        );
+    }
+}
+
+#[test]
+fn options_keep_schema_error_categories_and_mssql_down_bytes_are_explicit() {
+    use neotales_dbapi::query::Ident;
+    let options = SchemaCompileOptions::default()
+        .default_schema(SchemaDialect::Mssql, Ident::new("dbo").unwrap());
+    let definition = SchemaMigration::new(1, "defaults", |builder| {
+        builder.table("items", |table| {
+            table.integer("counter").default(0);
+            table.string("label").default("new");
+        })
+    });
+    let compiled = definition
+        .compile_with_options(SchemaDialect::Mssql, &options)
+        .unwrap();
+    let down = compiled.down().unwrap();
+    assert_eq!(
+        down.matches(neotales_dbapi::schema::DROP_DEFAULT_PREFIX)
+            .count(),
+        2
+    );
+    assert!(down.contains("N'[dbo].[items]', N'counter'"));
+    let invalid = SchemaMigration::new(2, "invalid", |builder| {
+        builder.create("items", |table| {
+            table.integer("id");
+            table.index("id").columns([]);
+        })
+    });
+    assert_eq!(
+        invalid.compile_with_options(SchemaDialect::Mssql, &options),
+        Err(Error::InvalidSchema)
+    );
+    let unsupported = SchemaMigration::new(2, "unsupported", |builder| {
+        builder.create("items", |table| {
+            table.integer("id");
+            table.index("id").where_expr(col("id").gt(0));
+        })
+    });
+    assert_eq!(
+        unsupported.compile_with_options(SchemaDialect::MySql, &options),
+        Err(Error::UnsupportedSchema)
+    );
+}
+
 fn portable_suite() -> SchemaMigrations {
     SchemaMigrations::new()
         .migration(1, "create_accounts", |b| {

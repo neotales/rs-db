@@ -343,6 +343,67 @@ async fn live_postgres_blueprint_migrations_up_down_and_flatten() {
     assert_eq!(flat.applied_count(), 1);
     assert_eq!(flat.head(), Some((10, base_checksum.as_str())));
 
+    verify_wp1_qualified_defaults_under_runner(&pool).await;
     pool.wait_for_cleanup().await.expect("cleanup");
     pool.close();
+}
+
+async fn verify_wp1_qualified_defaults_under_runner(pool: &PostgresPool) {
+    use neotales_dbapi::query::Ident;
+    use neotales_dbapi::schema::prelude::*;
+    use neotales_migration::SchemaCompileOptions;
+    pool.schema().create_schema("wp1").await.unwrap();
+    let options = SchemaCompileOptions::default().default_schema(
+        neotales_dbapi::Dialect::Postgres,
+        Ident::new("wp1").unwrap(),
+    );
+    let definitions = SchemaMigrations::new()
+        .migration(1, "qualified", |builder| {
+            builder
+                .create("parents", |table| {
+                    table.id();
+                })
+                .create("children", |table| {
+                    table.id();
+                    table.foreign_id("parent_id").constrained_on("parents");
+                    table.string("label");
+                    table
+                        .unique("label")
+                        .include(["parent_id"])
+                        .where_expr(col("parent_id").gt(0));
+                })
+        })
+        .migration(2, "standalone", |builder| {
+            builder.op(CreateIndex::new("children", "parent_id")
+                .name("parent_lookup")
+                .unique()
+                .include(["label"])
+                .where_expr(col("parent_id").gt(0))
+                .if_not_exists())
+        });
+    let migrations = definitions
+        .compile_with_options(Dialect::PostgreSql, &options)
+        .unwrap();
+    let backend = PostgresBackend::new("wp1", "history", Duration::from_secs(5)).unwrap();
+    let managed = [("wp1", "parents"), ("wp1", "children")];
+    backend
+        .up(pool, "wp1", &migrations, "fp", &managed)
+        .await
+        .unwrap();
+    assert!(
+        pool.schema()
+            .has_index("wp1.children", "parent_lookup")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        pool.schema().foreign_keys("wp1.children").await.unwrap()[0].foreign_schema,
+        "wp1"
+    );
+    backend
+        .down(pool, "wp1", &migrations, "fp", 2, &managed)
+        .await
+        .unwrap();
+    assert!(!pool.schema().has_table("wp1.children").await.unwrap());
+    assert!(!pool.schema().has_table("wp1.parents").await.unwrap());
 }

@@ -1,4 +1,4 @@
-//! Driver-free SQL migration planning. This crate does not connect to databases or execute SQL.
+//! Driver-free SQL migration planning and caller-invoked seeding with borrowed executors.
 #![allow(
     clippy::missing_errors_doc,
     clippy::must_use_candidate,
@@ -12,9 +12,12 @@ use std::{
     future::Future,
 };
 pub mod schema;
+pub mod seed;
 mod sql_server_batches;
 pub use neotales_dbapi::Dialect as SchemaDialect;
+pub use neotales_dbapi::schema::SchemaCompileOptions;
 pub use schema::{SchemaMigration, SchemaMigrations};
+pub use seed::{Seeder, Seeders};
 pub use sql_server_batches::{BatchError, split_sql_server_batches};
 pub type Checksum = String;
 fn hash(domain: &[u8], parts: &[&[u8]]) -> Checksum {
