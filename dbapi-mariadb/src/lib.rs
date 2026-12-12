@@ -234,7 +234,17 @@ impl MariaDbSession {
     }
 }
 
+impl neotales_dbapi::DiscardableSession for MariaDbSession {
+    fn discard(&mut self) {
+        Self::discard(self);
+    }
+}
+
 impl Session for MariaDbSession {
+    fn as_discardable(&mut self) -> Option<&mut dyn neotales_dbapi::DiscardableSession> {
+        Some(self)
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::MariaDb)
     }

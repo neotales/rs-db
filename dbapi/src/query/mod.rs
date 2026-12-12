@@ -47,11 +47,11 @@ pub mod render;
 pub mod typed;
 
 pub use ast::{
-    BinOp, ColumnRef, ConflictAction, ConflictBuilder, Cte, Delete, Expr, FunctionName, Ident,
-    Insert, IntoColumnExpr, IntoExpr, IntoExprList, IntoFunctionName, IntoIdent, IntoOrderBy,
-    IntoQueryValue, IntoRow, IntoSelectItem, IntoSelectList, IntoTableRef, JoinClause, JoinKind,
-    LockMode, NamedRow, NullsOrder, OnConflict, OrderBy, OrderDir, Select, SelectItem, SetOp,
-    TableRef, ToRow, UnaryOp, Update,
+    BinOp, CastType, ColumnRef, ConflictAction, ConflictBuilder, Cte, Delete, Expr, FunctionName,
+    Ident, Insert, IntoColumnExpr, IntoExpr, IntoExprList, IntoFunctionName, IntoIdent,
+    IntoOrderBy, IntoQueryValue, IntoRow, IntoSelectItem, IntoSelectList, IntoTableRef, JoinClause,
+    JoinKind, LockMode, NamedRow, NullsOrder, OnConflict, OrderBy, OrderDir, Select, SelectItem,
+    SetOp, TableRef, ToRow, UnaryOp, Update,
 };
 pub use dialect::{
     ClickHouseDialect, D1Dialect, LibSqlDialect, MariaDbDialect, MssqlDialect, MySqlDialect,
@@ -178,10 +178,10 @@ pub mod prelude {
     use crate::{DbType, Dialect, Value};
 
     pub use super::{
-        BuiltQuery, ColumnValue, Delete, DeleteBuilder, Expr, FunctionName, Ident, Insert,
-        InsertBuilder, InsertConflictBuilder, IntoColumnExpr, IntoQueryValue, IntoSqlParam,
-        LockMode, NamedRow, OrderBy, Query, Select, SelectBuilder, SqlQuery, SqlSegment, TableRef,
-        TextColumn, TypedCol, Update, UpdateBuilder,
+        BinOp, BuiltQuery, CastType, ColumnValue, ConflictAction, Delete, DeleteBuilder, Expr,
+        FunctionName, Ident, Insert, InsertBuilder, InsertConflictBuilder, IntoColumnExpr,
+        IntoQueryValue, IntoSqlParam, LockMode, NamedRow, OrderBy, Query, Select, SelectBuilder,
+        SqlQuery, SqlSegment, TableRef, TextColumn, TypedCol, Update, UpdateBuilder,
     };
     #[cfg(feature = "macros")]
     pub use crate::{FromRow, Table, sql};
@@ -544,9 +544,12 @@ mod tests {
             targeted.render(Dialect::MariaDb).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
-        assert_eq!(
-            targeted.render(Dialect::Mssql).unwrap_err().kind(),
-            ErrorKind::Unsupported
+        assert!(
+            targeted
+                .render(Dialect::Mssql)
+                .unwrap()
+                .sql()
+                .starts_with("MERGE INTO [kv] WITH (HOLDLOCK)")
         );
 
         let untargeted = Insert::into("kv")
@@ -578,9 +581,12 @@ mod tests {
         let pg_returning = targeted.returning_all();
         assert!(pg_returning.render(Dialect::Postgres).is_ok());
         assert!(pg_returning.render(Dialect::Sqlite).is_ok());
-        assert_eq!(
-            pg_returning.render(Dialect::Mssql).unwrap_err().kind(),
-            ErrorKind::Unsupported
+        assert!(
+            pg_returning
+                .render(Dialect::Mssql)
+                .unwrap()
+                .sql()
+                .ends_with("OUTPUT INSERTED.*;")
         );
 
         let maria_returning = untargeted.returning_all();

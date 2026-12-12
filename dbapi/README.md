@@ -125,6 +125,28 @@ cargo run -p neotales-dbapi-sqlite --example query_builder
 cargo run -p neotales-dbapi-sqlite --example schema_builder
 ```
 
+## Query and advisory-lock source changes
+
+`ConflictAction::DoUpdate` now has named `assignments` and `predicate` fields.
+Existing construction and exhaustive matching must add `predicate: None` or bind
+that field. `BinOp` adds `IsDistinctFrom` and `IsNotDistinctFrom`; `Expr` adds
+`Cast { expr, ty: CastType }`. Update exhaustive matches accordingly.
+
+Guarded conflict updates use `.do_update_where(assignments, predicate)` or
+`.do_update_excluded_where(columns, predicate)`. The guard applies to the matched
+update, never to conflict selection. SQL Server uses a targeted, single bound-row
+`MERGE WITH (HOLDLOCK)`; callers must supply a real non-null unique key. A false or
+unknown guard performs no action. Other unique-key violations propagate without
+fallback or retry. `HOLDLOCK` trades increased contention for key-range protection.
+MySQL/MariaDB targeted conflicts remain unsupported.
+
+`advisory::AdvisoryLock` owns one exclusive lease through work and cleanup.
+PostgreSQL and SQL Server support transaction mode only; MySQL/MariaDB also support
+session mode and require `DiscardableSession`. Callbacks must not manipulate the
+managed lock. A failed/uncertain release or cancellation discards that physical
+lease. `LockError::ReleaseAfterSuccess` means work already succeeded: **do not replay**.
+Timeout limits lock wait, not pool acquisition, callback work or cleanup.
+
 ## Licence 📜
 
 [MIT](LICENSE.md)

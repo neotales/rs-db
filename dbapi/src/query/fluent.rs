@@ -699,6 +699,32 @@ impl fmt::Debug for InsertConflictBuilder<'_, '_> {
 }
 
 impl<'a, 'session> InsertConflictBuilder<'a, 'session> {
+    /// Updates conflicting rows only when the action predicate is true.
+    pub fn do_update_where<K: IntoIdent, V: IntoExpr>(
+        self,
+        assignments: impl IntoIterator<Item = (K, V)>,
+        predicate: Expr,
+    ) -> InsertBuilder<'a, 'session> {
+        InsertBuilder {
+            target: self.target,
+            query: self.inner.do_update_where(assignments, predicate),
+            config: self.config,
+        }
+    }
+
+    /// Copies incoming columns only when the action predicate is true.
+    pub fn do_update_excluded_where<C: IntoIdent>(
+        self,
+        columns: impl IntoIterator<Item = C>,
+        predicate: Expr,
+    ) -> InsertBuilder<'a, 'session> {
+        InsertBuilder {
+            target: self.target,
+            query: self.inner.do_update_excluded_where(columns, predicate),
+            config: self.config,
+        }
+    }
+
     /// Emits `ON CONFLICT (target) DO NOTHING`.
     pub fn do_nothing(self) -> InsertBuilder<'a, 'session> {
         InsertBuilder {

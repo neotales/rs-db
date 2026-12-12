@@ -319,7 +319,9 @@ impl Compiler<'_> {
                     return Err(invalid());
                 }
                 b'$' => index = self.handle_dollar(index)?,
-                b'<' if self.bytes.get(index + 1) == Some(&b'@') => {
+                b'<' if self.dialect != Dialect::Mssql
+                    && self.bytes.get(index + 1) == Some(&b'@') =>
+                {
                     self.out.push_str("<@");
                     self.has_code = true;
                     index += 2;
@@ -678,7 +680,20 @@ impl Compiler<'_> {
                 {
                     return Err(invalid());
                 }
-                self.bind_named(&self.sql[name_start..name_end])?;
+                if self.dialect == Dialect::Mssql && !matches!(self.params, Params::Named(_)) {
+                    // Local variables/procedure argument labels are SQL, not portable binds.
+                    // Keep the complete token intact, but never reinterpret native bind spellings.
+                    let name = &self.sql[name_start..name_end];
+                    if (name.starts_with('p') || name.starts_with('P'))
+                        && name.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                    {
+                        return Err(invalid());
+                    }
+                    self.out.push_str(&self.sql[index..name_end]);
+                    self.has_code = true;
+                } else {
+                    self.bind_named(&self.sql[name_start..name_end])?;
+                }
                 Ok(name_end)
             }
             Some(_) | None => Err(invalid()),

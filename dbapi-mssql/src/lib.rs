@@ -1002,6 +1002,15 @@ impl Drop for MssqlSession {
 }
 
 impl Session for MssqlSession {
+    fn begin_app_locked_async<'a>(
+        &'a mut self,
+        resource: &'a str,
+        timeout: Duration,
+        options: TxOptions,
+    ) -> DbFuture<'a, Box<dyn Transaction<'a> + 'a>> {
+        Self::begin_app_locked_async(self, resource, timeout, options)
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Mssql)
     }
@@ -1049,7 +1058,7 @@ impl Session for MssqlSession {
             check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
-            check_no_caller_set(&scan)?;
+            check_fetch_statement(&resolved_sql, &scan)?;
             check_batch_start(&resolved_sql, &scan)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
@@ -1184,7 +1193,7 @@ impl<'session> Transaction<'session> for MssqlTransaction<'session> {
             check_arity(&resolved_sql, &parameters)?;
             check_no_transaction_control(&scan)?;
             check_no_indirect(&scan)?;
-            check_no_caller_set(&scan)?;
+            check_fetch_statement(&resolved_sql, &scan)?;
             check_batch_start(&resolved_sql, &scan)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
@@ -1702,7 +1711,7 @@ enum RestrictedToken<'a> {
     Word(&'a str),
     Integer,
     Text,
-    QuotedIdentifier,
+    QuotedIdentifier(&'a str),
     Dot,
     Comma,
     Open,
@@ -1754,8 +1763,9 @@ fn restricted_tokens(sql: &str) -> Result<Vec<RestrictedToken<'_>>, DbError> {
             }
             b'[' | b'"' => {
                 let close = if byte == b'[' { b']' } else { b'"' };
+                let start = index + 1;
                 index = skip_delimited(bytes, index, close)?;
-                tokens.push(RestrictedToken::QuotedIdentifier);
+                tokens.push(RestrictedToken::QuotedIdentifier(&sql[start..index - 1]));
             }
             b'0'..=b'9' => {
                 while bytes.get(index).is_some_and(u8::is_ascii_digit) {
@@ -1920,6 +1930,7 @@ struct RestrictedParser<'a> {
     tokens: &'a [RestrictedToken<'a>],
     position: usize,
     depth: usize,
+    merge_columns: Option<Vec<String>>,
 }
 
 impl<'a> RestrictedParser<'a> {
@@ -1928,6 +1939,7 @@ impl<'a> RestrictedParser<'a> {
             tokens,
             position: 0,
             depth: 0,
+            merge_columns: None,
         }
     }
 
@@ -1972,7 +1984,7 @@ impl<'a> RestrictedParser<'a> {
                 self.advance();
                 Ok(())
             }
-            Some(RestrictedToken::QuotedIdentifier) => {
+            Some(RestrictedToken::QuotedIdentifier(_)) => {
                 self.advance();
                 Ok(())
             }
@@ -2009,7 +2021,7 @@ impl<'a> RestrictedParser<'a> {
             Some(
                 RestrictedToken::Integer
                 | RestrictedToken::Text
-                | RestrictedToken::QuotedIdentifier,
+                | RestrictedToken::QuotedIdentifier(_),
             ) => {
                 self.advance();
                 Ok(())
@@ -2039,6 +2051,36 @@ impl<'a> RestrictedParser<'a> {
     }
 
     fn operand(&mut self) -> Result<(), DbError> {
+        if self.merge_columns.is_some() {
+            match self.peek() {
+                Some(RestrictedToken::Word(word)) if is_parameter(word) => {
+                    self.advance();
+                    return Ok(());
+                }
+                Some(RestrictedToken::Word(word)) if word.eq_ignore_ascii_case("null") => {
+                    self.advance();
+                    return Ok(());
+                }
+                _ => {
+                    let qualifier = self.identifier_name()?;
+                    self.expect(RestrictedToken::Dot)?;
+                    let column = self.identifier_name()?;
+                    if !qualifier.eq_ignore_ascii_case("t") && !qualifier.eq_ignore_ascii_case("s")
+                    {
+                        return Err(unsupported());
+                    }
+                    if qualifier.eq_ignore_ascii_case("s")
+                        && !self
+                            .merge_columns
+                            .as_ref()
+                            .is_some_and(|columns| columns.contains(&column))
+                    {
+                        return Err(unsupported());
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if let Some(RestrictedToken::Word(word)) = self.peek()
             && word.eq_ignore_ascii_case("lower")
             && self.tokens.get(self.position + 1) == Some(&RestrictedToken::Open)
@@ -2099,6 +2141,13 @@ impl<'a> RestrictedParser<'a> {
             self.depth -= 1;
             return Ok(());
         }
+        let start = self.position;
+        let depth = self.depth;
+        if self.condition().is_ok() {
+            return Ok(());
+        }
+        self.position = start;
+        self.depth = depth;
         if self.take(RestrictedToken::Open) {
             self.depth += 1;
             if self.depth > MAX_PREDICATE_DEPTH {
@@ -2114,9 +2163,13 @@ impl<'a> RestrictedParser<'a> {
     }
 
     fn condition(&mut self) -> Result<(), DbError> {
-        self.operand()?;
+        self.scalar()?;
         if self.take_word("is") {
             let _ = self.take_word("not");
+            if self.take_word("distinct") {
+                self.expect_word("from")?;
+                return self.scalar();
+            }
             return if self.take_word("null") {
                 Ok(())
             } else {
@@ -2124,6 +2177,13 @@ impl<'a> RestrictedParser<'a> {
             };
         }
         let negated = self.take_word("not");
+        if self.merge_columns.is_some()
+            && (negated
+                || matches!(self.peek(), Some(RestrictedToken::Word(word))
+                if ["in", "between", "like"].iter().any(|name| word.eq_ignore_ascii_case(name))))
+        {
+            return Err(unsupported());
+        }
         if self.take_word("in") {
             self.expect(RestrictedToken::Open)?;
             self.value()?;
@@ -2159,7 +2219,7 @@ impl<'a> RestrictedParser<'a> {
                 | RestrictedToken::GreaterEqual,
             ) => {
                 self.advance();
-                self.value()
+                self.scalar()
             }
             _ => Err(unsupported()),
         }
@@ -2173,9 +2233,109 @@ impl<'a> RestrictedParser<'a> {
             Err(unsupported())
         }
     }
+
+    fn expect_word(&mut self, word: &str) -> Result<(), DbError> {
+        if self.take_word(word) {
+            Ok(())
+        } else {
+            Err(unsupported())
+        }
+    }
+
+    fn identifier_name(&mut self) -> Result<String, DbError> {
+        let name = match self.peek() {
+            Some(RestrictedToken::Word(word)) if is_identifier_word(word) => {
+                word.to_ascii_lowercase()
+            }
+            Some(RestrictedToken::QuotedIdentifier(name)) => name
+                .replace("]]", "]")
+                .replace("\"\"", "\"")
+                .to_ascii_lowercase(),
+            _ => return Err(unsupported()),
+        };
+        self.advance();
+        Ok(name)
+    }
+
+    fn named(&mut self, name: &str) -> Result<(), DbError> {
+        if self.identifier_name()?.eq_ignore_ascii_case(name) {
+            Ok(())
+        } else {
+            Err(unsupported())
+        }
+    }
+
+    fn name_list(&mut self) -> Result<Vec<String>, DbError> {
+        self.expect(RestrictedToken::Open)?;
+        let mut names = Vec::new();
+        loop {
+            let name = self.identifier_name()?;
+            if names.contains(&name) {
+                return Err(unsupported());
+            }
+            names.push(name);
+            if !self.take(RestrictedToken::Comma) {
+                break;
+            }
+        }
+        self.expect(RestrictedToken::Close)?;
+        Ok(names)
+    }
+
+    fn output_inserted(&mut self) -> Result<bool, DbError> {
+        if !self.take_word("output") {
+            return Ok(false);
+        }
+        loop {
+            self.named("inserted")?;
+            self.expect(RestrictedToken::Dot)?;
+            if !self.take(RestrictedToken::Star) {
+                self.identifier()?;
+                if self.take_word("as") {
+                    self.identifier()?;
+                }
+            }
+            if !self.take(RestrictedToken::Comma) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn update_value(&mut self) -> Result<(), DbError> {
+        self.scalar()
+    }
+
+    fn scalar_atom(&mut self) -> Result<(), DbError> {
+        let grouped = self.take(RestrictedToken::Open);
+        if grouped {
+            self.depth += 1;
+            if self.depth > MAX_PREDICATE_DEPTH {
+                return Err(unsupported());
+            }
+            self.scalar()?;
+            self.expect(RestrictedToken::Close)?;
+            self.depth -= 1;
+        } else {
+            self.operand()?;
+        }
+        Ok(())
+    }
+
+    fn scalar(&mut self) -> Result<(), DbError> {
+        self.scalar_atom()?;
+        if self.take(RestrictedToken::Plus) || self.take(RestrictedToken::Minus) {
+            self.scalar_atom()?;
+        }
+        Ok(())
+    }
 }
 
 fn check_single_update(sql: &str) -> Result<(), DbError> {
+    parse_update(sql).map(|_| ())
+}
+
+fn parse_update(sql: &str) -> Result<bool, DbError> {
     let tokens = restricted_tokens(sql)?;
     let mut parser = RestrictedParser::new(&tokens);
     if !parser.take_word("update") {
@@ -2188,22 +2348,152 @@ fn check_single_update(sql: &str) -> Result<(), DbError> {
     loop {
         parser.identifier()?;
         parser.expect(RestrictedToken::Equal)?;
-        let parenthesized = parser.take(RestrictedToken::Open);
-        parser.value()?;
-        if parser.take(RestrictedToken::Plus) || parser.take(RestrictedToken::Minus) {
-            parser.value()?;
-        }
-        if parenthesized {
-            parser.expect(RestrictedToken::Close)?;
-        }
+        parser.update_value()?;
         if !parser.take(RestrictedToken::Comma) {
             break;
         }
     }
+    let output = parser.output_inserted()?;
     if parser.take_word("where") {
         parser.predicate()?;
     }
-    parser.finish_statement()
+    parser.finish_statement()?;
+    Ok(output)
+}
+
+// This parser is deliberately narrower than T-SQL. Never admit SET-bearing fetches
+// merely because the token stream contains OUTPUT.
+fn check_fetch_statement(sql: &str, scan: &Scan) -> Result<(), DbError> {
+    let statement = scan.statements.first().ok_or_else(invalid)?;
+    let word = sql[statement.start..]
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .next()
+        .ok_or_else(invalid)?;
+    match word {
+        word if word.eq_ignore_ascii_case("update") => {
+            if parse_update(sql)? {
+                Ok(())
+            } else {
+                Err(unsupported())
+            }
+        }
+        word if word.eq_ignore_ascii_case("merge") => {
+            if parse_merge(sql)? {
+                Ok(())
+            } else {
+                Err(unsupported())
+            }
+        }
+        _ => check_no_caller_set(scan),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_merge(sql: &str) -> Result<bool, DbError> {
+    let tokens = restricted_tokens(sql)?;
+    let mut parser = RestrictedParser::new(&tokens);
+    parser.expect_word("merge")?;
+    parser.expect_word("into")?;
+    parser.object()?;
+    parser.expect_word("with")?;
+    parser.expect(RestrictedToken::Open)?;
+    parser.expect_word("holdlock")?;
+    parser.expect(RestrictedToken::Close)?;
+    parser.expect_word("as")?;
+    parser.named("t")?;
+    parser.expect_word("using")?;
+    parser.expect(RestrictedToken::Open)?;
+    parser.expect_word("values")?;
+    parser.expect(RestrictedToken::Open)?;
+    let mut arity = 0usize;
+    loop {
+        match parser.peek() {
+            Some(RestrictedToken::Word(word)) if is_parameter(word) => parser.advance(),
+            _ => return Err(unsupported()),
+        }
+        arity += 1;
+        if !parser.take(RestrictedToken::Comma) {
+            break;
+        }
+    }
+    parser.expect(RestrictedToken::Close)?;
+    parser.expect(RestrictedToken::Close)?;
+    parser.expect_word("as")?;
+    parser.named("s")?;
+    let columns = parser.name_list()?;
+    if arity != columns.len() {
+        return Err(unsupported());
+    }
+    parser.expect_word("on")?;
+    let mut targets = Vec::new();
+    loop {
+        parser.named("t")?;
+        parser.expect(RestrictedToken::Dot)?;
+        let target = parser.identifier_name()?;
+        if !columns.contains(&target) || targets.contains(&target) {
+            return Err(unsupported());
+        }
+        parser.expect(RestrictedToken::Equal)?;
+        parser.named("s")?;
+        parser.expect(RestrictedToken::Dot)?;
+        parser.named(&target)?;
+        targets.push(target);
+        if !parser.take_word("and") {
+            break;
+        }
+    }
+    parser.expect_word("when")?;
+    if parser.take_word("matched") {
+        parser.merge_columns = Some(columns.clone());
+        if parser.take_word("and") {
+            parser.predicate()?;
+        }
+        parser.expect_word("then")?;
+        parser.expect_word("update")?;
+        parser.expect_word("set")?;
+        let mut assignments = Vec::new();
+        loop {
+            let column = parser.identifier_name()?;
+            if assignments.contains(&column) {
+                return Err(unsupported());
+            }
+            assignments.push(column);
+            parser.expect(RestrictedToken::Equal)?;
+            parser.update_value()?;
+            if !parser.take(RestrictedToken::Comma) {
+                break;
+            }
+        }
+        parser.merge_columns = None;
+        parser.expect_word("when")?;
+    }
+    parser.expect_word("not")?;
+    parser.expect_word("matched")?;
+    parser.expect_word("by")?;
+    parser.expect_word("target")?;
+    parser.expect_word("then")?;
+    parser.expect_word("insert")?;
+    if parser.name_list()? != columns {
+        return Err(unsupported());
+    }
+    parser.expect_word("values")?;
+    parser.expect(RestrictedToken::Open)?;
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            parser.expect(RestrictedToken::Comma)?;
+        }
+        parser.named("s")?;
+        parser.expect(RestrictedToken::Dot)?;
+        parser.named(column)?;
+    }
+    parser.expect(RestrictedToken::Close)?;
+    let output = parser.output_inserted()?;
+    // MERGE requires its terminator, unlike the other restricted statements.
+    parser.expect(RestrictedToken::Semicolon)?;
+    if parser.position != tokens.len() {
+        return Err(unsupported());
+    }
+    Ok(output)
 }
 
 fn check_single_delete(sql: &str) -> Result<(), DbError> {
@@ -2435,6 +2725,7 @@ fn check_single_ddl(sql: &str) -> Result<(), DbError> {
 fn check_single_write(sql: &str) -> Result<(), DbError> {
     check_single_insert(sql)
         .or_else(|_| check_single_update(sql))
+        .or_else(|_| parse_merge(sql).map(|_| ()))
         .or_else(|_| check_single_delete(sql))
         .or_else(|_| check_single_ddl(sql))
 }
@@ -3008,6 +3299,116 @@ fn map_write_error(error: tiberius::error::Error) -> DbError {
 
 #[cfg(test)]
 mod tests {
+    // Critical restricted parser boundary: exercise the shared execute/fetch preflight,
+    // not permissive keyword detection. No live server is needed to prove rejection.
+    #[test]
+    fn update_output_and_targeted_merge_parse_completely() {
+        use neotales_dbapi::Dialect;
+        use neotales_dbapi::query::prelude::*;
+        for sql in [
+            "UPDATE [dbo].[items] SET [seq] = ([seq] + @P1) OUTPUT INSERTED.[seq] AS [next], INSERTED.* WHERE ([id] = @P2)",
+            "UPDATE dbo.items SET value = @P1 OUTPUT inserted.id WHERE (value IS NOT DISTINCT FROM @P2)",
+        ] {
+            assert!(super::check_single_write(sql).is_ok(), "{sql}");
+            assert!(
+                super::check_fetch_statement(sql, &super::scan_sql(sql).unwrap()).is_ok(),
+                "{sql}"
+            );
+        }
+        for predicate in [
+            col("revoked_at").is_null(),
+            qcol("items", "value")
+                .is_not_distinct_from(val("old"))
+                .and(col("id").gt(0_i64).or(col("id").is_null())),
+            (col("seq") + 1_i64).gt(val(2_i64)),
+        ] {
+            let built = Insert::into(tbl("items"))
+                .columns(["id", "value"])
+                .values((1_i64, "new"))
+                .on_conflict(["id"])
+                .do_update_where([("value", excluded("value"))], predicate)
+                .returning("id")
+                .render(Dialect::Mssql)
+                .unwrap();
+            assert!(super::parse_merge(built.sql()).unwrap(), "{}", built.sql());
+            assert!(
+                super::check_fetch_statement(built.sql(), &super::scan_sql(built.sql()).unwrap())
+                    .is_ok()
+            );
+            let no_output = built.sql().replace(" OUTPUT INSERTED.[id]", "");
+            assert!(!super::parse_merge(&no_output).unwrap());
+            assert!(super::check_single_write(&no_output).is_ok());
+            assert!(
+                super::check_fetch_statement(&no_output, &super::scan_sql(&no_output).unwrap())
+                    .is_err()
+            );
+            assert!(super::check_arity(built.sql(), built.parameters()).is_ok());
+        }
+        let nothing = Insert::into("items")
+            .set("id", 1_i64)
+            .on_conflict(["id"])
+            .do_nothing()
+            .render(Dialect::Mssql)
+            .unwrap();
+        assert!(!super::parse_merge(nothing.sql()).unwrap());
+    }
+
+    #[test]
+    fn output_and_merge_reject_other_shapes_and_session_control() {
+        for sql in [
+            "UPDATE t SET a = @P1 OUTPUT inserted.a INTO other WHERE id = @P2",
+            "UPDATE t SET a = @P1 OUTPUT deleted.a",
+            "UPDATE t SET a = @P1 OUTPUT inserted.a + @P2",
+            "UPDATE t SET a = @P1 OUTPUT inserted.a; SELECT 1",
+            "UPDATE t SET a = @P1 OUTPUT inserted.a SET NOEXEC ON",
+            "UPDATE t SET a = @P1 OUTPUT inserted.a FROM other",
+            "UPDATE t SET a = @P1 OUTPUT inserted.a EXEC proc",
+        ] {
+            assert!(
+                super::check_fetch_statement(sql, &super::scan_sql(sql).unwrap()).is_err(),
+                "{sql}"
+            );
+            assert!(super::check_single_write(sql).is_err(), "{sql}");
+        }
+        let valid = "MERGE INTO [items] WITH (HOLDLOCK) AS [t] USING (VALUES (@P1, @P2)) AS [s] ([id], [value]) ON [t].[id] = [s].[id] WHEN MATCHED AND ([t].[value] IS NOT DISTINCT FROM @P3) THEN UPDATE SET [value] = [s].[value] WHEN NOT MATCHED BY TARGET THEN INSERT ([id], [value]) VALUES ([s].[id], [s].[value]) OUTPUT INSERTED.[id];";
+        assert!(super::parse_merge(valid).unwrap());
+        for (from, to) in [
+            ("WITH (HOLDLOCK)", ""),
+            ("HOLDLOCK", "NOLOCK"),
+            ("AS [t]", "AS [u]"),
+            ("(@P1, @P2)", "(@P1, @P2), (@P3, @P4)"),
+            ("(@P1, @P2)", "(NULL, @P2)"),
+            ("([id], [value]) ON", "([id], [id]) ON"),
+            ("[t].[id] = [s].[id]", "[t].[id] = [s].[value]"),
+            ("[t].[id] = [s].[id]", "[t].[other] = [s].[other]"),
+            ("[t].[id] = [s].[id]", "[t].[id] = [s].[id] OR 1 = 1"),
+            ("[s].[value] WHEN", "[s].[missing] WHEN"),
+            ("[s].[value] WHEN", "dbo.fn(@P1) WHEN"),
+            ("[t].[value] IS", "[other].[value] IS"),
+            ("[value] = [s].[value]", "[value] = (SELECT 1)"),
+            ("[value] = [s].[value]", "@local = @P1"),
+            ("THEN INSERT ([id], [value])", "THEN INSERT ([value], [id])"),
+            (
+                "VALUES ([s].[id], [s].[value])",
+                "VALUES ([s].[value], [s].[id])",
+            ),
+            ("OUTPUT INSERTED.[id]", "OUTPUT INSERTED.[id] INTO [sink]"),
+            ("OUTPUT INSERTED.[id]", "OUTPUT DELETED.[id]"),
+            (";", "; SET NOEXEC ON"),
+            (";", ""),
+        ] {
+            let sql = valid.replace(from, to);
+            assert!(super::parse_merge(&sql).is_err(), "{sql}");
+            assert!(super::check_single_write(&sql).is_err(), "{sql}");
+            assert!(
+                super::check_fetch_statement(&sql, &super::scan_sql(&sql).unwrap()).is_err(),
+                "{sql}"
+            );
+        }
+        // Portable local-variable compilation never authorizes procedure execution.
+        assert!(super::validate_native_parameters("EXEC proc @Resource = @P1", 1).is_err());
+    }
+
     use super::{
         MssqlConfig, MssqlTls, YEAR_1_TO_UNIX_DAYS, YEAR_1900_TO_UNIX_DAYS, app_lock_status,
         build_tiberius_query, check_no_caller_set, check_no_indirect, check_no_transaction_control,
@@ -3251,7 +3652,6 @@ mod tests {
             "UPDATE dbo.t SET a = (SELECT 1)",
             "UPDATE dbo.t SET a = @P1 + @P2 + @P3",
             "UPDATE dbo.t SET a = fn(1)",
-            "UPDATE dbo.t SET a = 1 OUTPUT inserted.a",
             "UPDATE dbo.t SET a = 1 FROM dbo.u WHERE u.id = t.id",
             "UPDATE dbo.t SET a = 1; SELECT 2",
             "UPDATE dbo.t SET a = 1; UPDATE dbo.t SET a = 2",

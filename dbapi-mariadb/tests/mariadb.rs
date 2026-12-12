@@ -30,6 +30,9 @@ use testcontainers::{
 #[path = "support/keyset_plan.rs"]
 mod keyset_plan;
 
+#[path = "../../dbapi/tests/support/advisory_live.rs"]
+mod advisory_live;
+
 #[cfg(unix)]
 #[path = "support/tls_diagnostic.rs"]
 mod tls_diagnostic;
@@ -1686,6 +1689,7 @@ async fn discarding_a_session_releases_its_connection_lock() {
     assert_no_published_ports(&container);
     let port = loopback_proxy("127.0.0.1", bridge_address(&container).await).await;
     let provider = connect(port, &password).await;
+    advisory_live::contract(&provider).await;
 
     let name = "neotales-discard-lock";
     let mut session = provider.acquire_mariadb_session().await.unwrap();

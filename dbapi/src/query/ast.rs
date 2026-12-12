@@ -294,6 +294,10 @@ pub struct TableRef {
     pub table: Ident,
     /// Optional correlation alias (`AS alias`).
     pub alias: Option<Ident>,
+    pub(crate) indexed_by: Option<Ident>,
+    // Hints are unsupported by default, including schema consumers of TableRef.
+    // Only SELECT paths opt into a valid hint via select_error; malformed identifiers
+    // always replace that contextual rejection and remain sticky.
     pub(crate) error: Option<DbError>,
 }
 
@@ -307,6 +311,7 @@ impl TableRef {
             schema: None,
             table: Ident::new(table)?,
             alias: None,
+            indexed_by: None,
             error: None,
         })
     }
@@ -323,6 +328,7 @@ impl TableRef {
             schema: Some(Ident::new(schema)?),
             table: Ident::new(table)?,
             alias: None,
+            indexed_by: None,
             error: None,
         })
     }
@@ -334,6 +340,7 @@ impl TableRef {
             schema: None,
             table,
             alias: None,
+            indexed_by: None,
             error: None,
         }
     }
@@ -345,6 +352,7 @@ impl TableRef {
             schema: Some(schema),
             table,
             alias: None,
+            indexed_by: None,
             error: None,
         }
     }
@@ -354,6 +362,7 @@ impl TableRef {
             schema: None,
             table: Ident::from_static("_invalid"),
             alias: None,
+            indexed_by: None,
             error: Some(error),
         }
     }
@@ -363,7 +372,7 @@ impl TableRef {
     /// # Errors
     /// Returns [`crate::ErrorKind::InvalidArgument`] if `alias` is not a valid [`Ident`].
     pub fn alias(mut self, alias: impl Into<String>) -> Result<Self, DbError> {
-        if let Some(err) = self.error {
+        if let Some(err) = self.select_error() {
             return Err(err);
         }
         self.alias = Some(Ident::new(alias)?);
@@ -373,7 +382,7 @@ impl TableRef {
     /// Attaches an alias (`AS alias`) in a fluent chain (recording any invalid identifier on `self`).
     #[must_use]
     pub fn as_(mut self, alias: impl IntoIdent) -> Self {
-        if self.error.is_none() {
+        if self.select_error().is_none() {
             match alias.into_ident() {
                 Ok(id) => self.alias = Some(id),
                 Err(err) => self.error = Some(err),
@@ -382,10 +391,26 @@ impl TableRef {
         self
     }
 
+    /// Requires an index on SQLite-family SELECT FROM/JOIN references only.
+    /// Invalid identifiers remain sticky; other dialects and write targets reject hints.
+    #[must_use]
+    pub fn indexed_by(mut self, index: impl IntoIdent) -> Self {
+        if self.select_error().is_none() {
+            match index.into_ident() {
+                Ok(index) => {
+                    self.indexed_by = Some(index);
+                    self.error = Some(DbError::new(ErrorKind::Unsupported));
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+        self
+    }
+
     /// Qualifies `column` with this table's alias (if set) or its table name.
     #[must_use]
     pub fn col(&self, column: impl IntoIdent) -> Expr {
-        if let Some(err) = self.error {
+        if let Some(err) = self.select_error() {
             return Expr::Invalid(err);
         }
         let qualifier = self.alias.as_ref().unwrap_or(&self.table).clone();
@@ -395,6 +420,15 @@ impl TableRef {
                 column: col_id,
             }),
             Err(err) => Expr::Invalid(err),
+        }
+    }
+
+    pub(crate) fn select_error(&self) -> Option<DbError> {
+        match self.error {
+            Some(error) if self.indexed_by.is_some() && error.kind() == ErrorKind::Unsupported => {
+                None
+            }
+            error => error,
         }
     }
 }
@@ -620,7 +654,12 @@ pub enum ConflictAction {
     /// Ignore conflicting rows.
     DoNothing,
     /// Update specified columns on conflict.
-    DoUpdate(Vec<(Ident, Expr)>),
+    DoUpdate {
+        /// Columns and replacement expressions.
+        assignments: Vec<(Ident, Expr)>,
+        /// Guard on the update action, not the conflict target.
+        predicate: Option<Expr>,
+    },
 }
 
 /// Conflict handling configuration for [`Insert`].
@@ -637,6 +676,10 @@ pub struct OnConflict {
 /// Binary SQL operators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BinOp {
+    /// Null-safe equality.
+    IsNotDistinctFrom,
+    /// Null-safe inequality.
+    IsDistinctFrom,
     /// `=`.
     Eq,
     /// `<>`.
@@ -1199,9 +1242,25 @@ impl_into_expr_list_tuple!(T0: 0, T1: 1, T2: 2, T3: 3);
 impl_into_expr_list_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4);
 impl_into_expr_list_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5);
 
+/// Portable, closed set of cast destinations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CastType {
+    /// Text representation.
+    Text,
+    /// Signed 64-bit integer.
+    BigInt,
+}
+
 /// Typed SQL expression node.
 #[derive(Clone, PartialEq)]
 pub enum Expr {
+    /// Cast to a portable destination type.
+    Cast {
+        /// Operand.
+        expr: Box<Self>,
+        /// Destination type.
+        ty: CastType,
+    },
     /// Column reference.
     Column(ColumnRef),
     /// Bound parameter value (rendered as dialect placeholder, never concatenated into SQL).
@@ -1302,6 +1361,10 @@ pub enum Expr {
 impl fmt::Debug for Expr {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cast { ty, .. } => formatter
+                .debug_struct("Expr::Cast")
+                .field("ty", ty)
+                .finish_non_exhaustive(),
             Self::Column(col) => formatter.debug_tuple("Expr::Column").field(col).finish(),
             Self::Param(v) => formatter
                 .debug_tuple("Expr::Param")
@@ -1407,6 +1470,27 @@ impl Drop for Expr {
 }
 
 impl Expr {
+    /// Null-safe equality (SQLite 3.39+ and SQL Server 2022).
+    #[must_use]
+    pub fn is_not_distinct_from(self, rhs: impl IntoExpr) -> Self {
+        self.binary(BinOp::IsNotDistinctFrom, rhs.into_expr())
+    }
+
+    /// Null-safe inequality (SQLite 3.39+ and SQL Server 2022).
+    #[must_use]
+    pub fn is_distinct_from(self, rhs: impl IntoExpr) -> Self {
+        self.binary(BinOp::IsDistinctFrom, rhs.into_expr())
+    }
+
+    /// Casts to a portable destination. `ClickHouse` rejects portable casts.
+    #[must_use]
+    pub fn cast(self, ty: CastType) -> Self {
+        Self::Cast {
+            expr: Box::new(self),
+            ty,
+        }
+    }
+
     fn drain_children(&mut self, exprs: &mut Vec<Self>, selects: &mut Vec<Select>) {
         match self {
             Self::Column(_)
@@ -1421,7 +1505,7 @@ impl Expr {
                 exprs.push(std::mem::replace(right.as_mut(), Self::Null));
             }
             Self::And(items) | Self::Or(items) => exprs.append(items),
-            Self::Unary { expr, .. } => {
+            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
                 exprs.push(std::mem::replace(expr.as_mut(), Self::Null));
             }
             Self::InList { expr, list, .. } => {
@@ -2279,7 +2363,7 @@ impl Select {
     #[must_use]
     pub fn from(mut self, table: impl IntoTableRef) -> Self {
         let t = table.into_table_ref();
-        if let Some(err) = t.error {
+        if let Some(err) = t.select_error() {
             self.record_error(err);
         }
         self.from = Some(t);
@@ -2290,7 +2374,7 @@ impl Select {
     #[must_use]
     pub fn join(mut self, kind: JoinKind, table: impl IntoTableRef, on: Option<Expr>) -> Self {
         let t = table.into_table_ref();
-        if let Some(err) = t.error {
+        if let Some(err) = t.select_error() {
             self.record_error(err);
         }
         self.joins.push(JoinClause { kind, table: t, on });
@@ -2537,6 +2621,46 @@ pub struct ConflictBuilder {
 }
 
 impl ConflictBuilder {
+    /// Updates conflicting rows only when `predicate` is true.
+    #[must_use]
+    pub fn do_update_where<K: IntoIdent, V: IntoExpr>(
+        self,
+        assignments: impl IntoIterator<Item = (K, V)>,
+        predicate: Expr,
+    ) -> Insert {
+        let mut insert = self.do_update(assignments);
+        if let Some(OnConflict {
+            action: ConflictAction::DoUpdate {
+                predicate: guard, ..
+            },
+            ..
+        }) = &mut insert.on_conflict
+        {
+            *guard = Some(predicate);
+        }
+        insert
+    }
+
+    /// Copies incoming columns only when `predicate` is true.
+    #[must_use]
+    pub fn do_update_excluded_where<C: IntoIdent>(
+        self,
+        columns: impl IntoIterator<Item = C>,
+        predicate: Expr,
+    ) -> Insert {
+        let mut insert = self.do_update_excluded(columns);
+        if let Some(OnConflict {
+            action: ConflictAction::DoUpdate {
+                predicate: guard, ..
+            },
+            ..
+        }) = &mut insert.on_conflict
+        {
+            *guard = Some(predicate);
+        }
+        insert
+    }
+
     /// Emits `ON CONFLICT (target) DO NOTHING` (fails closed on `MySQL`/`MariaDB` when a target
     /// is specified; use [`Insert::insert_ignore`] for explicit untargeted ignore semantics).
     #[must_use]
@@ -2553,6 +2677,10 @@ impl ConflictBuilder {
     }
 
     /// Emits `ON CONFLICT (target) DO UPDATE SET ...`.
+    ///
+    /// On SQL Server this becomes a single-row `MERGE WITH (HOLDLOCK)`. The caller
+    /// must supply a real non-null unique key; no catalog inference or other-key
+    /// fallback occurs. Other unique-key conflicts propagate. `HOLDLOCK` increases contention.
     #[must_use]
     pub fn do_update<I, K, V>(mut self, assignments: I) -> Insert
     where
@@ -2573,7 +2701,10 @@ impl ConflictBuilder {
         self.insert.on_conflict = Some(OnConflict {
             target: self.target,
             mysql_untargeted: false,
-            action: ConflictAction::DoUpdate(parsed),
+            action: ConflictAction::DoUpdate {
+                assignments: parsed,
+                predicate: None,
+            },
         });
         self.insert
     }
@@ -2601,7 +2732,10 @@ impl ConflictBuilder {
         self.insert.on_conflict = Some(OnConflict {
             target: self.target,
             mysql_untargeted: false,
-            action: ConflictAction::DoUpdate(parsed),
+            action: ConflictAction::DoUpdate {
+                assignments: parsed,
+                predicate: None,
+            },
         });
         self.insert
     }
@@ -2949,7 +3083,10 @@ impl Insert {
         self.on_conflict = Some(OnConflict {
             target: Vec::new(),
             mysql_untargeted: true,
-            action: ConflictAction::DoUpdate(parsed),
+            action: ConflictAction::DoUpdate {
+                assignments: parsed,
+                predicate: None,
+            },
         });
         self
     }
@@ -2974,7 +3111,10 @@ impl Insert {
         self.on_conflict = Some(OnConflict {
             target: Vec::new(),
             mysql_untargeted: true,
-            action: ConflictAction::DoUpdate(parsed),
+            action: ConflictAction::DoUpdate {
+                assignments: parsed,
+                predicate: None,
+            },
         });
         self
     }
