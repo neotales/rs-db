@@ -60,7 +60,7 @@ impl<M: Model> Fill<M> {
         value: V,
         mode: Assignment,
     ) -> Result<(), ModelError> {
-        if column.table_name() != M::TABLE {
+        if column.table_name() != M::TABLE || column.schema_name() != M::SCHEMA {
             return Err(invalid());
         }
         let name = column.column_name();
@@ -202,8 +202,7 @@ impl<'a, M: Model> Create<'a, M> {
         if !self.quiet {
             M::creating(&self.values)?;
         }
-        let (sql, options) = built.into_sql_and_options();
-        let count = self.executor.execute_async(&sql, options).await?;
+        let count = self.executor.execute_query_async(&built).await?;
         if count > 0 && !self.quiet {
             M::created(&self.values).map_err(ModelError::AfterHook)?;
         }
@@ -212,6 +211,7 @@ impl<'a, M: Model> Create<'a, M> {
     /// Inserts and returns one decoded record using native RETURNING.
     ///
     /// MSSQL is unsupported here, even though lower-level insert/update builders support OUTPUT.
+    /// The inherited limit must fit a two-row cardinality probe; rejection precedes hooks.
     ///
     /// # Errors
     /// Unsupported dialects fail before dispatch. A decode failure can follow a successful write;
@@ -230,11 +230,7 @@ impl<'a, M: Model> Create<'a, M> {
         if !self.quiet {
             M::creating(&self.values)?;
         }
-        let (sql, options) = built.into_sql_and_options();
-        let row = self
-            .executor
-            .fetch_one_async(&sql, options.limit(limit))
-            .await?;
+        let row = self.executor.fetch_one_query_async(&built, limit).await?;
         if !self.quiet {
             M::created(&self.values).map_err(ModelError::AfterHook)?;
         }
@@ -298,8 +294,7 @@ impl<'a, M: Model> Update<'a, M> {
         if !self.query.quiet {
             M::updating(&self.key, &self.values)?;
         }
-        let (sql, options) = built.into_sql_and_options();
-        let count = self.query.executor.execute_async(&sql, options).await?;
+        let count = self.query.executor.execute_query_async(&built).await?;
         if count > 0 && !self.query.quiet {
             M::updated(&self.key, &self.values).map_err(ModelError::AfterHook)?;
         }

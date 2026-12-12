@@ -3,7 +3,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -17,6 +17,7 @@ pub struct RemoteCleanup {
     failed: AtomicBool,
     changed: Notify,
     timeout: Duration,
+    retained: Mutex<Vec<Box<dyn Send + std::fmt::Debug>>>,
 }
 
 impl RemoteCleanup {
@@ -28,6 +29,7 @@ impl RemoteCleanup {
             failed: AtomicBool::new(false),
             changed: Notify::new(),
             timeout,
+            retained: Mutex::new(Vec::new()),
         })
     }
 
@@ -41,16 +43,35 @@ impl RemoteCleanup {
             self.failed.store(true, Ordering::Release);
             return;
         };
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        let pending = Pending(Arc::clone(self));
+        {
+            let _lock = self
+                .retained
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.pending.fetch_add(1, Ordering::AcqRel);
+        }
+        let pending = Pending {
+            owner: Arc::clone(self),
+            completed: false,
+        };
         let timeout = self.timeout;
         runtime.spawn(async move {
             let _permit = permit;
-            let _pending = pending;
-            if tokio::time::timeout(timeout, work).await.is_err() {
-                _pending.0.failed.store(true, Ordering::Release);
-            }
+            let mut pending = pending;
+            pending.completed = tokio::time::timeout(timeout, work).await.is_ok();
         });
+    }
+
+    /// Keeps admission or other resources until the actual tasks finish or are cancelled.
+    /// Cancelling a separate waiter cannot release these resources.
+    pub fn retain_until_complete(&self, resource: impl Send + std::fmt::Debug + 'static) {
+        let mut retained = self
+            .retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.pending.load(Ordering::Acquire) != 0 {
+            retained.push(Box::new(resource));
+        }
     }
 
     /// Waits for every owned task, returning false if cleanup was aborted.
@@ -59,8 +80,14 @@ impl RemoteCleanup {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.pending.load(Ordering::Acquire) == 0 {
-                return !self.failed.load(Ordering::Acquire);
+            {
+                let _lock = self
+                    .retained
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.pending.load(Ordering::Acquire) == 0 {
+                    return !self.failed.load(Ordering::Acquire);
+                }
             }
             notified.await;
         }
@@ -72,18 +99,69 @@ impl RemoteCleanup {
     }
 }
 
-struct Pending(Arc<RemoteCleanup>);
+struct Pending {
+    owner: Arc<RemoteCleanup>,
+    completed: bool,
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::AcqRel);
-        self.0.changed.notify_waiters();
+        let mut retained = self
+            .owner
+            .retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.completed {
+            self.owner.failed.store(true, Ordering::Release);
+        }
+        if self.owner.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            retained.clear();
+        }
+        drop(retained);
+        self.owner.changed.notify_waiters();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_shutdown_is_not_successful_cleanup() {
+        let owner = RemoteCleanup::new(1, Duration::from_secs(60));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            owner.spawn(std::future::pending());
+        });
+        drop(runtime);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(!runtime.block_on(owner.wait()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_release_task_owned_admission() {
+        let owner = RemoteCleanup::new(1, Duration::from_secs(60));
+        let admission = Arc::new(Semaphore::new(1));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        owner.spawn(async {
+            let _ = receive.await;
+        });
+        owner.retain_until_complete(admission.clone().acquire_owned().await.unwrap());
+        let waiting = Arc::clone(&owner);
+        let waiter = tokio::spawn(async move { waiting.wait().await });
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(admission.available_permits(), 0);
+        send.send(()).unwrap();
+        assert!(owner.wait().await);
+        assert_eq!(admission.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn stalled_cleanup_is_bounded_tracked_and_aborted() {

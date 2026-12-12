@@ -4549,6 +4549,30 @@ impl dyn Executor + '_ {
 }
 
 impl<P: Pool + ?Sized> Executor for &P {
+    fn execute_query_async<'a>(&'a mut self, query: &'a dyn query::Query) -> DbFuture<'a, u64> {
+        Pool::execute_query_async(*self, query)
+    }
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Pool::fetch_all_query_async(*self, query, limit)
+    }
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        Pool::fetch_first_query_async(*self, query, limit)
+    }
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        Pool::fetch_one_query_async(*self, query, limit)
+    }
     fn fetch_defaults(&self) -> RowLimit {
         Pool::defaults(*self).limit
     }
@@ -4582,6 +4606,30 @@ impl<P: Pool + ?Sized> Executor for &P {
 }
 
 impl<E: Executor + ?Sized> Executor for &mut E {
+    fn execute_query_async<'a>(&'a mut self, query: &'a dyn query::Query) -> DbFuture<'a, u64> {
+        (**self).execute_query_async(query)
+    }
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        (**self).fetch_all_query_async(query, limit)
+    }
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        (**self).fetch_first_query_async(query, limit)
+    }
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        (**self).fetch_one_query_async(query, limit)
+    }
     fn dialect(&self) -> Option<Dialect> {
         (**self).dialect()
     }
@@ -4611,6 +4659,30 @@ impl<E: Executor + ?Sized> Executor for &mut E {
 }
 
 impl<P: Pool + ?Sized> Executor for Arc<P> {
+    fn execute_query_async<'a>(&'a mut self, query: &'a dyn query::Query) -> DbFuture<'a, u64> {
+        Pool::execute_query_async(&**self, query)
+    }
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Pool::fetch_all_query_async(&**self, query, limit)
+    }
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        Pool::fetch_first_query_async(&**self, query, limit)
+    }
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        Pool::fetch_one_query_async(&**self, query, limit)
+    }
     fn fetch_defaults(&self) -> RowLimit {
         Pool::defaults(&**self).limit
     }

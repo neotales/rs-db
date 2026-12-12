@@ -184,7 +184,12 @@ fn collect_columns(
             #[doc = #doc_msg]
             #[allow(non_upper_case_globals)]
             #vis const #field_ident: #crate_path::query::TypedCol<#field_ty> =
-                #crate_path::query::TypedCol::new(#table_lit, #col_lit);
+                match Self::SCHEMA {
+                    ::core::option::Option::Some(schema) =>
+                        #crate_path::query::TypedCol::new(#table_lit, #col_lit).with_schema(schema),
+                    ::core::option::Option::None =>
+                        #crate_path::query::TypedCol::new(#table_lit, #col_lit),
+                };
         });
     }
 

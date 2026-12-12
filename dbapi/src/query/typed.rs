@@ -90,6 +90,7 @@ impl_column_value!(Vec<u8>, DbType::Bytes => [&[u8], Vec<u8>]);
 /// let _bad = ID.like("%123%");
 /// ```
 pub struct TypedCol<T> {
+    schema: Option<&'static str>,
     table: &'static str,
     column: &'static str,
     marker: PhantomData<fn() -> T>,
@@ -107,6 +108,7 @@ impl<T> fmt::Debug for TypedCol<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("TypedCol")
+            .field("schema", &self.schema)
             .field("table", &self.table)
             .field("column", &self.column)
             .finish()
@@ -115,7 +117,7 @@ impl<T> fmt::Debug for TypedCol<T> {
 
 impl<T> PartialEq for TypedCol<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.table == other.table && self.column == other.column
+        self.schema == other.schema && self.table == other.table && self.column == other.column
     }
 }
 
@@ -138,10 +140,32 @@ impl<T> TypedCol<T> {
             "invalid static column identifier"
         );
         Self {
+            schema: None,
             table,
             column,
             marker: PhantomData,
         }
+    }
+
+    /// Associates this descriptor with a schema for model assignment ownership checks.
+    /// Predicates still render an unqualified column reference.
+    ///
+    /// # Panics
+    /// Panics for an invalid static schema identifier.
+    #[must_use]
+    pub const fn with_schema(mut self, schema: &'static str) -> Self {
+        assert!(
+            super::ast::is_valid_ident_bytes(schema.as_bytes()),
+            "invalid static schema identifier"
+        );
+        self.schema = Some(schema);
+        self
+    }
+
+    /// Returns the descriptor's schema ownership qualifier.
+    #[must_use]
+    pub const fn schema_name(self) -> Option<&'static str> {
+        self.schema
     }
 
     /// Returns the static table name associated with this column.

@@ -1,5 +1,5 @@
 // Bounded filesystem effects shared by preparation and integrity verification.
-import { openSync, closeSync } from "node:fs";
+import { openSync, closeSync, writeFileSync, renameSync, chmodSync } from "node:fs";
 import { execSync } from "vael:exec";
 
 /** Coreutils streams large files; pinned VaelJS caps BOTH readFile and cumulative Hash input. */
@@ -16,4 +16,27 @@ export function hashFile(path: string): string {
 export function claimLock(path: string): void {
   const fd = openSync(path, "wx", 0o600);
   closeSync(fd);
+}
+
+/** Replace a complete private record; an interrupted write cannot truncate its predecessor. */
+export function atomicJournal(path: string, value: unknown): void {
+  writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
+  chmodSync(`${path}.tmp`, 0o600);
+  renameSync(`${path}.tmp`, path);
+}
+
+/** Linux ownership checks without the process.getuid/getgid APIs absent in pinned VaelJS. */
+export function unixIdentity(): { uid: number; gid: number } {
+  const values = ["-u", "-g"].map(flag => numericOutput(["id", flag]));
+  return { uid: values[0]!, gid: values[1]! };
+}
+/** Pinned node:fs Stats also lacks uid; GNU stat supplies the checked Linux owner. */
+export function unixOwner(path: string): number {
+  return numericOutput(["stat", "-c", "%u", "--", path]);
+}
+function numericOutput(args: string[]): number {
+  const result = execSync(args, { stdout: "piped", stderr: "piped", stdin: "null", timeout: 10000 });
+  const text = result.text().trim();
+  if (!result.success || !/^\d{1,10}$/.test(text)) throw new Error("operator-identity");
+  return Number(text);
 }

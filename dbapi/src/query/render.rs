@@ -254,6 +254,17 @@ pub trait Query: Send + Sync {
     }
 }
 
+// Pass already validated SQL through custom Executor query overrides without
+// rendering its AST again. Never reinterpret it under another dialect.
+impl Query for BuiltQuery {
+    fn render_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
+        if dialect.dialect() != self.dialect {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        Ok(self.clone())
+    }
+}
+
 fn is_simple_projection_item(expr: &Expr) -> bool {
     let mut stack = vec![expr];
     let mut steps = 0usize;

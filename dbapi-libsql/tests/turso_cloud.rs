@@ -6,6 +6,7 @@ use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider};
 use std::{
     fmt::Write,
     future::Future,
+    io::IsTerminal,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -36,6 +37,57 @@ fn host(value: &str) -> Result<String> {
         return Err("endpoint");
     }
     Ok(host.into())
+}
+
+fn manual_context(get: &impl Fn(&str) -> Option<String>, terminal: bool) -> Result<()> {
+    if get("GITHUB_ACTIONS").is_some() || get("CI").is_some() {
+        if get("GITHUB_ACTIONS").as_deref() != Some("true")
+            || get("GITHUB_EVENT_NAME").as_deref() != Some("workflow_dispatch")
+            || get("GITHUB_REF").as_deref() != Some("refs/heads/dev")
+            || get("GITHUB_RUN_ATTEMPT").as_deref() != Some("1")
+            || get("GITHUB_RUN_ID") != get("LIVE_CLOUD_RUN")
+            || get("GITHUB_ACTOR").is_none_or(|actor| actor.is_empty() || actor.ends_with("[bot]"))
+            || get("GITHUB_ACTOR") != get("GITHUB_TRIGGERING_ACTOR")
+        {
+            return Err("manual-context");
+        }
+    } else if !terminal {
+        return Err("operator-terminal");
+    }
+    Ok(())
+}
+
+fn journal_ownership(get: &impl Fn(&str) -> Option<String>, cleanup: bool) -> Result<bool> {
+    let Some(path) = get("LIVE_CLOUD_JOURNAL") else {
+        if get("LIVE_CLOUD_LOCK").is_some() {
+            return Err("journal");
+        }
+        return Ok(false);
+    };
+    let path = std::path::Path::new(&path);
+    let parent = path.parent().ok_or("journal")?;
+    let lock = get("LIVE_CLOUD_LOCK").ok_or("journal")?;
+    if path.file_name().and_then(|s| s.to_str()) != Some("journal.json")
+        || std::path::Path::new(&lock) != parent.join("phase.lock")
+        || !std::fs::symlink_metadata(&lock)
+            .map_err(|_| "journal")?
+            .is_file()
+    {
+        return Err("journal");
+    }
+    let bytes = std::fs::read(path).map_err(|_| "journal")?;
+    let j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "journal")?;
+    if j["target"] != "turso"
+        || j["sha"].as_str() != get("LIVE_CLOUD_SHA").as_deref()
+        || j["run"].as_str() != get("LIVE_CLOUD_RUN").as_deref()
+        || j["resourceOwned"] != true
+        || j["cleanupAttempted"] != cleanup
+        || (!cleanup && j["state"] != "intent")
+        || j["cleanup"] == "complete"
+    {
+        return Err("journal");
+    }
+    Ok(true)
 }
 
 fn authorize(get: impl Fn(&str) -> Option<String>, now: u64) -> Result<(String, String, bool)> {
@@ -87,6 +139,30 @@ fn authorize(get: impl Fn(&str) -> Option<String>, now: u64) -> Result<(String, 
         _ => return Err("phase"),
     };
     Ok((endpoint, token, cleanup))
+}
+
+async fn claim(
+    session: &mut dyn Session,
+    budget: &mut Budget,
+    run: &str,
+    sha: &str,
+    cleanup: bool,
+) -> Result<()> {
+    let statement = if cleanup {
+        "UPDATE rs_db_vet_claims SET cleaned=1 WHERE run=?1 AND sha=?2 AND cleaned=0"
+    } else {
+        "INSERT INTO rs_db_vet_claims (run, sha, cleaned) VALUES (?1, ?2, 0)"
+    };
+    let count = sql(
+        budget,
+        cleanup,
+        session.sql(statement).bind(run).bind(sha).execute(),
+    )
+    .await?;
+    if count != 1 {
+        return Err("run-ownership");
+    }
+    Ok(())
 }
 
 struct Budget {
@@ -220,7 +296,13 @@ async fn fixture(session: &mut dyn Session, budget: &mut Budget) -> Result<()> {
     budget.used -= 1;
     Ok(())
 }
-async fn smoke(endpoint: String, token: String, cleanup: bool) -> Result<usize> {
+async fn smoke(
+    endpoint: String,
+    token: String,
+    cleanup: bool,
+    run: &str,
+    sha: &str,
+) -> Result<usize> {
     let mut budget = Budget {
         used: 0,
         start: Instant::now(),
@@ -249,15 +331,18 @@ async fn smoke(endpoint: String, token: String, cleanup: bool) -> Result<usize> 
     if safe(sentinel.read::<String>("scratch"))? != "rs-db-exclusive" {
         return Err("ownership");
     }
-    sql(
-        &mut budget,
-        cleanup,
-        session.execute_async(
-            "DROP TABLE IF EXISTS rs_db_vet_fixture",
-            QueryOptions::new(),
-        ),
-    )
-    .await?;
+    claim(session.as_mut(), &mut budget, run, sha, cleanup).await?;
+    if cleanup {
+        sql(
+            &mut budget,
+            cleanup,
+            session.execute_async(
+                "DROP TABLE IF EXISTS rs_db_vet_fixture",
+                QueryOptions::new(),
+            ),
+        )
+        .await?;
+    }
     if !cleanup {
         fixture(session.as_mut(), &mut budget).await?;
         drop(session);
@@ -299,8 +384,19 @@ async fn turso_cloud_smoke() {
         .as_secs();
     let (endpoint, token, cleanup) =
         authorize(|key| std::env::var(key).ok(), now).expect("authorization refused");
+    let get = |key: &str| std::env::var(key).ok();
+    let launched = journal_ownership(&get, cleanup).expect("journal ownership refused");
+    manual_context(&get, std::io::stdin().is_terminal() || launched)
+        .expect("manual context refused");
+    let run = get("LIVE_CLOUD_RUN").expect("run");
+    let sha = get("LIVE_CLOUD_SHA").expect("sha");
     // All provider errors collapse to static categories; never print provider diagnostics.
-    match tokio::time::timeout(Duration::from_secs(90), smoke(endpoint, token, cleanup)).await {
+    match tokio::time::timeout(
+        Duration::from_secs(90),
+        smoke(endpoint, token, cleanup, &run, &sha),
+    )
+    .await
+    {
         Ok(Ok(count)) => {
             println!("{{\"stage\":\"complete\",\"statements\":{count},\"cleanup\":\"complete\"}}");
         }
@@ -325,6 +421,153 @@ fn url_allowlist() {
     ] {
         assert!(host(value).is_err());
     }
+}
+
+#[test]
+fn manual_context_refuses_automatic_ci_and_retries() {
+    let approved = [
+        ("GITHUB_ACTIONS", "true"),
+        ("CI", "true"),
+        ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+        ("GITHUB_REF", "refs/heads/dev"),
+        ("GITHUB_RUN_ATTEMPT", "1"),
+        ("GITHUB_ACTOR", "reviewer"),
+        ("GITHUB_TRIGGERING_ACTOR", "reviewer"),
+        ("GITHUB_RUN_ID", "synthetic-run"),
+        ("LIVE_CLOUD_RUN", "synthetic-run"),
+    ];
+    let get = |key: &str| {
+        approved
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| (*v).to_owned())
+    };
+    assert!(manual_context(&get, false).is_ok());
+    for (key, value) in [
+        ("GITHUB_EVENT_NAME", "push"),
+        ("GITHUB_EVENT_NAME", "pull_request"),
+        ("GITHUB_EVENT_NAME", "schedule"),
+        ("GITHUB_EVENT_NAME", "workflow_run"),
+        ("GITHUB_REF", "refs/heads/main"),
+        ("GITHUB_RUN_ATTEMPT", "2"),
+        ("GITHUB_ACTIONS", "false"),
+        ("GITHUB_ACTOR", "automation[bot]"),
+        ("GITHUB_TRIGGERING_ACTOR", "other"),
+        ("GITHUB_RUN_ID", "other"),
+    ] {
+        assert!(
+            manual_context(
+                &|k| if k == key { Some(value.into()) } else { get(k) },
+                true
+            )
+            .is_err()
+        );
+    }
+    assert!(manual_context(&|k| (k == "CI").then(|| "true".into()), true).is_err());
+    assert!(manual_context(&|_| None, false).is_err());
+    assert!(manual_context(&|_| None, true).is_ok());
+}
+
+#[test]
+fn launcher_journal_must_own_the_exact_run_phase_and_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("journal.json");
+    let lock = directory.path().join("phase.lock");
+    let record = serde_json::json!({
+        "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
+        "state": "intent", "resourceOwned": true, "cleanupAttempted": false, "cleanup": "pending"
+    });
+    let get = |key: &str| match key {
+        "LIVE_CLOUD_JOURNAL" => Some(journal.to_str().unwrap().into()),
+        "LIVE_CLOUD_LOCK" => Some(lock.to_str().unwrap().into()),
+        "LIVE_CLOUD_SHA" => Some("synthetic-sha".into()),
+        "LIVE_CLOUD_RUN" => Some("synthetic-run".into()),
+        _ => None,
+    };
+    std::fs::write(&journal, record.to_string()).unwrap();
+    assert!(journal_ownership(&get, false).is_err());
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(journal_ownership(&get, false), Ok(true));
+    assert!(journal_ownership(&get, true).is_err());
+    for (key, value) in [
+        ("run", serde_json::json!("other")),
+        ("sha", serde_json::json!("other")),
+        ("target", serde_json::json!("d1")),
+        ("resourceOwned", serde_json::json!(false)),
+        ("state", serde_json::json!("complete")),
+        ("cleanup", serde_json::json!("complete")),
+    ] {
+        let mut edited = record.clone();
+        edited[key] = value;
+        std::fs::write(&journal, edited.to_string()).unwrap();
+        assert!(journal_ownership(&get, false).is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_run_id_replay_is_rejected_at_database_boundary() {
+    use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.execute_async("CREATE TABLE rs_db_vet_claims (run TEXT PRIMARY KEY, sha TEXT NOT NULL, cleaned INTEGER NOT NULL)", QueryOptions::new()).await.unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    let mut budget = Budget {
+        used: 0,
+        start: Instant::now(),
+        phase_limit: 24,
+    };
+    claim(
+        session.as_mut(),
+        &mut budget,
+        "synthetic-run",
+        "synthetic-sha",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        claim(
+            session.as_mut(),
+            &mut budget,
+            "synthetic-run",
+            "synthetic-sha",
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        claim(
+            session.as_mut(),
+            &mut budget,
+            "synthetic-run",
+            "other-sha",
+            true
+        )
+        .await
+        .is_err()
+    );
+    claim(
+        session.as_mut(),
+        &mut budget,
+        "synthetic-run",
+        "synthetic-sha",
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        claim(
+            session.as_mut(),
+            &mut budget,
+            "synthetic-run",
+            "synthetic-sha",
+            true
+        )
+        .await
+        .is_err()
+    );
 }
 #[test]
 fn budget_reserves_cleanup() {

@@ -1,5 +1,5 @@
 // Effects live here; policy is separately tested without cloud access.
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync,
+import { readFileSync, mkdirSync, copyFileSync, chmodSync,
   lstatSync, readdirSync, existsSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { execSync } from "vael:exec";
 import { fetch, type FetchOptions, type FetchResponse } from "vael:fetch";
-import { hashFile, claimLock } from "./lib/live-cloud-files.vts";
+import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { target, snapshotEnv, preparePolicy, contextPolicy, identity, approvalPolicy, artifactPolicy,
-  requirePolicy, digest, cleanupPolicy, dispatchPolicy, type Journal } from "./lib/live-cloud.vts";
+  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const env = snapshotEnv(process.env);
@@ -26,7 +26,7 @@ function errorClass(error: unknown): string {
   const safe = ["artifact-hash", "artifact-integrity", "artifact-link", "artifact-selection",
     "test-selection", "worker-size", "wrangler-contract", "bindgen-version", "run-id",
     "subprocess", "deadline", "probe-result", "probe-marker", "probe-budget", "worker-probe",
-    "worker-result", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
+    "worker-result", "worker-terminal", "worker-outcome-unknown", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
     "approval", "approval-binding", "approval-expiry", "spend-policy", "scope", "endpoint",
     "prepare-secrets", "outstanding-run", "dirty-revision", "confirmation", "manual-context",
     "operator-terminal", "cleanup-quarantine", "probe-quarantine", "approved-revision", "run-binding"];
@@ -58,11 +58,10 @@ function cleanRevision(): string {
 function privateDir(path: string): void {
   const st = lstatSync(path);
   requirePolicy(st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o077) === 0
-    && st.uid === process.getuid!(), "private-directory");
+    && unixOwner(path) === unixIdentity().uid, "private-directory");
 }
 function write(path: string, value: unknown): void {
-  writeFileSync(path, JSON.stringify(value));
-  chmodSync(path, 0o600);
+  atomicJournal(path, value);
 }
 function hashes(): Record<string, string> {
   const result: Record<string, string> = {};
@@ -158,10 +157,17 @@ async function removeWorker(run: string): Promise<void> {
   requirePolicy(absent.status === 404, "worker-absence");
 }
 async function invokeWorker(m: Manifest, secret: string, phase: string): Promise<void> {
-  const response = await http(`https://${scriptName(m.run)}.${env.VET_WORKERS_SUBDOMAIN}.workers.dev/`, {
-    method: "POST", headers: { "x-vet-secret": secret, "x-vet-run": m.run,
-      "x-vet-sha": m.sha, "x-vet-phase": phase },
-  });
+  let response: FetchResponse;
+  try {
+    response = await http(`https://${scriptName(m.run)}.${env.VET_WORKERS_SUBDOMAIN}.workers.dev/`, {
+      method: "POST", headers: { "x-vet-secret": secret, "x-vet-run": m.run,
+        "x-vet-sha": m.sha, "x-vet-phase": phase },
+    });
+  } catch { throw new Error("worker-outcome-unknown"); }
+  if (response.status === 409) {
+    const body = response.json<Record<string, unknown>>();
+    requirePolicy(body.stage !== "quarantine" || body.complete !== false, "worker-terminal");
+  }
   requirePolicy(response.ok, "worker-probe");
   const body = response.json<Record<string, unknown>>();
   requirePolicy(body.complete === true && body.revision === m.sha && body.stage === phase
@@ -176,6 +182,7 @@ function turso(m: Manifest, phase: string, timeout: number): void {
   const output = command([join(STAGE, "turso_cloud"), "--ignored", "--exact", "turso_cloud_smoke",
     "--test-threads=1", "--nocapture"], STAGE, {
     LIVE_CLOUD_SHA: m.sha, LIVE_CLOUD_RUN: m.run, LIVE_CLOUD_PHASE: phase,
+    LIVE_CLOUD_JOURNAL: JOURNAL, LIVE_CLOUD_LOCK: phaseLock ?? "",
   }, timeout);
   requirePolicy(output.includes("1 passed") && output.includes('"cleanup":"complete"'), "probe-result");
   // Do not forward test-runner output, even when it seems harmless.
@@ -218,7 +225,11 @@ async function execute(): Promise<void> {
       else {
         // Invocation credentials are intentionally not retained after process exit.
         // Remove the owned Worker, but require independent DB reconciliation.
+        j!.state = "quarantine";
+        j!.db_cleanup = "unverified_quarantined";
+        j!.worker_cleanup = "failed";
         await removeWorker(m.run);
+        j!.worker_cleanup = "removed";
         throw new Error("database-reconciliation");
       }
       j!.cleanup = "complete";
@@ -229,9 +240,11 @@ async function execute(): Promise<void> {
   }
   dispatchPolicy(j);
   j = { target: vendor, sha: m.sha, run: m.run, state: "intent",
-    resourceOwned: vendor === "turso", cleanupAttempted: false, cleanup: "pending" };
+    resourceOwned: vendor === "turso", cleanupAttempted: false, cleanup: "pending", smoke: "not_started" };
   // Durable intent precedes deploy, invocation or SQL. An interrupted run is never replayed.
   write(JOURNAL, j);
+  console.log(JSON.stringify({ stage: "intent", run_id: m.run, target: vendor, sha: m.sha,
+    worker_name: vendor === "d1" ? scriptName(m.run) : undefined, sentinel: "rs_db_vet_sentinel" }));
   let primary: string | null = null;
   let fixtureClean = false;
   const invocation = randomBytes(32).toString("hex");
@@ -262,29 +275,37 @@ async function execute(): Promise<void> {
         if (existsSync(secrets)) unlinkSync(secrets);
         if (existsSync(cfg)) unlinkSync(cfg);
       }
+      j.smoke = "unknown"; write(JOURNAL, j);
       await invokeWorker(m, invocation, "run");
+      j.smoke = "complete";
     }
     fixtureClean = true;
-  } catch (error) { primary = errorClass(error); }
+  } catch (error) {
+    primary = errorClass(error);
+    if (primary === "worker-terminal") j.smoke = "terminal";
+  }
   finally {
     j.cleanupAttempted = true; write(JOURNAL, j);
     let failed = false;
     if (!j.resourceOwned) fixtureClean = true;
-    if (!fixtureClean) {
+    if (!fixtureClean && vendor === "turso") {
       try {
-        if (vendor === "turso") turso(m, "cleanup", Math.max(1, 90000 - (Date.now() - started)));
-        else await invokeWorker(m, invocation, "cleanup");
+        turso(m, "cleanup", Math.max(1, 90000 - (Date.now() - started)));
         fixtureClean = true;
       } catch { failed = true; }
     }
     if (vendor === "d1" && j.resourceOwned) {
-      try { await removeWorker(m.run); } catch { failed = true; }
+      failed = !await finishD1(j, fixtureClean,
+        () => invokeWorker(m, invocation, "cleanup"), () => removeWorker(m.run));
+      fixtureClean = j.db_cleanup === "complete";
     }
     j.cleanup = failed || !fixtureClean ? "failed" : "complete";
     j.state = primary || failed ? "quarantine" : "complete";
     if (primary) j.primaryError = primary;
     j.cleanupError = failed;
     write(JOURNAL, j);
+    if (vendor === "d1") console.log(JSON.stringify({ stage: j.state, run_id: m.run,
+      worker_cleanup: j.worker_cleanup, db_cleanup: j.db_cleanup }));
   }
   emit(j.state, j.cleanup, primary ?? (j.cleanupError ? "cleanup" : undefined));
   requirePolicy(!primary && j.cleanup === "complete", "probe-quarantine");

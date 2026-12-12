@@ -25,6 +25,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.0.0-alpha.5" }
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5", features = ["model-macros"] }
 base64 = "0.23"
 ring = "0.17"

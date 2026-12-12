@@ -41,11 +41,15 @@ and rolled-back writes can count. Unknown metrics are not zero.
    Reconcile outstanding operations before permitting pre-drop.
 3. Use a clean `dev` SHA, Rust 1.100.0, VaelJS alpha.13 or alpha.15,
    Linux owner-only storage and the default repository `target`. D1 also needs
-   Node 22+, npm and wasm-bindgen-cli 0.2.130. Dependencies/builds are prepared
+   Node 22.17.1, npm and wasm-bindgen-cli 0.2.130. Dependencies/builds are prepared
    **before** injecting secrets.
 4. Protect Environments `rs-db-vet-turso` and `rs-db-vet-d1`: required non-self
    reviewers, `dev` only, no bypass. If unavailable, disable hosted Actions and
    use a reviewed terminal run; never substitute repository-level secrets.
+   `workflow_dispatch` API calls can be issued by a user token, so dispatch and
+   actor checks do not prove a human clicked. Protected Environments with required
+   non-self reviewers are the human authorization boundary. Actions live mode
+   must stay disabled if those protections cannot be verified.
 5. Standard free public-repository runners or already-provisioned unmetered
    runners only. Disable paid Actions spending. No larger runners or paid caches.
 6. `system-admin` provisions scoped, temporary credentials through Environment
@@ -79,13 +83,25 @@ CREATE TABLE rs_db_vet_sentinel (
   cleaned INTEGER NOT NULL DEFAULT 0 CHECK (cleaned IN (0, 1))
 );
 INSERT INTO rs_db_vet_sentinel (scratch) VALUES ('rs-db-exclusive');
+-- Turso only: permanent one-use claims, never cleared to permit replay.
+CREATE TABLE rs_db_vet_claims (
+  run TEXT PRIMARY KEY,
+  sha TEXT NOT NULL,
+  cleaned INTEGER NOT NULL DEFAULT 0 CHECK (cleaned IN (0, 1))
+);
 ```
 
-Turso reserves only `rs_db_vet_fixture`. D1's shared safe probe reserves
+Turso reserves `rs_db_vet_fixture` plus its permanent claims table. D1's shared safe probe reserves
 `probe_people` and its generated name index. The D1 run marker is an atomic
 conditional update of the sentinel; it is never reset by a probe. The approval
 issuer may reset `run` to NULL and `cleaned` to 0 **only after** inspecting and
 signing off the previous run. Never clear a marker to make a retry work.
+
+Turso atomically inserts each run ID into `rs_db_vet_claims` before fixture
+mutation. A duplicate run fails even on direct binary invocation. Cleanup
+requires the matching run and revision and claims `cleaned` once. Launcher
+invocations must also match the locked local phase journal. Direct invocations
+must pass the same manual CI context or run from an operator terminal.
 
 ## Prepare, approve, run, cleanup
 
@@ -188,6 +204,16 @@ cleanup; Actions `always()` is only a backstop. Primary failure is retained even
 if teardown succeeds. A failed teardown fails the run.
 
 On timeout, unknown write/commit, cancellation, failed cleanup or quota anomaly:
+
+D1 smoke timeout or lost response does not establish Worker termination. Do not
+race that request with SQL cleanup. The launcher removes the ephemeral script
+separately and records `worker_cleanup=removed` and
+`db_cleanup=unverified_quarantined`, never `cleanup=complete`. Script removal
+is not a database cancellation fence. Independent operator reconciliation must
+establish termination and inspect reserved fixtures before releasing the lease.
+Before any mutation, stdout records a redacted intent summary with run ID,
+target, revision, Worker name or sentinel, and stage. Preserve that log if the
+runner dies; journals are replaced atomically but the runner disk is ephemeral.
 
 1. Quarantine the run and lease. Do not rerun smoke, clear the marker, delete the
    journal, or issue another approval against that DB.

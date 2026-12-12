@@ -61,6 +61,8 @@ pub fn authorize(
 
 #[wasm_bindgen]
 pub async fn hosted_probe(binding: JsValue, run: &str, cleanup: bool) -> Result<(), JsValue> {
+    // Cleanup is authorized only after a terminal response, never after a lost
+    // response or timeout: this claim is not a cancellation fence for live work.
     let pool = D1Pool::new(binding.unchecked_into());
     ownership_and_claim(&pool, run, cleanup).await?;
     pool.execute_uncertain_async("DROP TABLE IF EXISTS probe_people", &[])

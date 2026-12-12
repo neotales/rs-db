@@ -206,6 +206,69 @@ fn debit_column_names(columns: &[String], remaining: &mut usize) -> Result<(), D
     Ok(())
 }
 
+// Critical codec bound: UTF-16 is a lower bound; conversion scratch is at most
+// three UTF-8 bytes per code unit, with checked allocation-sized arithmetic.
+fn text_conversion_bound(units: u32, remaining: usize) -> Result<(), DbError> {
+    let units = usize::try_from(units).map_err(|_| DbError::new(ErrorKind::Overflow))?;
+    if units > remaining
+        || units
+            .checked_mul(3)
+            .is_none_or(|size| size > isize::MAX as usize)
+    {
+        return Err(DbError::new(ErrorKind::Overflow));
+    }
+    Ok(())
+}
+
+fn charge_text(text: &str, remaining: &mut usize) -> Result<(), DbError> {
+    *remaining = remaining
+        .checked_sub(text.len())
+        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod text_budget_tests {
+    // Critical codec bounds: the same pre-conversion and exact debit helpers
+    // run on headers (including zero-row pages) and text cells.
+    #[test]
+    fn empty_page_header_and_multibyte_cumulative_boundaries() {
+        let mut remaining = 3;
+        super::text_conversion_bound(2, remaining).unwrap();
+        super::charge_text("éé", &mut remaining).unwrap_err();
+        assert_eq!(remaining, 3);
+        let mut remaining = 4;
+        super::charge_text("éé", &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(super::text_conversion_bound(1, remaining).is_err());
+        let mut remaining = 7;
+        super::charge_text("列", &mut remaining).unwrap(); // header before any row
+        super::debit_cell_budget(&super::D1Cell::Text("é".into()), &mut remaining).unwrap();
+        super::debit_cell_budget(&super::D1Cell::Text("é".into()), &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(
+            super::debit_cell_budget(&super::D1Cell::Text("é".into()), &mut remaining).is_err()
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn bounded_js_text(
+    value: &worker::wasm_bindgen::JsValue,
+    remaining: &mut usize,
+) -> Result<String, DbError> {
+    if !value.is_string() {
+        return Err(DbError::new(ErrorKind::Decode));
+    }
+    let text = worker::js_sys::JsString::from(value.clone());
+    text_conversion_bound(text.length(), *remaining)?;
+    let text = value
+        .as_string()
+        .ok_or_else(|| DbError::new(ErrorKind::Decode))?;
+    charge_text(&text, remaining)?;
+    Ok(text)
+}
+
 /// Builds rows from positional raw cells and their column names.
 ///
 /// D1 does not report how many values a row must have, so a row whose width differs from the header
@@ -287,16 +350,16 @@ pub(crate) async fn raw_with_columns(
     if usize::try_from(header.length()).unwrap_or(usize::MAX) > max_columns {
         return Err(DbError::new(ErrorKind::Overflow));
     }
-    let mut columns = Vec::with_capacity(header.length() as usize);
+    let mut page_remaining = max_row_bytes;
+    let mut columns = Vec::new();
+    columns
+        .try_reserve_exact(header.length() as usize)
+        .map_err(|_| DbError::new(ErrorKind::Overflow))?;
     for name in header.iter() {
-        columns.push(
-            name.as_string()
-                .ok_or_else(|| DbError::new(ErrorKind::Decode))?,
-        );
+        columns.push(bounded_js_text(&name, &mut page_remaining)?);
     }
 
     let mut rows = Vec::new();
-    let mut page_remaining = max_row_bytes;
     for row in values {
         if rows.len() >= max_rows_decode {
             return Err(DbError::new(ErrorKind::Decode));
@@ -309,7 +372,10 @@ pub(crate) async fn raw_with_columns(
         };
         validate_js_row_width(row.length(), columns.len())?;
         let mut remaining = page_remaining;
-        debit_column_names(&columns, &mut remaining)?;
+        // The header was charged before retention, including an empty page.
+        if !rows.is_empty() {
+            debit_column_names(&columns, &mut remaining)?;
+        }
         let mut cells = Vec::new();
         cells
             .try_reserve_exact(columns.len())
@@ -355,13 +421,8 @@ fn decode_js_cell(value: &worker::wasm_bindgen::JsValue, max_bytes: usize) -> D1
         return D1Cell::Bool(boolean);
     }
     if value.is_string() {
-        // UTF-16 length is a lower bound on UTF-8 bytes. Refuse oversized strings
-        // before copying them into Wasm; charge the exact UTF-8 size below.
-        let text = worker::js_sys::JsString::from(value.clone());
-        if usize::try_from(text.length()).unwrap_or(usize::MAX) > max_bytes {
-            return D1Cell::TooLarge;
-        }
-        return value.as_string().map_or(D1Cell::Invalid, D1Cell::Text);
+        let mut remaining = max_bytes;
+        return bounded_js_text(value, &mut remaining).map_or(D1Cell::TooLarge, D1Cell::Text);
     }
     if value.is_bigint() {
         return i64::try_from(value.clone()).map_or(D1Cell::OutOfRange, D1Cell::I64);

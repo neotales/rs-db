@@ -20,6 +20,23 @@ pub enum TransactionError<E> {
 }
 impl<E> TransactionError<E> {
     /// Whether any database lifecycle cause reports an uncertain outcome.
+    ///
+    /// Covers acquisition, begin, commit, and rollback only. This does not inspect
+    /// `Work::source`: check it separately when `E` is a `DbError`, wraps a database
+    /// failure, or represents effects on another resource.
+    ///
+    /// ```
+    /// use neotales_dbapi::{DbError, ErrorKind, TransactionError};
+    /// let failure = TransactionError::Work {
+    ///     source: DbError::new(ErrorKind::WriteOutcomeUnknown),
+    ///     rollback: Some(DbError::new(ErrorKind::Connection)),
+    /// };
+    /// assert!(!failure.is_outcome_unknown()); // lifecycle errors only
+    /// if let TransactionError::Work { source, rollback } = &failure {
+    ///     assert!(source.is_outcome_unknown()); // do not replay the work
+    ///     assert_eq!(rollback.as_ref().map(|error| error.kind()), Some(ErrorKind::Connection));
+    /// }
+    /// ```
     pub fn is_outcome_unknown(&self) -> bool {
         match self {
             Self::Acquire(err) | Self::Begin(err) | Self::Commit(err) => err.is_outcome_unknown(),

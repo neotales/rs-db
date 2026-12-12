@@ -622,6 +622,30 @@ pub async fn paging_probe_values(binding: JsValue) -> Result<String, JsValue> {
         "paging one page bytes",
     )?;
 
+    for (sql, bytes, overflow) in [
+        ("SELECT 1 AS longheader WHERE 0", 3, true),
+        ("SELECT 'é' AS x", 3, false),
+        ("SELECT 'é' AS x", 2, true),
+        ("SELECT 'é' AS x UNION ALL SELECT 'é'", 6, false),
+        ("SELECT 'é' AS x UNION ALL SELECT 'é'", 5, true),
+    ] {
+        let pager = pool.pager(
+            sql,
+            D1ReadOnlyReplaySafe::assert(),
+            page_size(3)?,
+            page_budget(10, bytes, 10)?,
+        );
+        let result = pager.fetch_page_async(&[]).await;
+        if overflow {
+            check(
+                matches!(result, Err(e) if e.kind() == ErrorKind::Overflow),
+                "header/text budget",
+            )?;
+        } else {
+            result.map_err(error)?;
+        }
+    }
+
     // The pinned binding returns the column header even when a SELECT matches no rows, so this is
     // an empty page rather than a missing header.
     let pager = pool.pager(

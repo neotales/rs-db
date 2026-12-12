@@ -1,8 +1,8 @@
 // Verify that every third-party `uses:` pin in `.github/` workflows and actions
 // is pinned to a 40-character commit SHA with a trailing version comment.
 
-import { readDir, readTextFile } from "vael:fs";
-import { posix as path } from "vael:path";
+import { readdirSync, lstatSync, readFileSync } from "node:fs";
+import { posix as path } from "node:path";
 import process from "node:process";
 
 const SHA = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
@@ -12,14 +12,12 @@ function collectYamlFiles(root: string): string[] {
   const files: string[] = [];
 
   function walk(dir: string): void {
-    const entries = readDir(dir).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory) {
+    for (const name of readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      const entry = lstatSync(full);
+      if (entry.isDirectory()) {
         walk(full);
-      } else if (entry.isFile && (entry.name.endsWith(".yml") || entry.name.endsWith(".yaml"))) {
+      } else if (entry.isFile() && (name.endsWith(".yml") || name.endsWith(".yaml"))) {
         files.push(full);
       }
     }
@@ -52,7 +50,7 @@ function main(): number {
   let pins = 0;
 
   for (const filePath of files) {
-    const lines = readTextFile(filePath).split(/\r?\n/);
+    const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const number = i + 1;
       const line = lines[i]!;

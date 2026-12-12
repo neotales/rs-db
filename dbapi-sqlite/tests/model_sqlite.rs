@@ -328,6 +328,40 @@ async fn model_entry_inherits_policy_limits_for_reads_probes_and_returning() {
     let mut executor = &pool;
     assert_eq!(Executor::fetch_defaults(&executor), cap);
     assert!(pool.model::<DefaultsOnly>().all().await.is_err());
+    let wide = RowLimit::new(10, 4096).unwrap();
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .row_limit(wide)
+            .all()
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .row_limit(wide)
+            .count()
+            .await
+            .is_err()
+    );
+    let tight = RowLimit::new(10, 1).unwrap();
+    for requested in [wide, tight] {
+        assert!(
+            pool.model::<DefaultsOnly>()
+                .row_limit(requested)
+                .all()
+                .await
+                .is_err()
+        );
+        let executor: &mut dyn Executor = &mut executor;
+        assert!(
+            executor
+                .model::<DefaultsOnly>()
+                .row_limit(requested)
+                .all()
+                .await
+                .is_err()
+        );
+    }
     assert!(
         pool.model::<DefaultsOnly>()
             .first()
@@ -347,9 +381,28 @@ async fn model_entry_inherits_policy_limits_for_reads_probes_and_returning() {
     assert!(DefaultsOnly::query(&mut executor).all().await.is_err());
     let mut session = pool.acquire_async().await.unwrap();
     assert_eq!(Executor::fetch_defaults(session.as_ref()), cap);
+    for requested in [wide, tight] {
+        assert!(
+            session
+                .model::<DefaultsOnly>()
+                .row_limit(requested)
+                .all()
+                .await
+                .is_err()
+        );
+    }
     let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
     assert_eq!(Executor::fetch_defaults(tx.as_ref()), cap);
     assert!(tx.model::<DefaultsOnly>().all().await.is_err());
+    for requested in [wide, tight] {
+        assert!(
+            tx.model::<DefaultsOnly>()
+                .row_limit(requested)
+                .all()
+                .await
+                .is_err()
+        );
+    }
     tx.rollback_async().await.unwrap();
 }
 
@@ -413,6 +466,95 @@ async fn scoped_model_probes_follow_soft_delete_visibility() {
         pool.model::<User>().with_trashed().count().await.unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn explicit_tighter_model_row_cap_applies_to_every_target() {
+    use neotales_dbapi::{Executor, prelude::*};
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.sql("CREATE TABLE defaults_only (id INTEGER PRIMARY KEY)")
+        .execute()
+        .await
+        .unwrap();
+    pool.sql("INSERT INTO defaults_only VALUES (1), (2)")
+        .execute()
+        .await
+        .unwrap();
+    let tight = RowLimit::new(1, 4096).unwrap();
+    let wide = RowLimit::new(10, 4096).unwrap();
+    assert_eq!(
+        pool.model::<DefaultsOnly>()
+            .row_limit(wide)
+            .all()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        pool.model::<DefaultsOnly>()
+            .row_limit(tight)
+            .all()
+            .await
+            .is_err()
+    );
+    let mut borrowed = &pool;
+    let exec: &mut dyn Executor = &mut borrowed;
+    assert_eq!(
+        exec.model::<DefaultsOnly>()
+            .row_limit(wide)
+            .all()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        exec.model::<DefaultsOnly>()
+            .row_limit(tight)
+            .all()
+            .await
+            .is_err()
+    );
+    let mut session = pool.acquire_async().await.unwrap();
+    assert_eq!(
+        session
+            .model::<DefaultsOnly>()
+            .row_limit(wide)
+            .all()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        session
+            .model::<DefaultsOnly>()
+            .row_limit(tight)
+            .all()
+            .await
+            .is_err()
+    );
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    assert_eq!(
+        tx.model::<DefaultsOnly>()
+            .row_limit(wide)
+            .all()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        tx.model::<DefaultsOnly>()
+            .row_limit(tight)
+            .all()
+            .await
+            .is_err()
+    );
+    tx.rollback_async().await.unwrap();
 }
 
 #[tokio::test]

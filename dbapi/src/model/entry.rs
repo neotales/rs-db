@@ -21,6 +21,33 @@ macro_rules! dispatch {
     };
 }
 impl Executor for ModelTarget<'_> {
+    fn execute_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn crate::query::Query,
+    ) -> DbFuture<'a, u64> {
+        dispatch!(self, db => db.execute_query_async(query))
+    }
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn crate::query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        dispatch!(self, db => db.fetch_all_query_async(query, limit))
+    }
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn crate::query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        dispatch!(self, db => db.fetch_first_query_async(query, limit))
+    }
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn crate::query::Query,
+        limit: RowLimit,
+    ) -> DbFuture<'a, Row> {
+        dispatch!(self, db => db.fetch_one_query_async(query, limit))
+    }
     fn dialect(&self) -> Option<Dialect> {
         dispatch!(self, db => db.dialect())
     }
@@ -113,6 +140,10 @@ impl<'a, M: Model> ModelEntry<'a, M> {
     pub fn order_by(self, order: impl IntoOrderBy) -> ModelQuery<'a, M> {
         self.query.order_by(order)
     }
+    /// Starts an unfiltered read with a cap intersected with every inherited limit dimension.
+    pub fn row_limit(self, limit: RowLimit) -> ModelQuery<'a, M> {
+        self.query.row_limit(limit)
+    }
     /// Includes deleted rows.
     pub fn with_trashed(self) -> ModelQuery<'a, M> {
         self.query.with_trashed()
@@ -146,6 +177,7 @@ impl<'a, M: Model> ModelEntry<'a, M> {
         self.query.exists().await
     }
     /// Counts without decoding models.
+    /// Requires room for a two-row cardinality probe, even when SQL returns one row.
     pub async fn count(self) -> Result<u64, ModelError> {
         self.query.count().await
     }

@@ -889,7 +889,7 @@ fn run_ping(connection: &Connection, config: &WorkerConfig, durable: bool) -> Re
     // Drop triggers/views before tables. Indexes disappear with their owning table.
     let objects: Vec<(String, String)> = {
         let mut statement = connection
-            .prepare("SELECT type, name FROM sqlite_temp_master WHERE type IN ('trigger','view','table') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END")
+            .prepare("SELECT type, name FROM sqlite_temp_master WHERE type IN ('trigger','view','table') AND LOWER(SUBSTR(name, 1, 7)) != 'sqlite_' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END")
             .map_err(|error| map_sqlite_error(&error))?;
         statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))

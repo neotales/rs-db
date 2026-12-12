@@ -82,6 +82,30 @@ export interface Journal {
   target: Target; sha: string; run: string; state: "intent" | "complete" | "quarantine";
   resourceOwned: boolean; cleanupAttempted: boolean; cleanup: "pending" | "complete" | "failed";
   primaryError?: string; cleanupError?: boolean;
+  worker_cleanup?: "removed" | "failed";
+  db_cleanup?: "complete" | "failed" | "unverified_quarantined";
+  smoke?: "not_started" | "unknown" | "terminal" | "complete";
+}
+/** Unknown completion is never authority to race another SQL request. */
+export function d1CleanupAllowed(journal: Journal): boolean {
+  return journal.smoke === "terminal";
+}
+export function d1CleanupResult(journal: Journal, fixtureClean: boolean, workerRemoved: boolean): void {
+  journal.worker_cleanup = workerRemoved ? "removed" : "failed";
+  journal.db_cleanup = fixtureClean ? "complete" : "unverified_quarantined";
+  journal.cleanup = fixtureClean && workerRemoved ? "complete" : "failed";
+  if (journal.cleanup !== "complete") journal.state = "quarantine";
+}
+/** Effect ordering is shared by the real launcher and credential-free refusal tests. */
+export async function finishD1(journal: Journal, fixtureClean: boolean,
+  cleanupDb: () => Promise<void>, removeWorker: () => Promise<void>): Promise<boolean> {
+  if (!fixtureClean && d1CleanupAllowed(journal)) {
+    try { await cleanupDb(); fixtureClean = true; } catch { /* retain primary failure */ }
+  }
+  let removed = false;
+  try { await removeWorker(); removed = true; } catch { /* DB completion is independent */ }
+  d1CleanupResult(journal, fixtureClean, removed);
+  return journal.cleanup === "complete";
 }
 export function cleanupNeeded(journal: Journal | null): boolean {
   return journal !== null && journal.resourceOwned === true

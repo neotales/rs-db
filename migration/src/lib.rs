@@ -143,6 +143,27 @@ fn applied(m: &Migration) -> Applied {
 pub struct Migrations(Vec<Migration>);
 impl Migrations {
     /// Validates inspected history (absence means empty) and its binding before reporting.
+    ///
+    /// `None` means inspection succeeded and the ledger is absent, never that
+    /// inspection failed or was skipped. This is a snapshot: execution revalidates
+    /// history under the backend lock before applying SQL.
+    ///
+    /// Baseline-aware backends compose `inspect_for_definitions`, `status`, then
+    /// `dry_run_up`; pass the same definitions to inspection and status:
+    /// ```
+    /// use neotales_migration::{Error, Migration, Migrations, PersistedHistory};
+    /// // In an application, obtain this with backend.inspect_for_definitions(&suite).await?
+    /// fn inspect_for_definitions(_: &Migrations) -> Result<Option<PersistedHistory>, Error> {
+    ///     Ok(None) // This example successfully inspected an absent ledger.
+    /// }
+    /// let suite = Migrations::new(vec![
+    ///     Migration::new(1, "baseline", "CREATE TABLE users (id INTEGER)", None)?.into_baseline(),
+    /// ])?;
+    /// let inspected = inspect_for_definitions(&suite)?;
+    /// let status = suite.status(inspected.as_ref(), "app-v1")?;
+    /// assert_eq!(status.dry_run_up()?.len(), 1);
+    /// # Ok::<(), Error>(())
+    /// ```
     pub fn status<'a>(
         &'a self,
         persisted: Option<&PersistedHistory>,

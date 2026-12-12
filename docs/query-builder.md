@@ -393,6 +393,26 @@ multi-row upserts. `render_mssql_output_inserted` covers INSERT and UPDATE, not
 DELETE. Model `.returning()` still rejects MSSQL. Rendering support does not
 promise a provider accepts every SQL shape.
 
+### Query and advisory-lock compatibility
+
+`ConflictAction::DoUpdate` has named `assignments` and `predicate` fields;
+old construction must add `predicate: None`. Exhaustive matches must account for
+`BinOp::IsDistinctFrom`, `BinOp::IsNotDistinctFrom`, and `Expr::Cast`.
+
+Guarded updates use `do_update_where` or `do_update_excluded_where`. Their
+predicate restricts the matched update, not conflict selection. MSSQL uses a
+targeted single-row `MERGE WITH (HOLDLOCK)`: supply a real non-null unique key.
+A false or unknown predicate does nothing. Other unique violations propagate
+without fallback or retry. `HOLDLOCK` increases key-range contention.
+MySQL/MariaDB targeted conflicts remain unsupported.
+
+`advisory::AdvisoryLock` owns one lease through work and cleanup. PostgreSQL and
+MSSQL support transaction mode only; MySQL/MariaDB also support session mode with
+`DiscardableSession`. Do not manipulate the managed lock in the callback.
+Failed release or cancellation discards the physical lease.
+`LockError::ReleaseAfterSuccess` means work succeeded; do not replay it.
+The timeout covers lock wait, not acquisition, work, or cleanup.
+
 ### Dialect Compatibility & Fail-Closed Matrix
 
 | Feature | Postgres | SQLite / LibSQL / D1 | MySQL / MariaDB | MSSQL | ClickHouse |

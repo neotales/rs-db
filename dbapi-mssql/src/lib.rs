@@ -2623,6 +2623,12 @@ fn is_forbidden_ddl_word(word: &str) -> bool {
     matches!(
         lower.as_str(),
         "exec"
+            | "disable"
+            | "enable"
+            | "setuser"
+            | "open"
+            | "close"
+            | "signature"
             | "execute"
             | "waitfor"
             | "openrowset"
@@ -2840,6 +2846,7 @@ fn check_alter_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
     if !valid_action {
         return Err(unsupported());
     }
+    check_ddl_tokens_safe(&parser.tokens[parser.position..])?;
     while let Some(tok) = parser.peek() {
         if tok == RestrictedToken::Semicolon {
             break;
@@ -2866,7 +2873,26 @@ fn check_alter_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
 
 fn check_single_ddl(sql: &str) -> Result<(), DbError> {
     let tokens = restricted_tokens(sql)?;
-    check_ddl_tokens_safe(&tokens)?;
+    // ENABLE/DISABLE are allowed only as the leading ALTER TABLE action.
+    // Parse the object first rather than granting an exception by token spelling.
+    let mut action = RestrictedParser::new(&tokens);
+    let mut action_index = None;
+    if action.take_word("alter") && action.take_word("table") {
+        action.object()?;
+        if action.take_word("enable") || action.take_word("disable") {
+            action_index = Some(action.position - 1);
+            if !(action.take_word("trigger") || action.take_word("constraint")) {
+                return Err(unsupported());
+            }
+        }
+    }
+    if let Some(index) = action_index {
+        let mut checked = tokens.clone();
+        checked.remove(index);
+        check_ddl_tokens_safe(&checked)?;
+    } else {
+        check_ddl_tokens_safe(&tokens)?;
+    }
     let mut parser = RestrictedParser::new(&tokens);
     if parser.take_word("truncate") {
         if !parser.take_word("table") {

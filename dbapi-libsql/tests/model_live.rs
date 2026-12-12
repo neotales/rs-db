@@ -89,20 +89,21 @@ async fn sqld_model_live_contract() {
 }
 
 async fn transactions_and_fresh_session(pool: &LibsqlPoolProvider, person: &Person) {
-    // A domain failure is not converted to DbError. Roll the savepoint back
-    // explicitly before handling it and continuing the outer transaction.
+    // Exercise helper-driven rollback and continue the outer transaction.
     pool.try_transaction(TxOptions::default(), async |tx| {
-        tx.savepoint_async("domain_step").await?;
-        tx.model::<Post>()
-            .create()
-            .set(Post::person_id, person.id)
-            .set(Post::title, "rolled back")
-            .execute()
-            .await?;
-        let domain = tx.model::<Person>().find_or_fail(-1).await;
-        assert!(matches!(domain, Err(ModelError::NotFound { .. })));
-        tx.rollback_to_savepoint_async("domain_step").await?;
-        tx.release_savepoint_async("domain_step").await?;
+        let result = tx
+            .with_savepoint("domain_step", async |step| {
+                step.model::<Post>()
+                    .create()
+                    .set(Post::person_id, person.id)
+                    .set(Post::title, "rolled back")
+                    .execute()
+                    .await
+                    .map_err(|_| DbError::new(ErrorKind::Server))?;
+                Err::<(), _>(DbError::new(ErrorKind::Missing))
+            })
+            .await;
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Missing));
         tx.model::<Post>()
             .create()
             .set(Post::person_id, person.id)

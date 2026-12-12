@@ -16,6 +16,12 @@ fn alter_rejects_trailing_statements_and_preserves_referential_actions() {
         "RESTORE DATABASE [d]",
         "KILL 1",
         "PRINT 'x'",
+        "DISABLE TRIGGER ALL ON DATABASE",
+        "ENABLE TRIGGER [tr] ON [a]",
+        "SETUSER 'guest'",
+        "OPEN MASTER KEY DECRYPTION BY PASSWORD = 'synthetic'",
+        "CLOSE SYMMETRIC KEY [k]",
+        "ADD SIGNATURE TO [p] BY CERTIFICATE [c]",
         "ON DELETE FROM [users]",
         "ON UPDATE [users] SET [x] = 1",
     ] {
@@ -34,6 +40,17 @@ fn alter_rejects_trailing_statements_and_preserves_referential_actions() {
         );
         assert!(check_single_ddl(&sql).is_ok(), "{sql}");
     }
+    for action in ["ENABLE", "DISABLE"] {
+        for kind in ["TRIGGER", "CONSTRAINT"] {
+            assert!(check_single_ddl(&format!("ALTER TABLE [a] {action} {kind} [x]")).is_ok());
+            assert!(
+                check_single_ddl(&format!(
+                    "ALTER TABLE [a] {action} {kind} [x] {action} TRIGGER ALL ON DATABASE"
+                ))
+                .is_err()
+            );
+        }
+    }
 }
 
 #[test]
@@ -47,6 +64,12 @@ fn fetch_and_trusted_batches_validate_all_statements() {
         "DROP TABLE [users]",
         "DELETE FROM [users]",
         "SELECT 1 UPDATE [users] SET [x] = 1",
+        "SELECT 1 DISABLE TRIGGER ALL ON DATABASE",
+        "SELECT 1 ENABLE TRIGGER [tr] ON [a]",
+        "SELECT 1 SETUSER 'guest'",
+        "SELECT 1 OPEN MASTER KEY",
+        "SELECT 1 CLOSE SYMMETRIC KEY [k]",
+        "SELECT 1 ADD SIGNATURE TO [p] BY CERTIFICATE [c]",
     ] {
         assert!(
             check_fetch_statement(sql, &scan_sql(sql).unwrap()).is_err(),

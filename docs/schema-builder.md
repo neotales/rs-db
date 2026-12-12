@@ -219,3 +219,22 @@ let pg_migrations = suite.compile(Dialect::PostgreSql)?;
   - Trait `Pool::schema().create(...)` / `Session::execute_async` DDL calls fail closed with `ErrorKind::Unsupported` (the DBAPI session contract requires row-count-safe execution), while `pool.schema()` read introspection (`tables`, `has_table`, `columns`, `has_column`, `views`, `has_view`) works through `Pool::fetch_all_async`, and `ClickHouseSession::execute_no_count` runs rendered `SchemaPlan::to_sql(Dialect::ClickHouse)` statements directly.
 - **`neotales-dbapi-libsql` (`Dialect::LibSql`)**:
   - `libsql-server` (`sqld`) rejects `PRAGMA legacy_alter_table` as unsupported, so table rebuilds skip that toggle and run inside transactions with `PRAGMA defer_foreign_keys = on` and post-rebuild `PRAGMA foreign_key_check`.
+
+### Migration options and existing ledgers
+
+`SchemaMigration::compile_with_options` and `SchemaMigrations::compile_with_options`
+accept `SchemaCompileOptions`. Qualifiers are opt-in. Use
+`default_schema(SchemaDialect::Postgres, Ident::new("public")?)` for the PostgreSQL
+runner's `SET LOCAL search_path = pg_catalog`, or `dbo` for MSSQL.
+Explicit qualifiers win. `mssql_restrict_as_no_action()` is a separate opt-in mapping.
+
+Generated MSSQL column-drop rollback SQL removes default constraints first.
+This changes migration checksums. Retain deployed up/down bytes in
+`Migration::new` definitions before upgrading. Apply changed options only to new
+versions; never rewrite the ledger. Legacy raw rollback SQL still passes the
+provider preflight gate.
+
+`Seeder` and `Seeders` run only when explicitly invoked with an `Executor`.
+They do not acquire connections or participate in planning, checksums, or startup.
+Execution is serial and stops on the original error. Repeated calls repeat work:
+the caller supplies idempotency and a transaction when atomicity is required.

@@ -693,6 +693,12 @@ impl Compiler<'_> {
                 self.has_code = true;
                 Ok(index + 3)
             }
+            _ if index
+                .checked_sub(1)
+                .is_some_and(|prev| is_ident_byte(self.bytes[prev])) =>
+            {
+                Err(invalid())
+            }
             Some(byte) if matches!(self.params, Params::Indexed(_)) && byte.is_ascii_digit() => {
                 self.consume_indexed_digits(index + 1)
             }
@@ -1047,6 +1053,21 @@ mod tests {
 
     fn p_text(value: &str) -> Parameter {
         Parameter::new(DbType::Text, Value::Text(value.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn named_bind_requires_leading_identifier_boundary() {
+        let map = BTreeMap::from([("bar".to_owned(), p_i64(7))]);
+        for dialect in [Dialect::Postgres, Dialect::Mssql, Dialect::Sqlite] {
+            for sql in ["SELECT foo:bar", "SELECT foo@bar"] {
+                assert!(compile(sql, &Params::Named(&map), dialect).is_err());
+            }
+            assert!(compile("SELECT :bar", &Params::Named(&map), dialect).is_ok());
+            assert!(compile("SELECT @bar", &Params::Named(&map), dialect).is_ok());
+        }
+        for sql in ["SELECT payload@>'{}'", "SELECT payload@@'x'"] {
+            assert!(compile(sql, &Params::Indexed(&[]), Dialect::Postgres).is_ok());
+        }
     }
 
     #[test]

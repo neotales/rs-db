@@ -169,6 +169,10 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.17.1
+      - uses: ./.github/actions/setup-vjs
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: d1-binding
@@ -182,6 +186,10 @@ jobs:
         run: |
           TMPDIR="$RUNNER_TEMP/d1-tmp" CARGO_TARGET_DIR="$RUNNER_TEMP/d1-target" \
             D1_ISOLATION_MODE=docker dbapi-d1/emulator/run.sh
+      - name: Hosted Worker offline contract with no external network or credentials
+        run: |
+          TMPDIR="$RUNNER_TEMP/d1-tmp" CARGO_TARGET_DIR="$RUNNER_TEMP/d1-target" \
+            vjs eng/d1-hosted-offline.vts
 
   msrv:
     name: msrv

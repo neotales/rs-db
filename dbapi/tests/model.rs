@@ -25,6 +25,49 @@ fn run<T>(future: impl Future<Output = T>) -> T {
         Poll::Pending => panic!("fixture unexpectedly yielded"),
     }
 }
+
+#[test]
+fn explicit_model_limits_intersect_all_inherited_dimensions() {
+    use neotales_dbapi::RowLimit;
+    let inherited = RowLimit::with_max_sets(3, 128, 2)
+        .unwrap()
+        .with_max_columns(4)
+        .unwrap();
+    for requested in [
+        RowLimit::with_max_sets(10, 4096, 10)
+            .unwrap()
+            .with_max_columns(10)
+            .unwrap(),
+        RowLimit::with_max_sets(1, 16, 1)
+            .unwrap()
+            .with_max_columns(1)
+            .unwrap(),
+        RowLimit::with_max_sets(10, 16, 10)
+            .unwrap()
+            .with_max_columns(1)
+            .unwrap(),
+    ] {
+        let mut exec = Counting {
+            cap: Some(inherited),
+            ..Default::default()
+        };
+        run((&mut exec as &mut dyn Executor)
+            .model::<Record>()
+            .row_limit(requested)
+            .all())
+        .unwrap();
+        assert_eq!(exec.limits, [inherited.intersect(requested)]);
+        assert_eq!(exec.query_overrides, 1);
+    }
+}
+
+#[test]
+fn fill_rejects_same_table_from_another_schema() {
+    let mut exec = Counting::default();
+    let fill = Fill::<Record>::new().set(NAME.with_schema("other"), "x");
+    assert!(run(Record::create(&mut exec).fill(fill).execute()).is_err());
+    assert!(exec.sql.is_empty());
+}
 thread_local! {
     static HOOKS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static FAIL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
@@ -159,8 +202,72 @@ struct Counting {
     batches: VecDeque<Vec<Row>>,
     dialect_reads: AtomicUsize,
     trace_dispatch: bool,
+    query_overrides: usize,
 }
 impl Executor for Counting {
+    fn fetch_first_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn neotales_dbapi::query::Query,
+        limit: neotales_dbapi::RowLimit,
+    ) -> DbFuture<'a, Option<Row>> {
+        self.query_overrides += 1;
+        Box::pin(async move {
+            if self.unknown {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            let (sql, options) = query
+                .render(self.target.unwrap_or(Dialect::Sqlite))?
+                .into_sql_and_options();
+            self.fetch_first_async(&sql, options.row_limit(limit)).await
+        })
+    }
+    fn execute_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn neotales_dbapi::query::Query,
+    ) -> DbFuture<'a, u64> {
+        self.query_overrides += 1;
+        Box::pin(async move {
+            if self.unknown {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            let (sql, options) = query
+                .render(self.target.unwrap_or(Dialect::Sqlite))?
+                .into_sql_and_options();
+            self.execute_async(&sql, options).await
+        })
+    }
+    fn fetch_all_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn neotales_dbapi::query::Query,
+        limit: neotales_dbapi::RowLimit,
+    ) -> DbFuture<'a, Vec<Row>> {
+        self.query_overrides += 1;
+        Box::pin(async move {
+            if self.unknown {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            let (sql, options) = query
+                .render(self.target.unwrap_or(Dialect::Sqlite))?
+                .into_sql_and_options();
+            self.fetch_all_async(&sql, options.row_limit(limit)).await
+        })
+    }
+    fn fetch_one_query_async<'a>(
+        &'a mut self,
+        query: &'a dyn neotales_dbapi::query::Query,
+        limit: neotales_dbapi::RowLimit,
+    ) -> DbFuture<'a, Row> {
+        self.query_overrides += 1;
+        Box::pin(async move {
+            if self.unknown {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            let (sql, options) = query
+                .render(self.target.unwrap_or(Dialect::Sqlite))?
+                .into_sql_and_options();
+            self.fetch_one_async(&sql, options.row_limit(limit)).await
+        })
+    }
     fn fetch_defaults(&self) -> neotales_dbapi::RowLimit {
         self.cap.unwrap_or(neotales_dbapi::RowLimit::DEFAULT)
     }
@@ -982,6 +1089,7 @@ fn cumulative_relation_budgets_and_overlapping_pivot_chunks() {
             Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows)
         );
         assert_eq!(exec.sql.len(), 1);
+        assert_eq!(exec.query_overrides, 1);
     }
 }
 
@@ -1091,6 +1199,7 @@ fn model_writes_render_once_before_hooks_and_dispatch_once() {
         assert_eq!(events(), expected);
         assert_eq!(exec.dialect_reads.load(Ordering::SeqCst), 1);
         assert_eq!(exec.sql.len(), 1);
+        assert_eq!(exec.query_overrides, 1);
     }
     reset();
     let mut exec = Counting::default();
@@ -1112,4 +1221,28 @@ fn model_writes_render_once_before_hooks_and_dispatch_once() {
     assert_eq!(exec.dialect_reads.load(Ordering::SeqCst), 2);
     assert!(exec.sql.is_empty());
     reset();
+}
+
+#[test]
+fn model_first_find_and_exists_preserve_query_overrides() {
+    for operation in 0..3 {
+        let mut exec = Counting {
+            rows: vec![row(1)],
+            ..Default::default()
+        };
+        let borrowed: &mut dyn Executor = &mut exec;
+        match operation {
+            0 => {
+                run(borrowed.model::<Record>().first()).unwrap();
+            }
+            1 => {
+                run(borrowed.model::<Record>().find(1)).unwrap();
+            }
+            _ => {
+                assert!(run(borrowed.model::<Record>().exists()).unwrap());
+            }
+        }
+        assert_eq!(exec.query_overrides, 1);
+        assert_eq!(exec.sql.len(), 1);
+    }
 }

@@ -154,6 +154,10 @@ impl std::fmt::Debug for SchemaOpPreview {
 impl SchemaPlan {
     /// Classifies every operation without a connection; static APIs remain strict.
     ///
+    /// Live application uses default compile options, not the options passed here.
+    /// A preview with nondefault qualifiers can therefore differ from executed,
+    /// unqualified SQL. Use matching defaults when comparing a preview to live application.
+    ///
     /// # Errors
     /// Reserved for whole-plan validation failures. Per-operation failures appear in the preview.
     pub fn preview(

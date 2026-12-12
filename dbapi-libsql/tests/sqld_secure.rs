@@ -83,6 +83,20 @@ async fn child(case: &str) {
         .unwrap();
     assert_eq!(row.read::<i64>("n").unwrap(), 42);
     let person = models::schema_and_model(&pool).await;
+    assert_eq!(
+        pool.model::<models::Person>()
+            .find_or_fail(person.id)
+            .await
+            .unwrap()
+            .name,
+        "Ada"
+    );
+    assert!(
+        pool.schema()
+            .has_columns("live_people", ["id", "name"])
+            .await
+            .unwrap()
+    );
     pool.transaction(TxOptions::default(), async |tx| {
         tx.insert_into("live_posts")
             .set("person_id", person.id)

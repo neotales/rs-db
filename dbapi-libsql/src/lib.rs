@@ -492,12 +492,12 @@ impl Drop for LibsqlSession {
         // capacity until its tracked tasks have completed or been cancelled.
         self.connection.take();
         if let (Some(remote), Some(permit)) = (self.remote_cleanup.take(), self.permit.take()) {
+            remote.retain_until_complete(permit);
             let cleanup = Arc::clone(&self.cleanup);
             self.cleanup.spawn(async move {
                 if !remote.wait().await {
                     cleanup.record_failure();
                 }
-                drop(permit);
             });
         }
     }
@@ -1454,6 +1454,24 @@ mod tests {
         assert_eq!(pool.permits.available_permits(), 0);
         send.send(()).unwrap();
         pool.wait_for_cleanup_async().await.unwrap();
+        assert_eq!(pool.permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn timed_out_joiner_cannot_release_live_driver_capacity() {
+        let mut pool = lazy_pool().await;
+        pool.cleanup = libsql::RemoteCleanup::new(1, std::time::Duration::from_millis(1));
+        let session = pool.acquire_libsql_session().await.unwrap();
+        let remote = session.remote_cleanup.as_ref().unwrap().clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        remote.spawn(async move {
+            let _ = receive.await;
+        });
+        drop(session);
+        assert!(!pool.cleanup.wait().await);
+        assert_eq!(pool.permits.available_permits(), 0);
+        send.send(()).unwrap();
+        assert!(remote.wait().await);
         assert_eq!(pool.permits.available_permits(), 1);
     }
 

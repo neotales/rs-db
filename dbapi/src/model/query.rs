@@ -97,7 +97,9 @@ impl<'a, M: Model> ModelQuery<'a, M> {
         }
     }
     fn effective_limit(&self) -> RowLimit {
-        self.limit.unwrap_or_else(|| self.executor.fetch_defaults())
+        let inherited = self.executor.fetch_defaults();
+        self.limit
+            .map_or(inherited, |requested| inherited.intersect(requested))
     }
     fn scoped_selector(&self) -> Result<Select, ModelError> {
         Ok(Select::new()
@@ -121,16 +123,15 @@ impl<'a, M: Model> ModelQuery<'a, M> {
         let query = self.scoped_selector()?;
         let limit = self.effective_limit().intersect(RowLimit::ONE);
         let dialect = self.executor.dialect().ok_or_else(unsupported)?;
-        let (sql, options) = query
-            .render_exists_with(crate::query::dialect::dialect_for(dialect))?
-            .into_sql_and_options();
+        let built = query.render_exists_with(crate::query::dialect::dialect_for(dialect))?;
         Ok(self
             .executor
-            .fetch_first_async(&sql, options.row_limit(limit))
+            .fetch_first_query_async(&built, limit)
             .await?
             .is_some())
     }
     /// Counts the scoped selector without materializing models. Ordering is rejected.
+    /// Requires a two-row cardinality probe budget, even when SQL returns one row.
     ///
     /// # Errors
     /// Rejects invalid scopes, ordering, budgets and invalid or negative counts.
@@ -272,8 +273,7 @@ impl<'a, M: Model> ModelQuery<'a, M> {
                 M::updating(&key, &fill)?;
             }
         }
-        let (sql, options) = built.into_sql_and_options();
-        let count = self.executor.execute_async(&sql, options).await?;
+        let count = self.executor.execute_query_async(&built).await?;
         if count > 0 && !self.quiet {
             (if deleting {
                 M::deleted(&key)

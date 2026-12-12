@@ -1,16 +1,18 @@
 import assert from "vael:assert";
 import { run, test } from "vael:test";
-import { readFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
+import os from "node:os";
 import { execSync } from "vael:exec";
-import { hashFile, claimLock } from "./lib/live-cloud-files.vts";
+import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { CONFIRM, SECRET_KEYS, preparePolicy, contextPolicy, identity, tursoHost, approvalPolicy,
   artifactPolicy, cleanupNeeded, cleanupPolicy, dispatchPolicy, budget, resultPolicy, digest, target, snapshotEnv,
-  type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
+  d1CleanupAllowed, finishD1, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const TEMP = process.env.TMPDIR || os.tmpdir();
 const read = (name: string) => readFileSync(join(ROOT, name), "utf8");
 function refuses(fn: () => unknown): void {
   let refused = false;
@@ -84,7 +86,7 @@ test("artifact manifest detects changed, missing and extra files", () => {
   refuses(() => artifactPolicy({}, {}));
 });
 test("large executable hashing is bounded and phase locks are exclusive", () => {
-  const parent = process.env.TMPDIR ?? join(ROOT, "target");
+  const parent = TEMP;
   mkdirSync(parent, { recursive: true });
   const dir = mkdtempSync(join(parent, "live-cloud-unit-"));
   try {
@@ -108,6 +110,7 @@ test("large executable hashing is bounded and phase locks are exclusive", () => 
     claimLock(lock);
     refuses(() => claimLock(lock));
     assert.strictEquals(lstatSync(lock).mode & 0o077, 0);
+    assert.strictEquals(unixOwner(lock), unixIdentity().uid);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("journal prevents replay and cleanup without ownership", () => {
@@ -144,12 +147,16 @@ test("automated CI and release cannot reach hosted jobs or cloud secrets", () =>
     assert.ok(!/live-(?:cloud|turso|d1)|hosted-vetting|rs-db-vet-|TURSO_DATABASE_URL|TURSO_AUTH_TOKEN|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|D1_DATABASE_ID/i.test(text));
     // The only exception is the explicitly offline test filename.
   }
+  assert.ok(read(".github/workflows/ci.yml").includes("vjs eng/d1-hosted-offline.vts"));
+  const offline = read("eng/d1-hosted-offline.vts");
+  assert.ok(offline.includes('"--network", "none"') && offline.includes("offline.test.mjs")
+    && offline.includes("node-image.txt") && offline.includes("preparePolicy(env)"));
 });
 test("real entrypoint refuses injected prepare secrets without printing inputs", () => {
   for (const key of SECRET_KEYS) {
     const result = execSync([process.execPath, join(ROOT, "eng/live-cloud.vts")], {
       cwd: dirname(ROOT), clearEnv: true,
-      env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: process.env.TMPDIR,
+      env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: TEMP,
         LIVE_CLOUD_TARGET: "turso", LIVE_CLOUD_PHASE: "prepare", [key]: "synthetic-sensitive-input" },
       stdout: "piped", stderr: "piped",
     });
@@ -164,7 +171,7 @@ test("real entrypoint no-journal cleanup is a nonmutating no-op", () => {
   for (const vendor of ["turso", "d1"]) {
     const result = execSync([process.execPath, join(ROOT, "eng/live-cloud.vts")], {
       cwd: dirname(ROOT), clearEnv: true,
-      env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: process.env.TMPDIR,
+      env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: TEMP,
         LIVE_CLOUD_TARGET: vendor, LIVE_CLOUD_PHASE: "cleanup" },
       stdout: "piped", stderr: "piped",
     });
@@ -212,6 +219,50 @@ test("wrappers accept only fixed target and three phases without tracing", () =>
   for (const name of ["eng/live-cloud.vts", "eng/lib/live-cloud.vts", "eng/lib/live-cloud-files.vts",
     "eng/live-cloud.test.vts"])
     assert.ok(!read(name).includes('from "' + 'vael:fs"'));
+});
+
+test("D1 lost response quarantines DB independently of Worker removal", async () => {
+  for (const smoke of ["unknown", "not_started"] as const) {
+    const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
+      resourceOwned: true, cleanupAttempted: true, cleanup: "pending", smoke, primaryError: "deadline" };
+    assert.strictEquals(d1CleanupAllowed(j), false);
+    const effects: string[] = [];
+    assert.strictEquals(await finishD1(j, false,
+      async () => { effects.push("sql-cleanup"); },
+      async () => { effects.push("worker-remove"); }), false);
+    assert.strictEquals(effects.join(","), "worker-remove");
+    assert.strictEquals(j.worker_cleanup, "removed");
+    assert.strictEquals(j.db_cleanup, "unverified_quarantined");
+    assert.strictEquals(j.cleanup, "failed");
+    assert.strictEquals(j.state, "quarantine");
+    assert.strictEquals(j.primaryError, "deadline");
+    assert.strictEquals(d1CleanupAllowed({ ...j, smoke: "terminal" }), true);
+  }
+});
+test("atomic journal replacement preserves a complete private record", () => {
+  const dir = mkdtempSync(join(TEMP, "journal-unit-"));
+  try {
+    const path = join(dir, "journal.json");
+    atomicJournal(path, { stage: "intent" });
+    writeFileSync(`${path}.tmp`, '{"stage":'); // interrupted replacement, old record survives
+    assert.strictEquals(JSON.parse(readFileSync(path, "utf8")).stage, "intent");
+    atomicJournal(path, { stage: "complete" });
+    assert.strictEquals(JSON.parse(readFileSync(path, "utf8")).stage, "complete");
+    assert.strictEquals(lstatSync(path).mode & 0o077, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test("D1 terminal failure permits ordered SQL cleanup, not a removal success shortcut", async () => {
+  const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "quarantine",
+    resourceOwned: true, cleanupAttempted: true, cleanup: "pending", smoke: "terminal", primaryError: "worker-terminal" };
+  const effects: string[] = [];
+  assert.strictEquals(await finishD1(j, false,
+    async () => { effects.push("sql-cleanup"); },
+    async () => { effects.push("worker-remove"); throw new Error("synthetic"); }), false);
+  assert.strictEquals(effects.join(","), "sql-cleanup,worker-remove");
+  assert.strictEquals(j.db_cleanup, "complete");
+  assert.strictEquals(j.worker_cleanup, "failed");
+  assert.strictEquals(j.cleanup, "failed");
+  assert.strictEquals(j.primaryError, "worker-terminal");
 });
 
 run();

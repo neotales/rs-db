@@ -24,6 +24,22 @@ struct OrdinaryRecord {
     name: String,
 }
 
+#[renamed::model(table = "ordinary", schema = "app")]
+struct QualifiedRecord {
+    id: i64,
+    #[fillable]
+    name: String,
+}
+
+#[test]
+fn derived_columns_preserve_schema_assignment_ownership() {
+    assert_eq!(QualifiedRecord::name.schema_name(), Some("app"));
+    let fill = renamed::model::Fill::<QualifiedRecord>::new().set(QualifiedRecord::name, "Ada");
+    assert_eq!(fill.get("name"), Some(&Value::Text("Ada".into())));
+    let fill =
+        renamed::model::Fill::<QualifiedRecord>::new().set(OrdinaryRecord::name, "wrong schema");
+    assert!(fill.get("name").is_none());
+}
 #[test]
 fn model_debug_redacts_hidden_fields_only() {
     let output = format!(

@@ -1,0 +1,45 @@
+// Preparation can fetch pinned dependencies; actual Worker execution has no external network.
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { execSync } from "vael:exec";
+import { preparePolicy, snapshotEnv, requirePolicy } from "./lib/live-cloud.vts";
+import { unixIdentity } from "./lib/live-cloud-files.vts";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const env = snapshotEnv(process.env);
+preparePolicy(env); // Even empty cloud credentials are forbidden here.
+requirePolicy(process.platform === "linux" && env.TMPDIR && env.CARGO_BUILD_JOBS === "2", "offline-environment");
+const target = env.CARGO_TARGET_DIR || join(ROOT, "target");
+const image = readFileSync(join(ROOT, "dbapi-d1/emulator/node-image.txt"), "utf8").trim();
+requirePolicy(/^node:22\.17\.1-bookworm-slim@sha256:[a-f0-9]{64}$/.test(image), "offline-image");
+function command(args: string[], output = false): void {
+  const result = execSync(args, { cwd: ROOT, stdout: "piped", stderr: "piped", stdin: "null",
+    timeout: 600000, env: { CARGO_BUILD_JOBS: "2", CARGO_TARGET_DIR: target } });
+  requirePolicy(result.success && !result.timedOut, "offline-command");
+  if (output) console.log(result.text());
+}
+const stage = mkdtempSync(join(env.TMPDIR, "d1-hosted-offline-"));
+try {
+  command(["docker", "image", "inspect", image]);
+  mkdirSync(join(stage, "hosted", "glue"), { recursive: true });
+  mkdirSync(join(stage, "emulator"));
+  for (const name of ["package.json", "package-lock.json"])
+    copyFileSync(join(ROOT, "dbapi-d1/emulator", name), join(stage, "emulator", name));
+  const user = unixIdentity();
+  const docker = ["docker", "run", "--rm", "--pull=never", "--cap-drop=ALL",
+    "--security-opt=no-new-privileges", "--user", `${user.uid}:${user.gid}`,
+    "--tmpfs", "/scratch:rw,nosuid,nodev,size=256m", "-e", "HOME=/scratch", "-e", "TMPDIR=/scratch"];
+  command([...docker, "--mount", `type=bind,src=${stage},dst=/probe`, "-w", "/probe/emulator",
+    image, "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+  command(["cargo", "build", "--locked", "--manifest-path", "dbapi-d1/hosted-vetting/Cargo.toml",
+    "--target", "wasm32-unknown-unknown"]);
+  command(["wasm-bindgen", "--target", "web", "--out-dir", join(stage, "hosted", "glue"),
+    join(target, "wasm32-unknown-unknown/debug/d1_hosted_vetting.wasm")]);
+  for (const name of ["index.js", "offline.test.mjs"])
+    copyFileSync(join(ROOT, "dbapi-d1/hosted-vetting", name), join(stage, "hosted", name));
+  command([...docker, "--network", "none", "--read-only",
+    "--mount", `type=bind,src=${stage},dst=/probe,readonly`, "-w", "/probe",
+    "-e", "D1_HOSTED_OFFLINE_STAGE=/probe/hosted", image, "node", "--test", "hosted/offline.test.mjs"], true);
+} finally { rmSync(stage, { recursive: true, force: true }); }

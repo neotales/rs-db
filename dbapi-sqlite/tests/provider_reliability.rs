@@ -9,6 +9,34 @@ fn options() -> QueryOptions {
 }
 
 #[tokio::test]
+async fn literal_reserved_prefix_does_not_preserve_user_temp_table() {
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    {
+        let mut first = pool.acquire_async().await.unwrap();
+        first
+            .execute_async(
+                "CREATE TEMP TABLE sqliteCache (id INTEGER)",
+                QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut second = pool.acquire_async().await.unwrap();
+    assert!(
+        second
+            .fetch_all_async(
+                "SELECT name FROM sqlite_temp_master WHERE name='sqliteCache'",
+                options()
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn private_memory_survives_clean_rejection() {
     let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
         .await

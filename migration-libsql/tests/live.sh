@@ -37,4 +37,7 @@ for target in live schema_migrations; do
   cargo test --locked -p neotales-migration-libsql --test "$target" -- --ignored 2>&1 | tee "$list_file"
   grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$list_file" ||
     { echo "No actual passed tests in $target" >&2; exit 1; }
+  for name in $required; do
+    grep -Fxq "test $name ... ok" "$list_file" || { echo "Required live test did not pass: $name" >&2; exit 1; }
+  done
 done
