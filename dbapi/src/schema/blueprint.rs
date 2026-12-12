@@ -1999,15 +1999,22 @@ impl DropTable {
 pub struct RenameTable {
     pub(crate) from: TableRef,
     pub(crate) to: TableRef,
+    // Automatic inverses of bare-name renames need the original source namespace on
+    // dialects whose RENAME TO cannot move a table. Full-destination dialects ignore it.
+    pub(crate) source_namespace: Option<Ident>,
 }
 
 impl RenameTable {
     /// Creates a table rename builder from `from` to `to`.
+    ///
+    /// On PostgreSQL, SQLite-family dialects and MSSQL, a bare `to` keeps the source
+    /// namespace. An explicitly different destination namespace is unsupported there.
     #[must_use]
     pub fn new(from: impl IntoSchemaTable, to: impl IntoSchemaTable) -> Self {
         Self {
             from: from.into_schema_table(),
             to: to.into_schema_table(),
+            source_namespace: None,
         }
     }
 
@@ -2561,17 +2568,27 @@ impl SchemaOp {
     /// Returns the automatic inverse DDL operation for clean `down` migrations when deterministic.
     ///
     /// Returns `None` for destructive or non-invertible operations (such as `DropTable`, `TruncateTable`,
-    /// `DropIndex`, `DropView`, `DropSchema`, `AlterTable` dropping columns, or `RawSql`).
+    /// `DropIndex`, `DropView`, `DropSchema`, temporary creates, `AlterTable` dropping columns,
+    /// or `RawSql`). An ordinary drop cannot safely distinguish a temporary table from a
+    /// permanent namesake.
     #[must_use]
     pub fn reverse(&self) -> Option<Self> {
         match self {
+            // An ordinary DROP can resolve to a permanent namesake, even without a default
+            // schema. Temporary objects therefore require an explicit caller-owned teardown.
+            Self::CreateTable(create) if create.blueprint.options.temporary => None,
             Self::CreateTable(create) => Some(Self::DropTable(
                 DropTable::new(&create.blueprint.table).if_exists(),
             )),
-            Self::RenameTable(rename) => Some(Self::RenameTable(RenameTable::new(
-                &rename.to,
-                &rename.from,
-            ))),
+            Self::RenameTable(rename) => {
+                let mut inverse = RenameTable::new(&rename.to, &rename.from);
+                inverse.source_namespace = rename
+                    .from
+                    .schema
+                    .clone()
+                    .or_else(|| rename.source_namespace.clone());
+                Some(Self::RenameTable(inverse))
+            }
             Self::CreateIndex(create) => {
                 let mut drop = if let Some(name) = &create.index.name {
                     DropIndex::new(&create.table, name.as_str())

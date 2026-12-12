@@ -5,6 +5,46 @@ use neotales_dbapi::{
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
+#[neotales_dbapi::model(table = "defaults_only")]
+struct DefaultsOnly {
+    #[default]
+    id: i64,
+}
+
+#[tokio::test]
+async fn model_create_using_only_database_defaults() {
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.execute_async(
+        "CREATE TABLE defaults_only (id INTEGER PRIMARY KEY)",
+        QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    let mut executor: &dyn Pool = &pool;
+    assert_eq!(
+        DefaultsOnly::create(&mut executor).execute().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        DefaultsOnly::create(&mut executor)
+            .returning()
+            .await
+            .unwrap()
+            .id,
+        2
+    );
+    assert_eq!(
+        DefaultsOnly::query(&mut executor)
+            .get()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[neotales_dbapi::model(table = "users", timestamps, soft_deletes)]
 #[derive(Clone, Debug)]
 struct User {

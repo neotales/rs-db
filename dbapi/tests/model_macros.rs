@@ -7,6 +7,77 @@ use renamed::{
     query::{Insert, Query, ToRow},
 };
 
+#[allow(dead_code)]
+mod shadowed_prelude {
+    enum Option {}
+    enum Result {}
+    struct Some;
+    struct None;
+    struct Ok;
+    struct Err;
+    struct Vec;
+    struct String;
+    struct Box;
+    trait Default {}
+    trait Clone {}
+    trait Copy {}
+    trait Debug {}
+    trait PartialEq {}
+    trait Eq {}
+
+    #[derive(::core::clone::Clone)]
+    struct Level(i64);
+    impl ::core::convert::TryFrom<i64> for Level {
+        type Error = ();
+        fn try_from(value: i64) -> ::core::result::Result<Self, ()> {
+            ::core::result::Result::Ok(Self(value))
+        }
+    }
+    impl From<Level> for i64 {
+        fn from(value: Level) -> Self {
+            value.0
+        }
+    }
+    #[neotales_dbapi::model(table = "shadowed", schema = "app", timestamps, soft_deletes)]
+    struct Record {
+        #[default]
+        #[has_many(Record, name = "children", foreign_key = "parent")]
+        #[has_one(Record, name = "child", foreign_key = "parent")]
+        #[belongs_to_many(
+            Record,
+            name = "peers",
+            table = "edges",
+            parent_fk = "parent",
+            related_fk = "child"
+        )]
+        id: i64,
+        #[belongs_to(Record, name = "owner")]
+        parent: i64,
+        #[belongs_to(Record, name = "optional_owner")]
+        optional_parent: ::core::option::Option<i64>,
+        #[cast(i64)]
+        level: Level,
+        #[skip]
+        cache: ::std::string::String,
+        #[default]
+        #[skip_if_none]
+        label: ::core::option::Option<::std::string::String>,
+        created_at: ::std::string::String,
+        updated_at: ::std::string::String,
+        deleted_at: ::core::option::Option<::std::string::String>,
+    }
+
+    #[test]
+    fn generated_items_do_not_resolve_in_caller_prelude() {
+        use neotales_dbapi::model::Model;
+        assert_eq!(
+            <Record as Model>::SCHEMA,
+            ::core::option::Option::Some("app")
+        );
+        assert_eq!(<Record as Model>::FIELDS.len(), 8);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Level(i64);
 impl TryFrom<i64> for Level {

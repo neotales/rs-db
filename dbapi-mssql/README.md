@@ -16,6 +16,12 @@ cargo add neotales-dbapi neotales-dbapi-mssql
 
 ## What you can do 🔧
 
+**Know which TLS provider your graph includes.** Isolated `neotales-libsql` uses
+`ring`, including its dev dependencies. `neotales-dbapi-mssql` still pulls
+`aws-lc-rs` through `tiberius` and its default `tokio-rustls` features. A Cargo
+graph combining both providers contains `aws-lc-rs`. Removing that dependency
+requires an upstream ring-capable Tiberius release.
+
 **Connect with verified TLS and query bounded rows.** `MssqlConfig::new` verifies the certificate chain and hostname against system roots; use `MssqlTls::PinnedCertificate` for a self-signed certificate.
 
 ```rust,no_run

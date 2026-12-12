@@ -32,6 +32,8 @@ futures = "0.3"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
+# Isolated libSQL (including dev edges) uses ring. Combining with dbapi-mssql still
+# includes aws-lc-rs through Tiberius / default tokio-rustls feature unification.
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "ring"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libsql-hrana = "0.10.0"

@@ -176,6 +176,9 @@ impl<'a, M: Model> Create<'a, M> {
     }
     fn prepare(&mut self) -> Result<Insert, ModelError> {
         self.values.validate(true)?;
+        if self.values.values.is_empty() && M::CREATED_AT.is_none() && M::UPDATED_AT.is_none() {
+            return Ok(Insert::into(table::<M>()?).default_values());
+        }
         let mut row = NamedRow::new();
         for (column, expr) in self.values.assignments() {
             row = row.set(column, expr);
@@ -203,6 +206,8 @@ impl<'a, M: Model> Create<'a, M> {
         Ok(count)
     }
     /// Inserts and returns one decoded record using native RETURNING.
+    ///
+    /// MSSQL is unsupported here, even though lower-level insert/update builders support OUTPUT.
     ///
     /// # Errors
     /// Unsupported dialects fail before dispatch. A decode failure can follow a successful write;

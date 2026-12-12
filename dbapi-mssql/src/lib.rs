@@ -1723,7 +1723,7 @@ enum RestrictedToken<'a> {
     Word(&'a str),
     Integer,
     Text,
-    QuotedIdentifier(&'a str),
+    QuotedIdentifier(&'a str, IdentifierDelimiter),
     Dot,
     Comma,
     Open,
@@ -1743,6 +1743,12 @@ enum RestrictedToken<'a> {
     Ampersand,
     Pipe,
     Caret,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdentifierDelimiter {
+    Bracket,
+    DoubleQuote,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1777,7 +1783,15 @@ fn restricted_tokens(sql: &str) -> Result<Vec<RestrictedToken<'_>>, DbError> {
                 let close = if byte == b'[' { b']' } else { b'"' };
                 let start = index + 1;
                 index = skip_delimited(bytes, index, close)?;
-                tokens.push(RestrictedToken::QuotedIdentifier(&sql[start..index - 1]));
+                let delimiter = if byte == b'[' {
+                    IdentifierDelimiter::Bracket
+                } else {
+                    IdentifierDelimiter::DoubleQuote
+                };
+                tokens.push(RestrictedToken::QuotedIdentifier(
+                    &sql[start..index - 1],
+                    delimiter,
+                ));
             }
             b'0'..=b'9' => {
                 while bytes.get(index).is_some_and(u8::is_ascii_digit) {
@@ -1996,7 +2010,7 @@ impl<'a> RestrictedParser<'a> {
                 self.advance();
                 Ok(())
             }
-            Some(RestrictedToken::QuotedIdentifier(_)) => {
+            Some(RestrictedToken::QuotedIdentifier(..)) => {
                 self.advance();
                 Ok(())
             }
@@ -2033,7 +2047,7 @@ impl<'a> RestrictedParser<'a> {
             Some(
                 RestrictedToken::Integer
                 | RestrictedToken::Text
-                | RestrictedToken::QuotedIdentifier(_),
+                | RestrictedToken::QuotedIdentifier(..),
             ) => {
                 self.advance();
                 Ok(())
@@ -2256,13 +2270,13 @@ impl<'a> RestrictedParser<'a> {
 
     fn identifier_name(&mut self) -> Result<String, DbError> {
         let name = match self.peek() {
-            Some(RestrictedToken::Word(word)) if is_identifier_word(word) => {
-                word.to_ascii_lowercase()
+            Some(RestrictedToken::Word(word)) if is_identifier_word(word) => word.to_owned(),
+            Some(RestrictedToken::QuotedIdentifier(name, IdentifierDelimiter::Bracket)) => {
+                name.replace("]]", "]")
             }
-            Some(RestrictedToken::QuotedIdentifier(name)) => name
-                .replace("]]", "]")
-                .replace("\"\"", "\"")
-                .to_ascii_lowercase(),
+            Some(RestrictedToken::QuotedIdentifier(name, IdentifierDelimiter::DoubleQuote)) => {
+                name.replace("\"\"", "\"")
+            }
             _ => return Err(unsupported()),
         };
         self.advance();
@@ -2448,7 +2462,9 @@ fn parse_merge(sql: &str) -> Result<bool, DbError> {
         parser.expect(RestrictedToken::Equal)?;
         parser.named("s")?;
         parser.expect(RestrictedToken::Dot)?;
-        parser.named(&target)?;
+        if parser.identifier_name()? != target {
+            return Err(unsupported());
+        }
         targets.push(target);
         if !parser.take_word("and") {
             break;
@@ -2496,7 +2512,9 @@ fn parse_merge(sql: &str) -> Result<bool, DbError> {
         }
         parser.named("s")?;
         parser.expect(RestrictedToken::Dot)?;
-        parser.named(column)?;
+        if parser.identifier_name()? != *column {
+            return Err(unsupported());
+        }
     }
     parser.expect(RestrictedToken::Close)?;
     let output = parser.output_inserted()?;
@@ -3311,6 +3329,104 @@ fn map_write_error(error: tiberius::error::Error) -> DbError {
 
 #[cfg(test)]
 mod tests {
+    // Critical renderer/provider parser boundary, including exact nesting and identifier decoding.
+    #[test]
+    fn merge_not_depth_matches_renderer_boundary() {
+        use neotales_dbapi::query::prelude::*;
+        use neotales_dbapi::{Dialect, ErrorKind};
+        for depth in 0..=8 {
+            let mut predicate = col("id").eq(1_i64);
+            for _ in 0..depth {
+                predicate = !predicate;
+            }
+            let result = Insert::into("items")
+                .set("id", 1_i64)
+                .on_conflict(["id"])
+                .do_update_where([("id", excluded("id"))], predicate)
+                .returning("id")
+                .render(Dialect::Mssql);
+            if depth == 8 {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidArgument);
+            } else {
+                let query = result.unwrap();
+                assert!(super::parse_merge(query.sql()).unwrap(), "{}", query.sql());
+                assert!(
+                    super::check_fetch_statement(
+                        query.sql(),
+                        &super::scan_sql(query.sql()).unwrap()
+                    )
+                    .is_ok()
+                );
+                assert!(super::check_single_write(query.sql()).is_ok());
+            }
+        }
+        // One beyond the renderer's maximum: eight NOT groups plus the equality group.
+        let predicate = format!("{}([t].[id] = @P2){}", "(NOT ".repeat(8), ")".repeat(8));
+        let sql = format!(
+            "MERGE INTO [items] WITH (HOLDLOCK) AS [t] USING (VALUES (@P1)) AS [s] ([id]) ON [t].[id] = [s].[id] WHEN MATCHED AND {predicate} THEN UPDATE SET [id] = [s].[id] WHEN NOT MATCHED BY TARGET THEN INSERT ([id]) VALUES ([s].[id]);"
+        );
+        assert!(super::parse_merge(&sql).is_err());
+    }
+
+    // Critical renderer/provider parser boundary for the default-only model insert shape.
+    #[test]
+    fn rendered_default_values_insert_passes_provider_validation() {
+        use neotales_dbapi::query::Query;
+        let query = neotales_dbapi::query::Insert::into("defaults_only")
+            .default_values()
+            .render(neotales_dbapi::Dialect::Mssql)
+            .unwrap();
+        assert!(super::check_single_insert(query.sql()).is_ok());
+        assert!(super::check_single_write(query.sql()).is_ok());
+        assert!(super::check_arity(query.sql(), query.parameters()).is_ok());
+    }
+
+    // Critical parser: names are exact, but delimiters decode only their own escapes.
+    #[test]
+    fn merge_data_identifiers_preserve_case_and_delimiter_escapes() {
+        use neotales_dbapi::Dialect;
+        use neotales_dbapi::query::prelude::*;
+        for columns in [["label", "LABEL"], ["a\"\"", "a\""], ["a]]", "a]"]] {
+            let built = Insert::into("items")
+                .columns(columns)
+                .values((1_i64, 2_i64))
+                .on_conflict([columns[0]])
+                .do_update_excluded([columns[1]])
+                .render(Dialect::Mssql)
+                .unwrap();
+            assert!(
+                super::check_single_write(built.sql()).is_ok(),
+                "{}",
+                built.sql()
+            );
+        }
+        let merge = |a: &str, b: &str| {
+            format!(
+                "MERGE INTO [items] WITH (HOLDLOCK) AS [T] USING (VALUES (@P1, @P2)) AS [S] ({a}, {b}) ON [t].{a} = [s].{a} WHEN NOT MATCHED BY TARGET THEN INSERT ({a}, {b}) VALUES ([s].{a}, [s].{b});"
+            )
+        };
+        for (a, b) in [
+            ("[label]", "[LABEL]"),
+            ("[a\"\"]", "[a\"]"),
+            ("\"a]]\"", "\"a]\""),
+        ] {
+            assert!(super::check_single_write(&merge(a, b)).is_ok());
+        }
+        assert!(super::check_single_write(&merge("[label]", "[label]")).is_err());
+        let exact = merge("[label]", "[LABEL]");
+        assert!(
+            super::check_single_write(
+                &exact.replace("[t].[label] = [s].[label]", "[t].[label] = [s].[LABEL]")
+            )
+            .is_err()
+        );
+        let tokens = super::restricted_tokens("[a\"\"] \"b]]\" [a]]b] \"a\"\"b\"").unwrap();
+        let mut parser = super::RestrictedParser::new(&tokens);
+        for expected in ["a\"\"", "b]]", "a]b", "a\"b"] {
+            assert_eq!(parser.identifier_name().unwrap(), expected);
+        }
+    }
+
     // Critical restricted parser boundary: exercise the shared execute/fetch preflight,
     // not permissive keyword detection. No live server is needed to prove rejection.
     #[test]

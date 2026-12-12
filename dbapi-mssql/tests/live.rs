@@ -29,6 +29,110 @@ mod keyset_plan;
 const IMAGE: &str = "mcr.microsoft.com/mssql/server";
 const TAG: &str = "2022-CU28-GDR1-ubuntu-22.04@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff";
 
+#[neotales_dbapi::model(table = "model_events", schema = "dbo", timestamps, soft_deletes)]
+struct ModelEvent {
+    #[default]
+    id: i64,
+    label: String,
+    created_at: DbTimestamp,
+    updated_at: DbTimestamp,
+    deleted_at: Option<DbTimestamp>,
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run tests/live.sh"]
+async fn timestamped_model_non_returning_lifecycle() {
+    use neotales_dbapi::model::Model;
+
+    let password = disposable_password();
+    let container = start_mssql(&password).await;
+    assert_no_published_ports(&container);
+    let target = SocketAddr::new(container.get_bridge_ip_address().await.unwrap(), 1433);
+    let port = loopback_proxy(target).await;
+    let ready = connect(port, &password).await;
+    ready.close().await;
+    let provider = MssqlPoolProvider::connect(config(port, &password).extended_types(true))
+        .await
+        .unwrap();
+    let mut session = provider.acquire_async().await.unwrap();
+    run(session.as_mut(),
+        "CREATE TABLE dbo.model_events (id BIGINT IDENTITY PRIMARY KEY, label NVARCHAR(64) NOT NULL, \
+         created_at DATETIME2 NOT NULL, updated_at DATETIME2 NOT NULL, deleted_at DATETIME2 NULL)").await;
+    assert_eq!(
+        ModelEvent::create(&mut session)
+            .set(ModelEvent::label, "initial")
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    let initial = ModelEvent::query(&mut session)
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.created_at, initial.updated_at);
+    assert!(initial.deleted_at.is_none());
+    // CURRENT_TIMESTAMP has coarse server precision; wait across a second boundary.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        ModelEvent::query(&mut session)
+            .update(initial.id)
+            .set(ModelEvent::label, "updated")
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    let updated = ModelEvent::query(&mut session)
+        .find_or_fail(initial.id)
+        .await
+        .unwrap();
+    assert_eq!(updated.label, "updated");
+    assert_eq!(updated.created_at, initial.created_at);
+    assert_ne!(updated.updated_at, initial.updated_at);
+    assert_eq!(
+        ModelEvent::query(&mut session)
+            .delete(initial.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        ModelEvent::query(&mut session)
+            .find(initial.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let deleted = ModelEvent::query(&mut session)
+        .only_trashed()
+        .find_or_fail(initial.id)
+        .await
+        .unwrap();
+    assert!(deleted.deleted_at.is_some());
+    assert_eq!(deleted.updated_at, deleted.deleted_at.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        ModelEvent::query(&mut session)
+            .restore(initial.id)
+            .await
+            .unwrap(),
+        1
+    );
+    let restored = ModelEvent::query(&mut session)
+        .find_or_fail(initial.id)
+        .await
+        .unwrap();
+    assert!(restored.deleted_at.is_none());
+    assert_eq!(restored.created_at, initial.created_at);
+    assert_ne!(restored.updated_at, deleted.updated_at);
+    drop_table(session.as_mut(), "model_events").await;
+    drop(session);
+    provider.close().await;
+    container.rm().await.unwrap();
+}
+
 fn disposable_password() -> String {
     use std::fmt::Write as _;
 
@@ -1078,7 +1182,8 @@ async fn update_statements_are_restricted_and_atomic(provider: &MssqlPoolProvide
         format!("UPDATE dbo.{table} SET flag = 1 SET ANSI_DEFAULTS ON"),
         format!("UPDATE dbo.{table} SET name = (SELECT N'leak')"),
         format!("UPDATE dbo.{table} SET name = N'leak' FROM dbo.{table} AS other"),
-        format!("UPDATE dbo.{table} SET name = N'leak' OUTPUT inserted.name"),
+        // OUTPUT is supported; redirecting it with OUTPUT INTO is still forbidden.
+        format!("UPDATE dbo.{table} SET name = N'leak' OUTPUT inserted.name INTO dbo.{table}"),
     ] {
         let error = session
             .execute_async(&sql, QueryOptions::new())

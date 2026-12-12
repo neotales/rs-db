@@ -212,6 +212,87 @@ fn row(id: i64) -> Row {
     ])
     .unwrap()
 }
+
+#[derive(Debug)]
+struct DefaultsOnly(i64);
+impl FromRow for DefaultsOnly {
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        row.read("id").map(Self)
+    }
+}
+impl ToRow for DefaultsOnly {
+    fn to_named_row(&self) -> NamedRow {
+        NamedRow::new().set("id", self.0)
+    }
+}
+impl ModelHooks for DefaultsOnly {
+    fn creating(_: &Fill<Self>) -> Result<(), DbError> {
+        hook("creating")
+    }
+    fn created(_: &Fill<Self>) -> Result<(), DbError> {
+        hook("created")
+    }
+}
+impl Model for DefaultsOnly {
+    type Key = i64;
+    const TABLE: &'static str = "defaults_only";
+    const FIELDS: &'static [Field] = &[Field {
+        column: "id",
+        fillable: false,
+        hidden: false,
+        required: false,
+        validate: |value| i64::from_value(value).map(|_| ()),
+    }];
+    fn key(&self) -> &i64 {
+        &self.0
+    }
+}
+
+#[test]
+fn default_only_model_insert_dialects_hooks_and_returning() {
+    for dialect in [
+        Dialect::Sqlite,
+        Dialect::LibSql,
+        Dialect::D1,
+        Dialect::Postgres,
+        Dialect::Mssql,
+        Dialect::MySql,
+        Dialect::MariaDb,
+        Dialect::ClickHouse,
+    ] {
+        HOOKS.with(|events| events.borrow_mut().clear());
+        let mut executor = Counting {
+            target: Some(dialect),
+            count: 1,
+            rows: vec![Row::new(vec![("id".into(), Value::I64(7))]).unwrap()],
+            ..Counting::default()
+        };
+        let result = run(DefaultsOnly::create(&mut executor).execute());
+        if dialect == Dialect::ClickHouse {
+            assert!(matches!(result, Err(ModelError::Db(e)) if e.kind() == ErrorKind::Unsupported));
+            assert!(executor.sql.is_empty());
+            HOOKS.with(|events| assert!(events.borrow().is_empty()));
+        } else {
+            assert_eq!(result.unwrap(), 1);
+            let suffix = if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+                " () VALUES ()"
+            } else {
+                " DEFAULT VALUES"
+            };
+            assert!(executor.sql[0].ends_with(suffix), "{:?}", executor.sql);
+            HOOKS.with(|events| assert_eq!(*events.borrow(), ["creating", "created"]));
+        }
+        let calls = executor.sql.len();
+        let result = run(DefaultsOnly::create(&mut executor).returning());
+        if dialect.supports_returning() {
+            assert_eq!(result.unwrap().0, 7);
+            assert!(executor.sql.last().unwrap().ends_with(" RETURNING *"));
+        } else {
+            assert!(matches!(result, Err(ModelError::Db(e)) if e.kind() == ErrorKind::Unsupported));
+            assert_eq!(executor.sql.len(), calls);
+        }
+    }
+}
 fn reset() {
     HOOKS.with(|events| events.borrow_mut().clear());
     FAIL.with(|fail| *fail.borrow_mut() = None);

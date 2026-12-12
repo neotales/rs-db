@@ -2742,6 +2742,20 @@ impl ConflictBuilder {
 }
 
 impl Insert {
+    /// Inserts one row using only database defaults.
+    ///
+    /// Must not be combined with existing columns or rows. `ClickHouse` and conflict clauses
+    /// on default-only inserts are unsupported. Returning follows the dialect's normal rules.
+    #[must_use]
+    pub fn default_values(mut self) -> Self {
+        if !self.columns.is_empty() || !self.rows.is_empty() {
+            self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
+        } else {
+            self.rows.push(Vec::new());
+        }
+        self
+    }
+
     /// Creates an `INSERT INTO table` builder.
     #[must_use]
     pub fn into(table: impl IntoTableRef) -> Self {

@@ -1,6 +1,8 @@
 import assert from "vael:assert";
-import { test } from "vael:test";
-import { classify } from "./lib/package-preflight.vts";
+import { run, test } from "vael:test";
+import { readTextFileSync } from "vael:fs";
+import { classify, validatePublishOrder, workspaceMetadata } from "./lib/package-preflight.vts";
+import { parseToml } from "./lib/toml.vts";
 
 const VERSIONS: Record<string, string> = {
   "neotales-dbapi": "0.0.0-alpha.0",
@@ -122,3 +124,58 @@ for (const [label, status, output, expected] of SELF_TESTS) {
     assert.strictEquals(accepted, expected, `${label}: ${reason}`);
   });
 }
+
+function graph(kind: string | null, req: string | null = "=0.0.0-alpha.5") {
+  return {
+    workspace_members: ["migration", "sqlite"],
+    packages: [
+      { id: "migration", name: "neotales-migration", manifest_path: "migration/Cargo.toml",
+        dependencies: [{ name: "neotales-dbapi-sqlite", kind, req, path: "sqlite" }] },
+      { id: "sqlite", name: "neotales-dbapi-sqlite", dependencies: [] },
+    ],
+  };
+}
+const FORWARD = ["neotales-migration", "neotales-dbapi-sqlite"];
+test("publish DAG: valid order", () => {
+  validatePublishOrder(graph(null), [...FORWARD].reverse());
+});
+for (const kind of [null, "build", "dev"]) {
+  test(`publish DAG: forward ${kind ?? "normal"} edge fails`, () => {
+    assert.throws(() => validatePublishOrder(graph(kind), FORWARD));
+  });
+}
+test("publish DAG: unversioned path-only dev edge is stripped", () => {
+  validatePublishOrder(graph("dev", null), FORWARD);
+  validatePublishOrder(graph("dev", "*"), FORWARD,
+    () => '[dev-dependencies]\nneotales-dbapi-sqlite = { path = "../sqlite" }');
+  assert.throws(() => validatePublishOrder(graph("dev", "*"), FORWARD,
+    () => '[dev-dependencies]\nneotales-dbapi-sqlite = { path = "../sqlite", version = "*" }'));
+});
+test("publish DAG: missing, duplicate and nonpublishable packages fail", () => {
+  assert.throws(() => validatePublishOrder(graph(null), [FORWARD[0]!]));
+  assert.throws(() => validatePublishOrder(graph(null), [...FORWARD, FORWARD[0]!]));
+  const metadata = graph(null);
+  Object.assign(metadata.packages[1]!, { publish: [] });
+  assert.throws(() => validatePublishOrder(metadata, FORWARD));
+  assert.throws(() => validatePublishOrder(metadata, [FORWARD[0]!]));
+});
+test("publish DAG: target-specific renamed and inherited dev versions", () => {
+  const metadata = graph("dev", "*");
+  Object.assign(metadata.packages[0]!.dependencies[0]!, { rename: "driver", target: "cfg(windows)" });
+  const manifest = '[target."cfg(windows)".dev-dependencies]\ndriver = { workspace = true }';
+  assert.throws(() => validatePublishOrder(metadata, FORWARD, () => manifest, {
+    workspace: { dependencies: { driver: { package: "neotales-dbapi-sqlite", path: "sqlite", version: "*" } } },
+  }));
+  validatePublishOrder(metadata, FORWARD, () => manifest, {
+    workspace: { dependencies: { driver: { package: "neotales-dbapi-sqlite", path: "sqlite" } } },
+  });
+});
+test("publish DAG: actual workspace release list", () => {
+  validatePublishOrder(
+    workspaceMetadata("."), undefined, readTextFileSync, parseToml(readTextFileSync("Cargo.toml")),
+  );
+});
+
+// Also execute when invoked as `vjs eng/package-preflight.test.vts`, not only via `vjs test`.
+const report = await run({ throwOnFailure: true });
+console.log(`package preflight: ${report.passed} passed, ${report.failed} failed`);

@@ -1,6 +1,8 @@
 // Classifier and dry-run helpers for workspace package publishing preflight.
 
 import { execSync } from "vael:exec";
+import { readTextFileSync } from "vael:fs";
+import { parseToml, type TomlTable } from "./toml.vts";
 
 export const PACKAGES: readonly string[] = [
   "neotales-klickhouse",
@@ -36,12 +38,110 @@ const ANSI = /\x1b\[[0-9;]*m/g;
 const ERROR_LINE = /^error(?:\[E[0-9]+\])?: (.+)$/gm;
 
 interface MetadataPackage {
+  readonly id?: string;
   readonly name?: unknown;
   readonly version?: unknown;
+  readonly publish?: readonly string[] | null;
+  readonly manifest_path?: string;
+  readonly dependencies?: readonly MetadataDependency[];
 }
 
 interface CargoMetadata {
   readonly packages?: unknown;
+  readonly workspace_members?: readonly string[];
+}
+
+interface MetadataDependency {
+  readonly name: string;
+  readonly rename?: string | null;
+  readonly kind?: string | null;
+  readonly req?: string | null;
+  readonly path?: string | null;
+  readonly target?: string | null;
+}
+
+export function workspaceMetadata(root: string): CargoMetadata {
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    cwd: root,
+    stdout: "piped",
+    stderr: "piped",
+  });
+  if (!output.success) throw new Error("cargo metadata failed");
+  return JSON.parse(output.text()) as CargoMetadata;
+}
+
+// Cargo metadata normalizes both an omitted version and an explicit "*" to req="*".
+// Consult the original manifest for that ambiguous dev edge, including target/workspace tables.
+function versionedDevDependency(
+  pkg: MetadataPackage,
+  dep: MetadataDependency,
+  readManifest: (path: string) => string,
+  workspaceManifest?: TomlTable,
+): boolean {
+  if (!dep.path || dep.req !== "*") {
+    return typeof dep.req === "string" && dep.req.trim() !== "";
+  }
+  if (!pkg.manifest_path) throw new Error("ambiguous dev dependency requires its manifest");
+  const manifest = parseToml(readManifest(pkg.manifest_path));
+  const scope = dep.target
+    ? ((manifest.target as TomlTable | undefined)?.[dep.target] as TomlTable | undefined)
+    : manifest;
+  const spec = (scope?.["dev-dependencies"] as TomlTable | undefined)?.[dep.rename ?? dep.name];
+  if (typeof spec === "string") return true;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new Error("dev dependency missing from manifest");
+  }
+  const table = spec as TomlTable;
+  if (table.workspace === true) {
+    const inherited = (workspaceManifest?.workspace as TomlTable | undefined)?.dependencies as
+      | TomlTable
+      | undefined;
+    const value = inherited?.[dep.rename ?? dep.name];
+    if (typeof value === "string") return true;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("inherited dependency requires workspace manifest");
+    }
+    const version = (value as TomlTable).version;
+    return typeof version === "string" && version.trim() !== "";
+  }
+  return typeof table.version === "string" && table.version.trim() !== "";
+}
+
+/** Reject missing release packages and forward edges retained by Cargo packaging. */
+export function validatePublishOrder(
+  metadata: CargoMetadata,
+  order: readonly string[] = PACKAGES,
+  readManifest: (path: string) => string = readTextFileSync,
+  workspaceManifest?: TomlTable,
+): void {
+  const members = new Set(metadata.workspace_members);
+  const packages = (Array.isArray(metadata.packages) ? metadata.packages : []) as MetadataPackage[];
+  const workspace = packages.filter((pkg) => pkg.id !== undefined && members.has(pkg.id));
+  const publishable = workspace.filter((pkg) => pkg.publish == null || pkg.publish.length > 0);
+  const positions = new Map(order.map((name, index) => [name, index]));
+  if (
+    positions.size !== order.length ||
+    publishable.length !== order.length ||
+    publishable.some((pkg) => typeof pkg.name !== "string" || !positions.has(pkg.name))
+  ) {
+    throw new Error("publish order must cover every publishable workspace package exactly once");
+  }
+  const workspaceNames = new Set(workspace.map((pkg) => pkg.name));
+  for (const pkg of publishable) {
+    const position = positions.get(pkg.name as string)!;
+    for (const dep of pkg.dependencies ?? []) {
+      if (!workspaceNames.has(dep.name)) continue;
+      if (dep.kind === "dev" && !versionedDevDependency(pkg, dep, readManifest, workspaceManifest)) {
+        continue;
+      }
+      const dependencyPosition = positions.get(dep.name);
+      if (dependencyPosition === undefined || dependencyPosition >= position) {
+        throw new Error(
+          `${String(pkg.name)} has a forward or unpublished ${dep.kind ?? "normal"} dependency on ${dep.name}`,
+        );
+      }
+    }
+  }
 }
 
 export function stripAnsi(text: string): string {
@@ -54,15 +154,7 @@ export function normalizeRequirement(text: string): string {
 }
 
 export function workspaceVersions(root: string): Record<string, string> {
-  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
-    cwd: root,
-    stdout: "piped",
-    stderr: "piped",
-  });
-  if (!output.success) {
-    throw new Error(output.errorText() || "cargo metadata failed");
-  }
-  const parsed = JSON.parse(output.text()) as CargoMetadata;
+  const parsed = workspaceMetadata(root);
   const packages = Array.isArray(parsed.packages) ? (parsed.packages as MetadataPackage[]) : [];
   const versions: Record<string, string> = {};
   for (const pkg of packages) {

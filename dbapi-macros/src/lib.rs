@@ -18,6 +18,26 @@ use proc_macro::TokenStream;
 /// #[neotales_dbapi_macros::model(unknown)]
 /// struct Invalid { id: i64 }
 /// ```
+///
+/// Conditional schema fields are unsupported.
+///
+/// ```compile_fail
+/// #[neotales_dbapi_macros::model]
+/// struct Conditional {
+///     id: i64,
+///     #[cfg(any())]
+///     absent: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[neotales_dbapi_macros::model]
+/// struct ConditionalAttribute {
+///     id: i64,
+///     #[cfg_attr(all(), allow(dead_code))]
+///     conditional: String,
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn model(args: TokenStream, item: TokenStream) -> TokenStream {
     model::expand(args.into(), item.into())

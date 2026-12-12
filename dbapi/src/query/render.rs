@@ -76,13 +76,14 @@ fn validate_merge_expression(expr: &Expr, predicate: bool) -> Result<(), DbError
                     expr,
                 },
             ) => stack.push((expr, false, depth + 1)),
+            // The restricted provider counts both the wrapping group and NOT.
             (
                 true,
                 Expr::Unary {
                     op: UnaryOp::Not,
                     expr,
                 },
-            ) => stack.push((expr, true, depth + 1)),
+            ) => stack.push((expr, true, depth + 2)),
             _ => return Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
@@ -872,12 +873,20 @@ impl<'d> RenderCtx<'d> {
         if insert.rows.is_empty() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
+        let defaults =
+            insert.columns.is_empty() && insert.rows.len() == 1 && insert.rows[0].is_empty();
+        if defaults
+            && (self.dialect.dialect() == Dialect::ClickHouse || insert.on_conflict.is_some())
+        {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
         if !insert.columns.is_empty() {
             let expected = insert.columns.len();
             if insert.rows.iter().any(|row| row.len() != expected) {
                 return Err(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
             }
         } else if let Some(first) = insert.rows.first()
+            && !defaults
             && (first.is_empty() || insert.rows.iter().any(|row| row.len() != first.len()))
         {
             return Err(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
@@ -929,19 +938,26 @@ impl<'d> RenderCtx<'d> {
             self.render_mssql_output_inserted(&insert.returning)?;
         }
 
-        self.sql.push_str(" VALUES ");
-        for (row_idx, row) in insert.rows.iter().enumerate() {
-            if row_idx > 0 {
-                self.sql.push_str(", ");
-            }
-            self.sql.push('(');
-            for (col_idx, expr) in row.iter().enumerate() {
-                if col_idx > 0 {
+        if defaults {
+            self.sql.push_str(match self.dialect.dialect() {
+                Dialect::MySql | Dialect::MariaDb => " () VALUES ()",
+                _ => " DEFAULT VALUES",
+            });
+        } else {
+            self.sql.push_str(" VALUES ");
+            for (row_idx, row) in insert.rows.iter().enumerate() {
+                if row_idx > 0 {
                     self.sql.push_str(", ");
                 }
-                self.render_expr(expr)?;
+                self.sql.push('(');
+                for (col_idx, expr) in row.iter().enumerate() {
+                    if col_idx > 0 {
+                        self.sql.push_str(", ");
+                    }
+                    self.render_expr(expr)?;
+                }
+                self.sql.push(')');
             }
-            self.sql.push(')');
         }
 
         if let Some(conflict) = &insert.on_conflict {

@@ -7,6 +7,10 @@
 //! API, not a thread-transfer grant. The [`query`] module provides a typed SQL AST and dialect
 //! renderer with optional raw-SQL overrides.
 //!
+//! The `model` feature adds explicit-executor model traits and write builders without macros.
+//! `model-macros` also enables `#[model]`. Model `.returning()` rejects MSSQL, even though
+//! the lower-level insert/update builders support its `OUTPUT` clause.
+//!
 //! The [`sync`] module provides runtime-neutral synchronous counterparts that reuse the same rows,
 //! limits, options, and errors. The optional `blocking` feature adds `blocking::BlockingPool`,
 //! which drives an asynchronous pool on dedicated worker threads for callers that cannot await.
@@ -606,6 +610,9 @@ impl Dialect {
     }
 
     /// Returns whether the dialect supports `RETURNING` clauses on writes.
+    ///
+    /// Model `Create::returning` uses this capability and rejects MSSQL. The lower-level
+    /// insert/update builders separately support MSSQL `OUTPUT`.
     #[must_use]
     pub const fn supports_returning(self) -> bool {
         matches!(

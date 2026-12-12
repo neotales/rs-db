@@ -1013,12 +1013,19 @@ impl Compiler {
     }
 
     fn compile_rename_table(&mut self, rename: &RenameTable) -> Result<(), DbError> {
-        let from_sql = self.table_sql(&rename.from)?;
-        validate_table_ref(&rename.to)?;
-        if matches!(
+        let same_namespace = matches!(
             self.dialect,
             Dialect::Postgres | Dialect::Mssql | Dialect::Sqlite | Dialect::LibSql | Dialect::D1
-        ) && self.resolved_schema(&rename.from) != self.resolved_schema(&rename.to)
+        );
+        let mut from = rename.from.clone();
+        if same_namespace && from.schema.is_none() {
+            from.schema.clone_from(&rename.source_namespace);
+        }
+        let from_sql = self.table_sql(&from)?;
+        validate_table_ref(&rename.to)?;
+        if same_namespace
+            && rename.to.schema.is_some()
+            && self.resolved_schema(&from) != self.resolved_schema(&rename.to)
         {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
@@ -1032,10 +1039,8 @@ impl Compiler {
                     "alter table {from_sql} rename to {}",
                     self.quote(rename.to.table.as_str())
                 ));
-                let old_pk = self.index_in_schema(
-                    &rename.from,
-                    &format!("{}_pkey", rename.from.table.as_str()),
-                )?;
+                let old_pk =
+                    self.index_in_schema(&from, &format!("{}_pkey", rename.from.table.as_str()))?;
                 let new_pk = self.quote(&format!("{}_pkey", rename.to.table.as_str()));
                 self.sql(format!("alter index if exists {old_pk} rename to {new_pk}"));
             }

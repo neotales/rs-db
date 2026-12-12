@@ -19,6 +19,36 @@ cargo add tokio --features macros,rt-multi-thread
 
 ## What you can do 🔧
 
+**Use typed models with an explicit executor.** `features = ["model"]` enables the
+model traits and builders without procedural macros. `features = ["model-macros"]`
+also enables `#[model]`.
+
+```sh
+cargo add neotales-dbapi --features model-macros
+```
+
+```rust,no_run
+use neotales_dbapi::{Pool, model::{Model, ModelError}};
+
+#[neotales_dbapi::model(table = "users")]
+struct User {
+    #[default]
+    id: i64,
+    name: String,
+}
+
+async fn create_user(pool: &dyn Pool) -> Result<u64, ModelError> {
+    let mut executor = pool;
+    User::create(&mut executor)
+        .set(User::name, "Ada")
+        .execute()
+        .await
+}
+```
+
+Model `.returning()` rejects MSSQL, although the lower-level `Insert` and `Update`
+builders support its `OUTPUT` clause.
+
 **Build and execute dialect-safe CRUD queries.** Call `.from(...)`, `.insert_into(...)`, `.update(...)`, or `.delete_from(...)` directly on any `Pool`, `Session`, or `Transaction`.
 
 ```rust,no_run

@@ -30,7 +30,7 @@ use testcontainers::{
 #[path = "support/keyset_plan.rs"]
 mod keyset_plan;
 
-#[path = "../../dbapi/tests/support/advisory_live.rs"]
+#[path = "support/advisory_live.rs"]
 mod advisory_live;
 
 #[cfg(unix)]

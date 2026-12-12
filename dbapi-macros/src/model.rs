@@ -55,7 +55,22 @@ fn name(ident: &syn::Ident) -> String {
 fn error(node: impl ToTokens, message: &str) -> syn::Error {
     syn::Error::new_spanned(node, message)
 }
+fn validate_field_attributes(field: &syn::Field) -> syn::Result<()> {
+    for attr in &field.attrs {
+        if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
+            return Err(error(
+                attr,
+                "conditional schema fields are not supported on #[model]",
+            ));
+        }
+        if attr.path().is_ident("db") {
+            return Err(error(attr, "do not mix #[db] with #[model]"));
+        }
+    }
+    Ok(())
+}
 fn parse_field(field: &mut syn::Field) -> syn::Result<Field> {
+    validate_field_attributes(field)?;
     let ident = field
         .ident
         .clone()
@@ -83,9 +98,6 @@ fn parse_field(field: &mut syn::Field) -> syn::Result<Field> {
             preserved.push(attr);
             continue;
         };
-        if attr_name == "db" {
-            return Err(error(attr, "do not mix #[db] with #[model]"));
-        }
         if matches!(
             attr_name.as_str(),
             "belongs_to" | "has_one" | "has_many" | "belongs_to_many"
@@ -209,9 +221,9 @@ fn relation_tokens(
             }
             let member = &field.ident;
             let extract = if field.optional {
-                quote!(self_value.#member.clone())
+                quote!(::core::clone::Clone::clone(&self_value.#member))
             } else {
-                quote!(Some(self_value.#member.clone()))
+                quote!(::core::option::Option::Some(::core::clone::Clone::clone(&self_value.#member)))
             };
             quote! {
                 #[doc = "Batch parent relation descriptor."]
@@ -474,19 +486,19 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
     let key_ty = &key.ty;
     let key_ident = &key.ident;
     let key_column = &key.column;
-    let schema = options
-        .schema
-        .as_ref()
-        .map_or_else(|| quote!(None), |schema| quote!(Some(#schema)));
+    let schema = options.schema.as_ref().map_or_else(
+        || quote!(::core::option::Option::None),
+        |schema| quote!(::core::option::Option::Some(#schema)),
+    );
     let timestamp_column = |field_name: &str| {
         managed
             .iter()
             .find(|field| name(&field.ident) == field_name)
             .map_or_else(
-                || quote!(None),
+                || quote!(::core::option::Option::None),
                 |field| {
                     let column = &field.column;
-                    quote!(Some(#column))
+                    quote!(::core::option::Option::Some(#column))
                 },
             )
     };
@@ -506,7 +518,7 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 .map_err(|_| #krate::DbError::new(#krate::ErrorKind::Decode))?;
         } } else { quote! { <#ty as #krate::FromValue>::from_value(value)?; } };
         quote! { #krate::model::Field { column: #column, fillable: #fillable, hidden: #hidden, required: #required,
-            validate: |value| { #validation Ok(()) } } }
+            validate: |value| { #validation ::core::result::Result::Ok(()) } } }
     }).collect::<Vec<_>>();
     let hooks = (!options.hooks).then(|| quote!(impl #krate::model::ModelHooks for #ident {}));
     Ok(quote! {
@@ -519,11 +531,11 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
         impl #krate::model::Model for #ident {
             type Key = #key_ty;
             const TABLE: &'static str = #table;
-            const SCHEMA: Option<&'static str> = #schema;
+            const SCHEMA: ::core::option::Option<&'static str> = #schema;
             const PRIMARY_KEY: &'static str = #key_column;
-            const CREATED_AT: Option<&'static str> = #created;
-            const UPDATED_AT: Option<&'static str> = #updated;
-            const DELETED_AT: Option<&'static str> = #deleted;
+            const CREATED_AT: ::core::option::Option<&'static str> = #created;
+            const UPDATED_AT: ::core::option::Option<&'static str> = #updated;
+            const DELETED_AT: ::core::option::Option<&'static str> = #deleted;
             const FIELDS: &'static [#krate::model::Field] = &[#(#metadata),*];
             fn key(&self) -> &Self::Key { &self.#key_ident }
         }
@@ -540,6 +552,28 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Table-driven parser fixtures, expanded by rustfmt.
     fn invalid_model_shapes_options_conflicts_and_collisions_are_rejected() {
         let cases = [
+            (
+                quote!(),
+                quote!(
+                    struct Conditional {
+                        id: i64,
+                        #[cfg(any())]
+                        absent: String,
+                    }
+                ),
+                "conditional schema fields are not supported on #[model]",
+            ),
+            (
+                quote!(),
+                quote!(
+                    struct Conditional {
+                        id: i64,
+                        #[cfg_attr(all(), allow(dead_code))]
+                        conditional: String,
+                    }
+                ),
+                "conditional schema fields are not supported on #[model]",
+            ),
             (
                 quote!(unknown),
                 quote!(

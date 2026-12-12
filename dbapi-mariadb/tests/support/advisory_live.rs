@@ -1,4 +1,4 @@
-//! Shared MySQL-family live lock ownership contract.
+//! Package-local MySQL-family live lock ownership contract.
 
 use neotales_dbapi::{
     DbError, ErrorKind, Pool, QueryOptions, Session, TxOptions,

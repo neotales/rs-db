@@ -1487,7 +1487,7 @@ async fn discarding_a_session_releases_its_connection_lock() {
     );
 }
 
-#[path = "../../dbapi/tests/support/advisory_live.rs"]
+#[path = "support/advisory_live.rs"]
 mod advisory_live;
 
 #[tokio::test]

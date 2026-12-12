@@ -181,7 +181,8 @@ impl SchemaPlan {
     }
 
     /// Automatically synthesizes a rollback [`SchemaPlan`] by reversing every operation in reverse
-    /// order, returning `None` if any operation is destructive or non-invertible.
+    /// order, returning `None` if any operation is destructive or non-invertible, including
+    /// temporary creates whose drop could otherwise target a permanent namesake.
     #[must_use]
     pub fn to_down_plan(&self) -> Option<Self> {
         let mut reversed = Vec::with_capacity(self.ops.len());

@@ -18,6 +18,120 @@ const WP1_DIALECTS: [Dialect; 8] = [
 ];
 
 #[test]
+fn temporary_creates_have_no_automatic_permanent_table_teardown() {
+    use neotales_dbapi::query::Ident;
+    let create = CreateTable::new("entries", |t| {
+        t.integer("id");
+    })
+    .temporary();
+    assert!(SchemaOp::from(create.clone()).reverse().is_none());
+    let plan = SchemaBuilder::new().op(create).build();
+    assert!(plan.to_down_plan().is_none());
+    for dialect in WP1_DIALECTS {
+        if dialect == Dialect::ClickHouse {
+            continue;
+        }
+        let options =
+            SchemaCompileOptions::default().default_schema(dialect, Ident::new("app").unwrap());
+        let (_, down) = plan
+            .to_migration_scripts_with_options(dialect, &options)
+            .unwrap();
+        assert!(
+            down.is_none(),
+            "{dialect:?}: no DROP may resolve to a permanent namesake"
+        );
+    }
+}
+
+#[test]
+fn bare_rename_destinations_inherit_source_namespace_in_both_directions() {
+    use neotales_dbapi::query::Ident;
+    for dialect in [
+        Dialect::Postgres,
+        Dialect::Sqlite,
+        Dialect::LibSql,
+        Dialect::D1,
+        Dialect::Mssql,
+    ] {
+        for (source, default) in [
+            ("app.before", None),
+            ("before", Some("app")),
+            ("app.before", Some("other")),
+        ] {
+            let mut options = SchemaCompileOptions::default();
+            if let Some(default) = default {
+                options = options.default_schema(dialect, Ident::new(default).unwrap());
+            }
+            let plan = SchemaBuilder::new()
+                .op(RenameTable::new(source, "after"))
+                .build();
+            let (up, down) = plan
+                .to_migration_scripts_with_options(dialect, &options)
+                .unwrap();
+            let down = down.unwrap();
+            let (before, after) = match dialect {
+                Dialect::Mssql => ("[app].[before]", "[app].[after]"),
+                _ => ("\"app\".\"before\"", "\"app\".\"after\""),
+            };
+            assert!(up.contains(before), "{dialect:?}: {up}");
+            assert!(down.contains(after), "{dialect:?}: {down}");
+            assert!(!down.contains("other"), "{dialect:?}: {down}");
+            let conflict = SchemaBuilder::new()
+                .op(RenameTable::new(source, "conflict.after"))
+                .build();
+            assert_eq!(
+                conflict
+                    .to_sql_with_options(dialect, &options)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+        }
+        let sql = RenameTable::new("app.before", "after")
+            .to_sql(dialect)
+            .unwrap();
+        assert!(!sql.is_empty());
+        assert!(
+            RenameTable::new("app.before", "app.after")
+                .to_sql(dialect)
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn full_destination_rename_dialects_keep_cross_namespace_round_trips() {
+    use neotales_dbapi::query::Ident;
+    for dialect in [Dialect::MySql, Dialect::MariaDb, Dialect::ClickHouse] {
+        let options = SchemaCompileOptions::default()
+            .default_schema(dialect, Ident::new("fallback").unwrap());
+        for (source, destination, up, down) in [
+            (
+                "app.before",
+                "after",
+                "rename table `app`.`before` to `fallback`.`after`",
+                "rename table `fallback`.`after` to `app`.`before`",
+            ),
+            (
+                "before",
+                "app.after",
+                "rename table `fallback`.`before` to `app`.`after`",
+                "rename table `app`.`after` to `fallback`.`before`",
+            ),
+        ] {
+            let plan = SchemaBuilder::new()
+                .op(RenameTable::new(source, destination))
+                .build();
+            let (actual_up, actual_down) = plan
+                .to_migration_scripts_with_options(dialect, &options)
+                .unwrap();
+            assert!(actual_up.contains(up), "{actual_up}");
+            assert!(actual_down.unwrap().contains(down));
+        }
+    }
+}
+
+#[test]
 fn wp1_default_qualifiers_cover_views_alters_drops_and_index_owners() {
     use neotales_dbapi::query::Ident;
     for dialect in [

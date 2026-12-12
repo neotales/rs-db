@@ -20,6 +20,7 @@ tracing = "0.1"
 zeroize.workspace = true
 
 [dev-dependencies]
+neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5", features = ["model-macros"] }
 getrandom.workspace = true
 testcontainers = "=0.28.0"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
