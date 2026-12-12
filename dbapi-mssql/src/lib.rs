@@ -375,6 +375,21 @@ impl MssqlManagedConn {
         res
     }
 
+    // execute_async and migration ledger checks require real TDS affected-row counts.
+    // NOCOUNT can be inherited from server login defaults or retained by a pooled session.
+    async fn restore_row_counts(&mut self) -> Result<(), DbError> {
+        self.run_simple("SET NOCOUNT OFF").await?;
+        if self
+            .query_one_i64("SELECT CAST(@@OPTIONS & 512 AS BIGINT)")
+            .await?
+            != 0
+        {
+            self.alive = false;
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        Ok(())
+    }
+
     async fn query_one_i64(&mut self, sql: &str) -> Result<i64, DbError> {
         let res = async {
             let mut stream = self.client.simple_query(sql).await.map_err(map_error)?;
@@ -419,7 +434,8 @@ impl ManagedConnection for MssqlManagedConn {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             self.run_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
-                .await
+                .await?;
+            self.restore_row_counts().await
         })
     }
 }
@@ -629,6 +645,7 @@ impl MssqlSession {
             if options & 2 != 0 {
                 return Err(DbError::new(ErrorKind::Unsupported));
             }
+            conn.restore_row_counts().await?;
             // A pooled session keeps its last isolation level. Reset to SQL Server's default and
             // read it back so a caller cannot inherit another transaction's isolation.
             conn.run_simple("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")

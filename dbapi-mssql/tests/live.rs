@@ -646,6 +646,7 @@ async fn mssql_provider_contract() {
     );
 
     let provider = connect(port, &password).await;
+    Box::pin(nocount_login_default_is_cleared(port, &password)).await;
     Box::pin(omitted_exec_is_rejected(&provider, port, &password)).await;
     Box::pin(cr_terminated_line_comments_are_rejected(
         &provider, port, &password,
@@ -660,6 +661,10 @@ async fn mssql_provider_contract() {
     isolation_is_reset_on_checkout(&provider).await;
     app_lock_is_transaction_owned_and_released(&provider).await;
     multiple_sets_and_cleanup(&provider).await;
+    Box::pin(late_read_error_returns_no_partial_reader(
+        &provider, port, &password,
+    ))
+    .await;
     cancelled_setup_does_not_poison_the_pool(&provider).await;
     transaction_control_and_indirect_are_rejected(&provider).await;
     fetch_bounds_fail_instead_of_truncating(&provider).await;
@@ -715,6 +720,134 @@ async fn query_raw_scalar_i32(
         }
     }
     out
+}
+
+async fn nocount_login_default_is_cleared(port: u16, password: &str) {
+    // This server belongs exclusively to this test; container drop also restores it on panic.
+    let mut admin = Box::pin(connect_raw_tiberius(port, password)).await;
+    run_raw_simple(
+        &mut admin,
+        "EXEC sp_configure 'user options', 512; RECONFIGURE",
+    )
+    .await;
+    let mut login = Box::pin(connect_raw_tiberius(port, password)).await;
+    assert_eq!(
+        query_raw_scalar_i32(&mut login, "SELECT @@OPTIONS & 512").await,
+        Some(512),
+        "the regression requires a real NOCOUNT login default"
+    );
+    drop(login);
+
+    let provider = MssqlPoolProvider::connect(config(port, password).max_connections(1))
+        .await
+        .unwrap();
+    let mut session = provider.acquire_async().await.unwrap();
+    let rows = fetch(
+        session.as_mut(),
+        "SELECT @@OPTIONS & 512 AS nocount, @@SPID AS spid",
+        &[],
+    )
+    .await;
+    assert_eq!(rows[0].get::<i64>("nocount").unwrap(), 0);
+    let spid = rows[0].get::<i64>("spid").unwrap();
+    run(
+        session.as_mut(),
+        "CREATE TABLE dbo.nocount_counts (id INT PRIMARY KEY)",
+    )
+    .await;
+    assert_eq!(
+        session
+            .execute_async(
+                "INSERT INTO dbo.nocount_counts VALUES (1)",
+                QueryOptions::new()
+            )
+            .await
+            .unwrap(),
+        1,
+        "execute must receive the actual TDS affected-row count"
+    );
+    drop(session);
+    let mut session = provider.acquire_async().await.unwrap();
+    let rows = fetch(
+        session.as_mut(),
+        "SELECT @@OPTIONS & 512 AS nocount, @@SPID AS spid",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        rows[0].get::<i64>("spid").unwrap(),
+        spid,
+        "connection must be recycled"
+    );
+    assert_eq!(rows[0].get::<i64>("nocount").unwrap(), 0);
+    assert_eq!(
+        session
+            .execute_async(
+                "UPDATE dbo.nocount_counts SET id = 2 WHERE id = 1",
+                QueryOptions::new()
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    run(session.as_mut(), "DROP TABLE dbo.nocount_counts").await;
+    drop(session);
+    provider.close().await;
+    run_raw_simple(
+        &mut admin,
+        "EXEC sp_configure 'user options', 0; RECONFIGURE",
+    )
+    .await;
+}
+
+async fn late_read_error_returns_no_partial_reader(
+    provider: &MssqlPoolProvider,
+    port: u16,
+    password: &str,
+) {
+    const SQL: &str = "SELECT 1 / CASE WHEN n = 2 THEN 0 ELSE 1 END AS value \
+                      FROM (VALUES (1), (2)) AS fixture(n)";
+    // Prove the fixture really emits a row before the server error, independently of buffering.
+    let mut direct = Box::pin(connect_raw_tiberius(port, password)).await;
+    let mut stream = direct.simple_query(SQL).await.unwrap();
+    let mut rows = 0;
+    loop {
+        match stream.try_next().await {
+            Ok(Some(tiberius::QueryItem::Row(row))) => {
+                assert_eq!(row.get::<i32, _>(0), Some(1));
+                rows += 1;
+            }
+            Ok(Some(tiberius::QueryItem::Metadata(_))) => {}
+            Err(tiberius::error::Error::Server(error)) => {
+                assert_eq!(error.code(), 8134);
+                break;
+            }
+            other => panic!("expected a late divide-by-zero error, got {other:?}"),
+        }
+    }
+    assert_eq!(rows, 1, "fixture must deliver an earlier row");
+    drop(stream);
+    drop(direct);
+
+    let mut session = provider.acquire_async().await.unwrap();
+    let result = session
+        .fetch_async(SQL, QueryOptions::new().limit(limit()))
+        .await;
+    assert_eq!(result.as_ref().err().unwrap().kind(), ErrorKind::Server);
+    drop(result);
+    let result = session
+        .fetch_async("SELECT 1", QueryOptions::new().limit(limit()))
+        .await;
+    assert_eq!(result.as_ref().err().unwrap().kind(), ErrorKind::Connection);
+    drop(result);
+    drop(session);
+    let mut replacement = provider.acquire_async().await.unwrap();
+    assert_eq!(
+        fetch(replacement.as_mut(), "SELECT 1 AS value", &[]).await[0]
+            .get::<i64>("value")
+            .unwrap(),
+        1
+    );
 }
 
 async fn omitted_exec_is_rejected(provider: &MssqlPoolProvider, port: u16, password: &str) {

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::TryStreamExt as _;
 use neotales_dbapi::{ErrorKind, Pool, QueryOptions, Row, RowLimit};
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 use neotales_migration::{Migration, Migrations};
@@ -174,6 +175,11 @@ async fn mssql_migration_contract() {
         .expect("bridge address");
     let port = loopback_proxy(SocketAddr::new(ip, 1433)).await;
     let provider = connect(port, &password).await;
+    // The disposable server is exclusive to this test, including panic cleanup.
+    // Every migration below must write its ledger under a NOCOUNT login default.
+    Box::pin(set_nocount_login_default(port, &password)).await;
+    provider.close().await;
+    let provider = connect(port, &password).await;
 
     multi_go_success_and_lexical_go(&provider).await;
     later_failure_rolls_back_every_batch(&provider).await;
@@ -186,7 +192,49 @@ async fn mssql_migration_contract() {
     barrier_and_unregistered_down_are_preflighted(&provider).await;
     unowned_partial_and_binding_mismatch(&provider).await;
 
-    drop(provider);
+    provider.close().await;
+}
+
+async fn set_nocount_login_default(port: u16, password: &str) {
+    use tokio_util::compat::TokioAsyncWriteCompatExt as _;
+
+    let mut cfg = tiberius::Config::new();
+    cfg.host("127.0.0.1");
+    cfg.port(port);
+    cfg.database("master");
+    cfg.authentication(tiberius::AuthMethod::sql_server("sa", password));
+    cfg.encryption(tiberius::EncryptionLevel::Required);
+    cfg.trust_cert();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut admin = Box::pin(tiberius::Client::connect(cfg.clone(), tcp.compat_write()))
+        .await
+        .unwrap();
+    let mut stream = admin
+        .simple_query("EXEC sp_configure 'user options', 512; RECONFIGURE")
+        .await
+        .unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+    drop(stream);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut login = Box::pin(tiberius::Client::connect(cfg, tcp.compat_write()))
+        .await
+        .unwrap();
+    let mut stream = login.simple_query("SELECT @@OPTIONS & 512").await.unwrap();
+    let mut found = false;
+    while let Some(item) = stream.try_next().await.unwrap() {
+        if let tiberius::QueryItem::Row(row) = item {
+            assert_eq!(row.get::<i32, _>(0), Some(512));
+            found = true;
+        }
+    }
+    assert!(
+        found,
+        "verify the server's NOCOUNT login default before ledger writes"
+    );
 }
 
 async fn multi_go_success_and_lexical_go(provider: &MssqlPoolProvider) {

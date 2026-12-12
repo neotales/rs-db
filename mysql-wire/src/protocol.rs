@@ -677,7 +677,11 @@ impl WireConn {
     /// Runs `sql` using the text protocol (`COM_QUERY`) and returns bounded result sets.
     ///
     /// # Errors
-    /// Returns [`ErrorKind::Overflow`] if `limit` is exceeded, or a sanitized [`DbError`].
+    /// A fail-fast memory-limit abort after dispatch returns
+    /// [`ErrorKind::WriteOutcomeUnknown`] and marks the connection unusable, because terminal
+    /// status was not received. A bounded scalar conversion overflow drained to terminal status
+    /// returns [`ErrorKind::Overflow`] and leaves the connection clean. Other failures return a
+    /// sanitized [`DbError`].
     pub async fn fetch_text(
         &mut self,
         sql: &str,
@@ -737,8 +741,11 @@ impl WireConn {
     /// closes the statement.
     ///
     /// # Errors
-    /// Returns [`ErrorKind::InvalidArgument`] on arity mismatch, [`ErrorKind::Overflow`] if
-    /// `limit` is exceeded, or a sanitized [`DbError`].
+    /// Returns [`ErrorKind::InvalidArgument`] on arity mismatch. A fail-fast memory-limit abort
+    /// after dispatch returns [`ErrorKind::WriteOutcomeUnknown`] and marks the connection unusable,
+    /// because terminal status was not received. A bounded scalar conversion overflow drained to
+    /// terminal status returns [`ErrorKind::Overflow`] and leaves the connection clean. Other
+    /// failures return a sanitized [`DbError`].
     pub async fn fetch_binary(
         &mut self,
         sql: &str,

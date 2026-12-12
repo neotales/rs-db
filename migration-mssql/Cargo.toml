@@ -17,9 +17,12 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 getrandom.workspace = true
 testcontainers = "=0.28.0"
+tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 
 [lints]
 workspace = true
