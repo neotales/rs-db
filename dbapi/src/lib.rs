@@ -27,7 +27,7 @@
 //! let params = [Parameter::new(DbType::I64, neotales_dbapi::Value::I64(7))?];
 //! // SQLite uses `?`; PostgreSQL uses `$1`. The provider does not rewrite SQL.
 //! let mut reader = session.fetch_async("SELECT name FROM users WHERE id = ?",
-//!     QueryOptions::new().bind_all(&params).limit(RowLimit::new(10, 4096)?)).await?;
+//!     QueryOptions::new().bind_all(&params).row_limit(RowLimit::new(10, 4096)?)).await?;
 //! while let Some(row) = reader.next_row_async().await? {
 //!     if let Some(name) = row.read::<Option<String>>("name")? {
 //!         println!("{name}");
@@ -95,6 +95,25 @@ pub mod schema;
 pub mod sync;
 pub mod types;
 pub mod wire;
+
+/// Everyday async query, schema, row and model imports without local/sync collisions.
+pub mod prelude {
+    #[cfg(feature = "model")]
+    pub use crate::model::{Fill, Model, ModelError};
+    pub use crate::query::{
+        Query, Select, all, any, avg, col, func, func_distinct, lit, max, min, not, param, qcol,
+        sum,
+    };
+    pub use crate::schema::{SchemaBuilder, SchemaPlan};
+    pub use crate::{
+        DbError, Dialect, ErrorKind, FromRow, Pool, PoolQueryExt, QueryOptions, Row, RowLimit,
+        Session, SessionQueryExt, ToRow, Transaction, TransactionQueryExt, TxOptions, row,
+    };
+    #[cfg(feature = "macros")]
+    pub use crate::{Table, sql};
+    #[cfg(feature = "model-macros")]
+    pub use neotales_dbapi_macros::model;
+}
 
 pub use query::ToRow;
 pub use types::{DbDate, DbDecimal, DbJson, DbTimestamp, DbTimestampTz, DbUuid};
@@ -957,13 +976,15 @@ pub enum ParameterMode {
     Positional,
     /// Compile portable 1-based indexed placeholders (`$1`, `?1`, `@1`, `@p1`, `@P1`).
     Indexed,
-    /// Compile portable named `@name` placeholders from [`QueryOptions::named_parameters`].
+    /// Compile portable named `@name` / `:name` placeholders from [`QueryOptions::named_parameters`].
     Named,
 }
 
 /// Owned parameters and policy overrides for one pool, session, transaction, or script operation.
 #[derive(Clone, Default)]
 pub struct QueryOptions {
+    // Sticky caller validation: later setters must not erase an earlier error.
+    validation_error: Option<DbError>,
     /// Ordered operation-local parameters. Never inherited from pool defaults.
     pub parameters: Vec<Parameter>,
     /// Named operation-local parameters used when `parameter_mode == ParameterMode::Named`.
@@ -1125,7 +1146,7 @@ impl QueryOptions {
     /// Sets portable anonymous `?` parameter mode and appends `parameters`.
     #[must_use]
     pub fn positional(mut self, parameters: impl IntoIterator<Item = Parameter>) -> Self {
-        self.parameter_mode = ParameterMode::Positional;
+        self.set_parameter_mode(ParameterMode::Positional);
         self.parameters.extend(parameters);
         self
     }
@@ -1133,31 +1154,48 @@ impl QueryOptions {
     /// Sets portable 1-based indexed parameter mode and appends `parameters`.
     #[must_use]
     pub fn indexed(mut self, parameters: impl IntoIterator<Item = Parameter>) -> Self {
-        self.parameter_mode = ParameterMode::Indexed;
+        self.set_parameter_mode(ParameterMode::Indexed);
         self.parameters.extend(parameters);
         self
     }
 
-    /// Sets portable `@name` named parameter mode and inserts `parameters`.
+    /// Sets portable `@name` / `:name` mode and inserts parameters, rejecting duplicate names.
     #[must_use]
     pub fn named<I, K>(mut self, parameters: I) -> Self
     where
         I: IntoIterator<Item = (K, Parameter)>,
         K: Into<String>,
     {
-        self.parameter_mode = ParameterMode::Named;
+        self.set_parameter_mode(ParameterMode::Named);
         for (name, parameter) in parameters {
-            self.named_parameters.insert(name.into(), parameter);
+            self = self.bind_named(name, parameter);
         }
         self
     }
 
-    /// Sets portable `@name` named parameter mode and inserts one named parameter.
+    /// Sets portable named parameter mode and inserts one parameter, rejecting duplicate names.
     #[must_use]
     pub fn bind_named(mut self, name: impl Into<String>, parameter: Parameter) -> Self {
-        self.parameter_mode = ParameterMode::Named;
-        self.named_parameters.insert(name.into(), parameter);
+        self.set_parameter_mode(ParameterMode::Named);
+        if self
+            .named_parameters
+            .insert(name.into(), parameter)
+            .is_some()
+        {
+            self.validation_error = Some(DbError::new(ErrorKind::InvalidArgument));
+        }
         self
+    }
+
+    fn set_parameter_mode(&mut self, mode: ParameterMode) {
+        if self.parameter_mode != ParameterMode::Native && self.parameter_mode != mode {
+            self.validation_error = Some(DbError::new(ErrorKind::InvalidArgument));
+        }
+        self.parameter_mode = mode;
+    }
+
+    fn validate_parameters(&self) -> Result<(), DbError> {
+        self.validation_error.map_or(Ok(()), Err)
     }
 
     /// Resolves SQL placeholders and parameters for `dialect`.
@@ -1173,6 +1211,7 @@ impl QueryOptions {
         sql: &'a str,
         dialect: Dialect,
     ) -> Result<(Cow<'a, str>, Cow<'a, [Parameter]>), DbError> {
+        self.validate_parameters()?;
         match self.parameter_mode {
             ParameterMode::Native => {
                 if !self.named_parameters.is_empty() {
@@ -1226,9 +1265,15 @@ impl QueryOptions {
 
     /// Replaces the pool fetch limit for this operation.
     #[must_use]
-    pub fn limit(mut self, limit: RowLimit) -> Self {
+    pub fn row_limit(mut self, limit: RowLimit) -> Self {
         self.limit = LimitSetting::Set(limit);
         self
+    }
+
+    /// Compatibility alias for [`Self::row_limit`].
+    #[must_use]
+    pub fn limit(self, limit: RowLimit) -> Self {
+        self.row_limit(limit)
     }
 
     /// Sets telemetry inheritance/off/on.
@@ -1298,6 +1343,7 @@ impl QueryOptions {
     /// Returns `Unsupported` for policy facilities unavailable on a bare provider, or
     /// `InvalidArgument` if the timeout cannot be represented in milliseconds.
     pub fn prepare_provider(&mut self, defaults: PoolDefaults) -> Result<RowLimit, DbError> {
+        self.validate_parameters()?;
         if !self.policy_applied {
             reject_unhandled_pool_options(self)?;
         }
@@ -1314,6 +1360,7 @@ impl QueryOptions {
     /// # Errors
     /// Returns `InvalidArgument` when a per-operation fetch limit was supplied.
     pub fn validate_execute(&self) -> Result<(), DbError> {
+        self.validate_parameters()?;
         if matches!(self.limit, LimitSetting::Set(_)) {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
@@ -1335,6 +1382,7 @@ impl QueryOptions {
     /// # Errors
     /// Returns `InvalidArgument` if parameters or a fetch limit were supplied.
     pub fn validate_script(&self) -> Result<(), DbError> {
+        self.validate_parameters()?;
         if !self.parameters.is_empty()
             || !self.named_parameters.is_empty()
             || self.parameter_mode != ParameterMode::Native
@@ -1362,6 +1410,7 @@ fn resolve_provider_timeout(
     options: &mut QueryOptions,
     default: Option<Duration>,
 ) -> Result<(), DbError> {
+    options.validate_parameters()?;
     let timeout = match options.timeout {
         TimeoutSetting::Inherit => default,
         TimeoutSetting::Disabled => None,
@@ -1384,6 +1433,7 @@ fn resolve_provider_timeout(
 // A bare pool has no observer or retry runtime. Reject requests requiring those
 // facilities rather than silently dropping them at the provider boundary.
 fn reject_unhandled_pool_options(options: &QueryOptions) -> Result<(), DbError> {
+    options.validate_parameters()?;
     if options.telemetry == QuerySetting::On
         || options.sql_capture == QuerySetting::On
         || options.sql_hook.is_some()
@@ -1431,7 +1481,7 @@ impl RowLimit {
         max_columns: 16_384,
     };
 
-    /// Single-row cardinality-probe limit: 2 rows, 1 MiB, 1 result set, 16,384 columns per row.
+    /// Cardinality probe: allows 2 rows to detect duplicates, 1 MiB, 1 set, 16,384 columns per row.
     pub const ONE: Self = Self {
         rows: 2,
         bytes: 1_048_576,
@@ -2104,19 +2154,19 @@ pub trait ColumnIndex {
 
 impl ColumnIndex for usize {
     fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
-        row.get_ordinal(*self)
+        row.read_at(*self)
     }
 }
 
 impl ColumnIndex for &str {
     fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
-        row.get(self)
+        row.read(self)
     }
 }
 
 impl ColumnIndex for str {
     fn read_cell<T: FromValue>(&self, row: &Row) -> Result<T, DbError> {
-        row.get(self)
+        row.read(self)
     }
 }
 
@@ -2144,7 +2194,7 @@ macro_rules! impl_from_row_tuple {
     ($(($idx:tt, $ty:ident)),+ $(,)?) => {
         impl<$($ty: FromValue),+> FromRow for ($($ty,)+) {
             fn from_row(row: &Row) -> Result<Self, DbError> {
-                Ok(($(row.get_ordinal::<$ty>($idx)?,)+))
+                Ok(($(row.read_at::<$ty>($idx)?,)+))
             }
         }
     };
@@ -2267,38 +2317,33 @@ impl Row {
         T::from_rows(rows)
     }
 
-    /// Returns a cell by zero-based ordinal, distinguishing missing columns and null values.
+    /// Compatibility alias for [`Self::read_at`].
     ///
     /// # Errors
     /// Returns `Missing`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn get_ordinal<T: FromValue>(&self, ordinal: usize) -> Result<T, DbError> {
-        let value = self
-            .values
-            .get(ordinal)
-            .ok_or_else(|| DbError::new(ErrorKind::Missing))?;
-        T::from_value(value)
+        self.read_at(ordinal)
     }
-    /// Returns a cell by exact name; missing and duplicate names are decode errors.
+    /// Compatibility alias for [`Self::read`].
     ///
     /// # Errors
     /// Returns `Missing`, `Ambiguous`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn get<T: FromValue>(&self, name: &str) -> Result<T, DbError> {
-        T::from_value(self.value_ref(name)?)
+        self.read(name)
     }
-    /// Reads a cell by exact name with the same exact typing rules as [`Row::get`].
+    /// Reads a cell by exact name; missing and duplicate names are decode errors.
     ///
     /// # Errors
     /// Returns `Missing`, `Ambiguous`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn read<T: FromValue>(&self, name: &str) -> Result<T, DbError> {
-        self.get(name)
+        T::from_value(self.value_ref(name)?)
     }
-    /// Reads a cell by zero-based ordinal with the same exact typing rules as
-    /// [`Row::get_ordinal`].
+    /// Reads a cell by zero-based ordinal with exact typing and no implicit coercions.
     ///
     /// # Errors
     /// Returns `Missing`, `Null`, `WrongType`, or `Overflow` as appropriate.
     pub fn read_at<T: FromValue>(&self, ordinal: usize) -> Result<T, DbError> {
-        self.get_ordinal(ordinal)
+        T::from_value(self.value_ref_at(ordinal)?)
     }
     /// Returns a cloned cell by zero-based ordinal, without typed conversion.
     ///
@@ -3268,6 +3313,14 @@ impl Default for QueryRunnerConfig {
 }
 
 impl QueryRunnerConfig {
+    pub(crate) fn build_first(
+        self,
+        dialect: Option<Dialect>,
+        query: &dyn query::Query,
+    ) -> Result<(String, QueryOptions), DbError> {
+        self.build_parts(dialect, |d| query.render_first_with(query::dialect_for(d)))
+    }
+
     fn build_parts(
         self,
         dialect: Option<Dialect>,
@@ -3320,9 +3373,15 @@ macro_rules! runner_config_methods {
 
         /// Overrides the fetch row/byte/set/column limit for this query execution.
         #[must_use]
-        pub fn limit(mut self, limit: RowLimit) -> Self {
+        pub fn row_limit(mut self, limit: RowLimit) -> Self {
             self.config.limit = Some(limit);
             self
+        }
+
+        /// Compatibility alias for [`Self::row_limit`].
+        #[must_use]
+        pub fn limit(self, limit: RowLimit) -> Self {
+            self.row_limit(limit)
         }
 
         /// Marks this query explicitly safe to replay if the pool retry policy permits retries.
@@ -3387,7 +3446,7 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
         self.pool.execute_async(&sql, options).await
     }
 
-    /// Renders and fetches all bounded rows (inheriting [`Pool::defaults`] when `.limit(...)` is unset).
+    /// Renders and fetches all bounded rows (inheriting [`Pool::defaults`] when `.row_limit(...)` is unset).
     ///
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
@@ -3396,12 +3455,12 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
         self.pool.fetch_all_async(&sql, options).await
     }
 
-    /// Renders and fetches at most the first row (inheriting [`Pool::defaults`] when `.limit(...)` is unset).
+    /// Renders and fetches at most the first row (inheriting [`Pool::defaults`] when `.row_limit(...)` is unset).
     ///
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        let (sql, options) = self.config.build_first(self.pool.dialect(), self.query)?;
         self.pool.fetch_first_async(&sql, options).await
     }
 
@@ -3471,6 +3530,14 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
 
 /// Extension trait adding fluent query runners and builders to concrete [`Pool`] implementations.
 pub trait PoolQueryExt: Pool + Sized {
+    /// Starts trusted indexed SQL (`?1`, `?2`, ...). Never concatenate user input into SQL.
+    fn sql(
+        &self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, '_, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Pool(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this pool for any [`query::Query`].
     fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
         PoolQueryRunner::new(self, query)
@@ -3521,6 +3588,14 @@ pub trait PoolQueryExt: Pool + Sized {
 impl<P: Pool> PoolQueryExt for P {}
 
 impl dyn Pool + '_ {
+    /// Starts trusted indexed SQL; bind user values separately.
+    pub fn sql(
+        &self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, '_, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Pool(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this trait-object pool.
     pub fn query<'a, 'q>(&'a self, query: &'q dyn query::Query) -> PoolQueryRunner<'a, 'q> {
         PoolQueryRunner::new(self, query)
@@ -3622,7 +3697,9 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        let (sql, options) = self
+            .config
+            .build_first(self.session.dialect(), self.query)?;
         self.session.fetch_first_async(&sql, options).await
     }
 
@@ -3698,6 +3775,14 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
 
 /// Extension trait adding fluent query runners and builders to concrete [`Session`] implementations.
 pub trait SessionQueryExt: Session + Sized {
+    /// Starts trusted indexed SQL; bind user values separately.
+    fn sql(
+        &mut self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, '_, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Session(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this session for any [`query::Query`].
     fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
         SessionQueryRunner::new(self, query)
@@ -3751,6 +3836,14 @@ pub trait SessionQueryExt: Session + Sized {
 impl<S: Session> SessionQueryExt for S {}
 
 impl dyn Session + '_ {
+    /// Starts trusted indexed SQL; bind user values separately.
+    pub fn sql(
+        &mut self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, '_, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Session(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this trait-object session.
     pub fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> SessionQueryRunner<'a, 'q> {
         SessionQueryRunner::new(self, query)
@@ -3854,7 +3947,7 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        let (sql, options) = self.config.build_first(self.tx.dialect(), self.query)?;
         self.tx.fetch_first_async(&sql, options).await
     }
 
@@ -3925,6 +4018,14 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
 /// Extension trait adding fluent query runners and builders to concrete [`Transaction`]
 /// implementations.
 pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'session {
+    /// Starts trusted indexed SQL; bind user values separately.
+    fn sql(
+        &mut self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, 'session, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Tx(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this transaction for any [`query::Query`].
     fn query<'a, 'q>(&'a mut self, query: &'q dyn query::Query) -> TxQueryRunner<'a, 'q, 'session> {
         TxQueryRunner::new(self, query)
@@ -3982,6 +4083,14 @@ pub trait TransactionQueryExt<'session>: Transaction<'session> + Sized + 'sessio
 impl<'session, T: Transaction<'session> + 'session> TransactionQueryExt<'session> for T {}
 
 impl<'session> dyn Transaction<'session> + 'session {
+    /// Starts trusted indexed SQL; bind user values separately.
+    pub fn sql(
+        &mut self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, 'session, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Tx(self), statement)
+    }
+
     /// Starts a fluent query execution runner against this trait-object transaction.
     pub fn query<'a, 'q>(
         &'a mut self,
@@ -4196,6 +4305,27 @@ pub trait Executor: Send {
             let (sql, options) = query.render(dialect)?.into_sql_and_options();
             self.fetch_one_async(&sql, options.limit(limit)).await
         })
+    }
+}
+
+impl dyn Executor + '_ {
+    /// Executes a borrowed AST using the existing four executor operations.
+    pub fn query<'a, 'q>(
+        &'a mut self,
+        query: &'q dyn query::Query,
+    ) -> query::fluent::BoundQueryRunner<'a, 'a, query::fluent::BorrowedQuery<'q>> {
+        query::fluent::BoundQueryRunner::new(
+            query::fluent::QueryTarget::Executor(self),
+            query::fluent::BorrowedQuery(query),
+        )
+    }
+
+    /// Starts trusted indexed SQL (`?1`, `?2`, ...); never concatenate user input.
+    pub fn sql(
+        &mut self,
+        statement: impl Into<String>,
+    ) -> query::fluent::BoundQueryRunner<'_, '_, query::fluent::IndexedSql> {
+        query::fluent::BoundQueryRunner::sql(query::fluent::QueryTarget::Executor(self), statement)
     }
 }
 

@@ -43,6 +43,7 @@ pub(crate) enum QueryTarget<'a, 'session> {
     Pool(&'a dyn Pool),
     Session(&'a mut dyn Session),
     Tx(&'a mut (dyn Transaction<'session> + 'session)),
+    Executor(&'a mut dyn crate::Executor),
 }
 
 impl QueryTarget<'_, '_> {
@@ -51,6 +52,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.dialect(),
             Self::Session(session) => session.dialect(),
             Self::Tx(tx) => tx.dialect(),
+            Self::Executor(db) => db.dialect(),
         }
     }
 
@@ -60,6 +62,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.execute_async(sql, options).await,
             Self::Session(session) => session.execute_async(sql, options).await,
             Self::Tx(tx) => tx.execute_async(sql, options).await,
+            Self::Executor(db) => db.execute_async(sql, options).await,
         }
     }
 
@@ -68,6 +71,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.fetch_all_async(sql, options).await,
             Self::Session(session) => session.fetch_all_async(sql, options).await,
             Self::Tx(tx) => tx.fetch_all_async(sql, options).await,
+            Self::Executor(db) => db.fetch_all_async(sql, options).await,
         }
     }
 
@@ -88,6 +92,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.fetch_all_async(sql, options).await,
             Self::Session(session) => session.fetch_all_async(sql, options).await,
             Self::Tx(tx) => tx.fetch_all_async(sql, options).await,
+            Self::Executor(db) => db.fetch_all_async(sql, options).await,
         }
     }
 
@@ -96,6 +101,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.fetch_first_async(sql, options).await,
             Self::Session(session) => session.fetch_first_async(sql, options).await,
             Self::Tx(tx) => tx.fetch_first_async(sql, options).await,
+            Self::Executor(db) => db.fetch_first_async(sql, options).await,
         }
     }
 
@@ -104,6 +110,7 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.fetch_one_async(sql, options).await,
             Self::Session(session) => session.fetch_one_async(sql, options).await,
             Self::Tx(tx) => tx.fetch_one_async(sql, options).await,
+            Self::Executor(db) => db.fetch_one_async(sql, options).await,
         }
     }
 
@@ -112,6 +119,11 @@ impl QueryTarget<'_, '_> {
             Self::Pool(pool) => pool.fetch_scalar_async(sql, options).await,
             Self::Session(session) => session.fetch_scalar_async(sql, options).await,
             Self::Tx(tx) => tx.fetch_scalar_async(sql, options).await,
+            Self::Executor(db) => db
+                .fetch_one_async(sql, options)
+                .await?
+                .value_ref_at(0)
+                .cloned(),
         }
     }
 }
@@ -158,6 +170,34 @@ macro_rules! fluent_config_methods {
 
 macro_rules! fluent_where_methods {
     () => {
+        /// Conjoins a nonempty OR group without widening earlier constraints.
+        pub fn where_any(mut self, predicates: impl IntoExprList) -> Self {
+            self.query = self.query.where_any(predicates);
+            self
+        }
+
+        /// Conjoins an inclusive range.
+        pub fn where_between(
+            mut self,
+            column: impl IntoColumnExpr,
+            low: impl IntoExpr,
+            high: impl IntoExpr,
+        ) -> Self {
+            self.query = self.query.where_between(column, low, high);
+            self
+        }
+
+        /// Conjoins an excluded inclusive range.
+        pub fn where_not_between(
+            mut self,
+            column: impl IntoColumnExpr,
+            low: impl IntoExpr,
+            high: impl IntoExpr,
+        ) -> Self {
+            self.query = self.query.where_not_between(column, low, high);
+            self
+        }
+
         /// Adds a `WHERE` predicate (conjoining multiple calls with flat `AND`).
         pub fn where_expr(mut self, predicate: impl IntoExpr) -> Self {
             self.query = self.query.where_expr(predicate);
@@ -302,7 +342,9 @@ macro_rules! fluent_fetch_terminals {
         /// # Errors
         /// Returns rendering, unsupported-dialect, overflow, or provider errors.
         pub async fn first(self) -> Result<Option<Row>, DbError> {
-            let (sql, options) = self.config.build(self.target.dialect(), &self.query)?;
+            let (sql, options) = self
+                .config
+                .build_first(self.target.dialect(), &self.query)?;
             self.target.first(&sql, options).await
         }
 
@@ -362,9 +404,114 @@ macro_rules! fluent_execute_terminal {
         /// Returns rendering, unsupported-dialect, validation, or provider errors.
         pub async fn execute(self) -> Result<u64, DbError> {
             let (sql, options) = self.config.build(self.target.dialect(), &self.query)?;
+            options.validate_execute()?;
             self.target.execute(&sql, options).await
         }
     };
+}
+
+/// A trusted indexed SQL statement. Values are bound separately in 1-based index order.
+/// Debug output never includes SQL or parameter values.
+#[derive(Clone)]
+pub struct IndexedSql {
+    statement: String,
+    parameters: Vec<Parameter>,
+    error: Option<DbError>,
+}
+
+impl fmt::Debug for IndexedSql {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexedSql")
+            .field("parameter_count", &self.parameters.len())
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Query for IndexedSql {
+    fn render_with(&self, dialect: &dyn super::SqlDialect) -> Result<BuiltQuery, DbError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let (sql, parameters) = crate::bind::compile(
+            &self.statement,
+            &crate::bind::Params::Indexed(&self.parameters),
+            dialect.dialect(),
+        )?
+        .into_parts();
+        Ok(BuiltQuery::new(dialect.dialect(), sql, parameters))
+    }
+}
+
+/// Borrowed AST used by the inherent executor runner.
+pub struct BorrowedQuery<'q>(pub(crate) &'q dyn Query);
+
+impl fmt::Debug for BorrowedQuery<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BorrowedQuery").finish_non_exhaustive()
+    }
+}
+
+impl Query for BorrowedQuery<'_> {
+    fn render_with(&self, dialect: &dyn super::SqlDialect) -> Result<BuiltQuery, DbError> {
+        self.0.render_with(dialect)
+    }
+    fn render_first_with(&self, dialect: &dyn super::SqlDialect) -> Result<BuiltQuery, DbError> {
+        self.0.render_first_with(dialect)
+    }
+}
+
+/// Bound runner that preserves the target's policy boundary (never acquires a pool lease).
+#[must_use = "a runner does nothing until a terminal method is awaited"]
+pub struct BoundQueryRunner<'a, 'session, Q: Query> {
+    target: QueryTarget<'a, 'session>,
+    query: Q,
+    config: QueryRunnerConfig,
+}
+
+impl<Q: Query> fmt::Debug for BoundQueryRunner<'_, '_, Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundQueryRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'session, Q: Query> BoundQueryRunner<'a, 'session, Q> {
+    pub(crate) fn new(target: QueryTarget<'a, 'session>, query: Q) -> Self {
+        Self {
+            target,
+            query,
+            config: QueryRunnerConfig::default(),
+        }
+    }
+    crate::runner_config_methods!();
+    fluent_fetch_terminals!();
+    fluent_execute_terminal!();
+}
+
+impl<'a, 'session> BoundQueryRunner<'a, 'session, IndexedSql> {
+    pub(crate) fn sql(target: QueryTarget<'a, 'session>, statement: impl Into<String>) -> Self {
+        Self::new(
+            target,
+            IndexedSql {
+                statement: statement.into(),
+                parameters: Vec::new(),
+                error: None,
+            },
+        )
+    }
+
+    /// Appends the next indexed parameter. Conversion failures stick until render/dispatch.
+    pub fn bind(mut self, value: impl super::IntoSqlParam) -> Self {
+        match value.into_sql_param() {
+            Ok(parameter) => self.query.parameters.push(parameter),
+            Err(error) => {
+                self.query.error.get_or_insert(error);
+            }
+        }
+        self
+    }
 }
 
 /// Fluent `SELECT` builder bound to a [`Pool`], [`Session`], or [`Transaction`].

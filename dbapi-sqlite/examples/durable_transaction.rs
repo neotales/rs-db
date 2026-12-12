@@ -38,7 +38,7 @@ async fn main() -> Result<(), DbError> {
     let row = session
         .fetch_one_async(
             "SELECT count(*) AS n FROM audit",
-            QueryOptions::new().limit(RowLimit::new(1, 64)?),
+            QueryOptions::new().row_limit(RowLimit::new(1, 64)?),
         )
         .await?;
     let count: i64 = row.read("n")?;

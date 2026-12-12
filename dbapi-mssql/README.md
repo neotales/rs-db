@@ -41,7 +41,7 @@ async fn fetch_names() -> Result<Vec<String>, DbError> {
     let rows = provider
         .fetch_all_async(
             "SELECT name FROM users",
-            QueryOptions::new().limit(RowLimit::new(10, 4096)?),
+            QueryOptions::new().row_limit(RowLimit::new(10, 4096)?),
         )
         .await?;
     rows.into_iter().map(|r| r.read::<String>("name")).collect()
@@ -71,18 +71,17 @@ async fn setup_schema(pool: &MssqlPoolProvider) -> Result<bool, DbError> {
 }
 ```
 
-**Run transactions and trusted scripts explicitly.** `execute_async` permits only `INSERT ... VALUES` and restricted `UPDATE`; use `execute_trusted_script_async` for other batches.
+**Run transactions and trusted scripts explicitly.** `execute_async` permits
+`INSERT ... VALUES`, restricted `UPDATE`, restricted single-row `MERGE`, and
+simple DDL. Use `execute_trusted_script_async` for other supported batches.
 
 ```rust,no_run
-use neotales_dbapi::{DbError, Pool, QueryOptions, TxOptions, with_transaction};
+use neotales_dbapi::prelude::*;
 use neotales_dbapi_mssql::MssqlPoolProvider;
 
 async fn apply_batch(pool: &MssqlPoolProvider) -> Result<(), DbError> {
-    let mut session = pool.acquire_async().await?;
-    with_transaction(&mut *session, TxOptions::default(), |tx| {
-        Box::pin(async move {
-            tx.execute_trusted_script_async("DELETE FROM archived_events", QueryOptions::new()).await
-        })
+    pool.transaction(TxOptions::default(), async |tx| {
+        tx.execute_trusted_script_async("DELETE FROM archived_events", QueryOptions::new()).await
     })
     .await
 }

@@ -98,6 +98,7 @@ pub mod prelude {
         SchemaCompileOptions, SchemaOp, SchemaPlan, TruncateTable, check,
     };
     pub use crate::query::{Expr, TableRef, prelude::col};
+    pub use crate::{PoolQueryExt, SessionQueryExt, TransactionQueryExt};
 }
 
 /// Ordered collection of schema operations that renders deterministically per [`Dialect`] and can
@@ -814,6 +815,7 @@ where
             }
             QueryTarget::Session(session) => run_without_fk_on_session(session, work).await,
             QueryTarget::Tx(_) => Err(DbError::new(ErrorKind::InvalidArgument)),
+            QueryTarget::Executor(_) => Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
 
@@ -1045,6 +1047,7 @@ where
                     execute_ops_on_session(session, dialect, &self.ops).await
                 }
                 QueryTarget::Tx(tx) => execute_ops_on_tx(tx, dialect, &self.ops).await,
+                QueryTarget::Executor(_) => Err(DbError::new(ErrorKind::Unsupported)),
             }
         })
     }

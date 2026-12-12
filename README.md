@@ -19,15 +19,19 @@ Swap `neotales-dbapi-sqlite` for `neotales-dbapi-postgres`, `neotales-dbapi-mysq
 
 ## What you can do 🔧
 
-**Write typed SQL queries across all 8 dialects.** Query methods execute directly against any `Pool`, `Session`, or `Transaction` with `RowLimit` bounds and zero raw SQL concatenation.
+**Render typed SQL for all 8 dialects.** Execution depends on the provider and SQL shape. D1 is a wasm binding with explicit uncertain-write methods, not uniform DBAPI execution.
 
 ```rust,no_run
-use neotales_dbapi::query::prelude::*;
-use neotales_dbapi::DbError;
+use neotales_dbapi::prelude::*;
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
 async fn run() -> Result<(), DbError> {
     let pool = SqlitePoolProvider::connect(SqliteConfig::new("app.sqlite")).await?;
+
+    pool.schema().create_if_not_exists("users", |t| {
+        t.string("email");
+        t.boolean("active");
+    }).await?;
 
     let created = pool
         .insert_into("users")

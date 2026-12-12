@@ -172,6 +172,9 @@ impl BuiltQuery {
 
     /// Executes this query through `session`.
     pub fn execute_async<'a>(&'a self, session: &'a mut dyn Session) -> DbFuture<'a, u64> {
+        if session.dialect() != Some(self.dialect) {
+            return Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) });
+        }
         session.execute_async(&self.sql, self.to_query_options())
     }
 
@@ -181,7 +184,10 @@ impl BuiltQuery {
         session: &'a mut dyn Session,
         limit: RowLimit,
     ) -> DbFuture<'a, Vec<Row>> {
-        session.fetch_all_async(&self.sql, self.to_query_options().limit(limit))
+        if session.dialect() != Some(self.dialect) {
+            return Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) });
+        }
+        session.fetch_all_async(&self.sql, self.to_query_options().row_limit(limit))
     }
 
     /// Fetches the single expected row of this query through `session` bounded by `limit`.
@@ -190,7 +196,10 @@ impl BuiltQuery {
         session: &'a mut dyn Session,
         limit: RowLimit,
     ) -> DbFuture<'a, Row> {
-        session.fetch_one_async(&self.sql, self.to_query_options().limit(limit))
+        if session.dialect() != Some(self.dialect) {
+            return Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) });
+        }
+        session.fetch_one_async(&self.sql, self.to_query_options().row_limit(limit))
     }
 
     /// Fetches at most the first row of this query through `session` bounded by `limit`.
@@ -199,7 +208,10 @@ impl BuiltQuery {
         session: &'a mut dyn Session,
         limit: RowLimit,
     ) -> DbFuture<'a, Option<Row>> {
-        session.fetch_first_async(&self.sql, self.to_query_options().limit(limit))
+        if session.dialect() != Some(self.dialect) {
+            return Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) });
+        }
+        session.fetch_first_async(&self.sql, self.to_query_options().row_limit(limit))
     }
 }
 
@@ -220,6 +232,14 @@ pub trait Query: Send + Sync {
     /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] on validation or
     /// capability failure.
     fn render_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError>;
+
+    /// Renders a first-row read. Only simple SELECTs clamp SQL LIMIT; other shapes drain unchanged.
+    ///
+    /// # Errors
+    /// Returns validation or unsupported-clause errors without dispatching.
+    fn render_first_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
+        self.render_with(dialect)
+    }
 
     /// Renders an existence probe for this query (defaulting to [`Self::render_with`]).
     ///
@@ -286,6 +306,24 @@ fn is_simple_projection_item(expr: &Expr) -> bool {
 }
 
 impl Query for Select {
+    fn render_first_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
+        if !self.overrides.is_empty() || self.lock.is_some() || !self.set_ops.is_empty() {
+            return self.render_with(dialect);
+        }
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        // Keep projections, predicates and ordering intact so their validation is not skipped.
+        let mut ctx = RenderCtx::new(dialect);
+        ctx.render_select_with_options(
+            self,
+            false,
+            false,
+            Some(self.limit.map_or(1, |n| n.min(1))),
+        )?;
+        Ok(ctx.finish())
+    }
+
     fn render_with(&self, dialect: &dyn SqlDialect) -> Result<BuiltQuery, DbError> {
         if let Some(err) = self.error {
             return Err(err);

@@ -26,7 +26,7 @@ pub enum Params<'a> {
     Positional(&'a [Parameter]),
     /// Parameters bound to 1-based indexed placeholders (`$1`, `?1`, `@1`, `@p1`, `@P1`).
     Indexed(&'a [Parameter]),
-    /// Parameters bound to `@name` placeholders by exact case-sensitive name.
+    /// Parameters bound to `@name` or `:name` placeholders by exact case-sensitive name.
     Named(&'a BTreeMap<String, Parameter>),
 }
 
@@ -346,6 +346,14 @@ impl Compiler<'_> {
                         self.out.push_str("::");
                         self.has_code = true;
                         index += 2;
+                    } else if matches!(self.params, Params::Named(_))
+                        && self
+                            .bytes
+                            .get(index + 1)
+                            .is_some_and(|byte| is_ident_start(*byte))
+                    {
+                        // Named mode accepts :name with the same token rules as @name.
+                        index = self.handle_at(index)?;
                     } else {
                         return Err(invalid());
                     }

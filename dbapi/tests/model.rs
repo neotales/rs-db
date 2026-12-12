@@ -435,7 +435,7 @@ fn reads_scopes_keyed_writes_and_soft_delete_constraints() {
         Err(ModelError::NotFound { .. })
     ));
     exec.rows = vec![row(1)];
-    assert_eq!(run(Record::query(&mut exec).get()).unwrap().len(), 1);
+    assert_eq!(run(Record::query(&mut exec).all()).unwrap().len(), 1);
     assert_eq!(
         run(Record::query(&mut exec).first()).unwrap().unwrap().id,
         1
@@ -468,7 +468,7 @@ fn reads_scopes_keyed_writes_and_soft_delete_constraints() {
     assert!(!exec.sql.last().unwrap().contains("IS NULL"));
     exec.unknown = true;
     assert!(
-        matches!(run(Record::query(&mut exec).get()), Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported)
+        matches!(run(Record::query(&mut exec).all()), Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported)
     );
 }
 struct Factory(i64);
@@ -508,13 +508,13 @@ fn factory_and_visible_attributes_and_redacted_errors() {
 #[test]
 fn non_soft_models_reject_deleted_scopes_and_only_absence_is_not_found() {
     let mut exec = Counting::default();
-    assert!(matches!(run(Plain::query(&mut exec).only_trashed().get()),
+    assert!(matches!(run(Plain::query(&mut exec).only_trashed().all()),
         Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported));
     assert!(matches!(run(Plain::query(&mut exec).restore(1)),
         Err(ModelError::Db(error)) if error.kind() == ErrorKind::Unsupported));
     assert!(exec.sql.is_empty());
     assert!(
-        run(Plain::query(&mut exec).with_trashed().get())
+        run(Plain::query(&mut exec).with_trashed().all())
             .unwrap()
             .is_empty()
     );

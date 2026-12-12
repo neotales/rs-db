@@ -56,7 +56,7 @@ async fn main() -> Result<(), DbError> {
             "SELECT name, active FROM users WHERE id = ?",
             QueryOptions::new()
                 .bind_all(&lookup)
-                .limit(RowLimit::new(1, 256)?),
+                .row_limit(RowLimit::new(1, 256)?),
         )
         .await?;
 

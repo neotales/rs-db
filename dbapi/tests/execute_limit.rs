@@ -18,7 +18,7 @@ use neotales_dbapi::{
 struct Spy(Arc<AtomicUsize>);
 
 fn options() -> QueryOptions {
-    QueryOptions::new().limit(RowLimit::new(1, 64).unwrap())
+    QueryOptions::new().row_limit(RowLimit::new(1, 64).unwrap())
 }
 
 fn run<T>(future: impl Future<Output = Result<T, DbError>>) -> Result<T, DbError> {

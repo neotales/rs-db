@@ -63,6 +63,44 @@ pub use fluent::{
 pub use render::{BuiltQuery, Query};
 pub use typed::{ColumnValue, IntoSqlParam, SqlQuery, SqlSegment, TextColumn, TypedCol};
 
+pub use prelude::{all, any, col, func, func_distinct, qcol};
+/// Negates a predicate.
+pub fn not(expr: impl IntoExpr) -> Expr {
+    !expr.into_expr()
+}
+/// Binds a value expression (never interpolates SQL text).
+pub fn param(value: impl IntoQueryValue) -> Expr {
+    Expr::val(value)
+}
+/// Creates a bound literal value expression, not raw SQL.
+pub fn lit(value: impl IntoQueryValue) -> Expr {
+    Expr::val(value)
+}
+/// SQL SUM aggregate.
+pub fn sum(expr: impl IntoExpr) -> Expr {
+    func("SUM", vec![expr.into_expr()])
+}
+/// SQL AVG aggregate.
+pub fn avg(expr: impl IntoExpr) -> Expr {
+    func("AVG", vec![expr.into_expr()])
+}
+/// SQL MIN aggregate.
+pub fn min(expr: impl IntoExpr) -> Expr {
+    func("MIN", vec![expr.into_expr()])
+}
+/// SQL MAX aggregate.
+pub fn max(expr: impl IntoExpr) -> Expr {
+    func("MAX", vec![expr.into_expr()])
+}
+/// Counts non-null expression values.
+pub fn count_expr(expr: impl IntoExpr) -> Expr {
+    func("COUNT", vec![expr.into_expr()])
+}
+/// Counts distinct non-null expression values.
+pub fn count_distinct(expr: impl IntoExpr) -> Expr {
+    func_distinct("COUNT", vec![expr.into_expr()])
+}
+
 /// Compile-time validated [`Ident`] constructor from a `'static` string literal.
 #[macro_export]
 macro_rules! ident {
@@ -181,7 +219,8 @@ pub mod prelude {
         BinOp, BuiltQuery, CastType, ColumnValue, ConflictAction, Delete, DeleteBuilder, Expr,
         FunctionName, Ident, Insert, InsertBuilder, InsertConflictBuilder, IntoColumnExpr,
         IntoQueryValue, IntoSqlParam, LockMode, NamedRow, OrderBy, Query, Select, SelectBuilder,
-        SqlQuery, SqlSegment, TableRef, TextColumn, TypedCol, Update, UpdateBuilder,
+        SqlQuery, SqlSegment, TableRef, TextColumn, TypedCol, Update, UpdateBuilder, avg,
+        count_distinct, count_expr, lit, max, min, not, param, sum,
     };
     #[cfg(feature = "macros")]
     pub use crate::{FromRow, Table, sql};

@@ -5,6 +5,154 @@ use neotales_dbapi::{
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
+async fn readable_pool() -> SqlitePoolProvider {
+    use neotales_dbapi::prelude::*;
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    pool.schema()
+        .create("users", |t| {
+            t.id();
+            t.string("name");
+            t.big_integer("tenant");
+            t.big_integer("amount");
+        })
+        .await
+        .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn readable_queries_preserve_tenant_and_cardinality_contracts() {
+    use neotales_dbapi::prelude::*;
+    let pool = readable_pool().await;
+    for (name, tenant, amount) in [("Ada", 1_i64, 20_i64), ("Grace", 1, 40), ("Ada", 2, 60)] {
+        pool.sql("INSERT INTO users (name, tenant, amount) VALUES (?1, ?2, ?3)")
+            .bind(name)
+            .bind(tenant)
+            .bind(amount)
+            .execute()
+            .await
+            .unwrap();
+    }
+    let cap = RowLimit::new(10, 4096).unwrap();
+    let users: Vec<(String,)> = pool
+        .from("users")
+        .select("name")
+        .where_eq("tenant", 1)
+        .where_any([col("name").eq("Ada"), col("name").eq("Grace")])
+        .where_between("amount", 10, 50)
+        .order_asc("amount")
+        .row_limit(cap)
+        .all_as()
+        .await
+        .unwrap();
+    assert_eq!(users, vec![("Ada".into(),), ("Grace".into(),)]);
+    let total: i64 = pool
+        .from("users")
+        .where_eq("tenant", 1)
+        .select_expr(sum(col("amount")))
+        .scalar_as()
+        .await
+        .unwrap();
+    assert_eq!(total, 60);
+    let query = Select::from_table("users")
+        .select("name")
+        .where_eq("tenant", 1)
+        .order_asc("amount");
+    assert_eq!(
+        pool.query(&query).first_as::<(String,)>().await.unwrap(),
+        Some(("Ada".into(),))
+    );
+    assert_eq!(
+        pool.query(&query)
+            .one_as::<(String,)>()
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TooManyRows
+    );
+    assert!(
+        pool.query(&query.clone().limit(0))
+            .first()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        pool.query(&query.clone().offset(1))
+            .first_as::<(String,)>()
+            .await
+            .unwrap(),
+        Some(("Grace".into(),))
+    );
+    assert_eq!(
+        pool.query(&query)
+            .row_limit(RowLimit::new(1, 4096).unwrap())
+            .one()
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Overflow
+    );
+    assert_eq!(
+        pool.update("users")
+            .set("amount", 99)
+            .where_eq("tenant", 1)
+            .where_any([col("name").eq("Ada"), col("name").eq("Grace")])
+            .where_between("amount", 10, 50)
+            .execute()
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        pool.delete_from("users")
+            .where_eq("tenant", 1)
+            .where_any([col("name").eq("Ada"), col("name").eq("Grace")])
+            .where_not_between("amount", 0, 50)
+            .execute()
+            .await
+            .unwrap(),
+        2
+    );
+    let remaining: i64 = pool
+        .sql("SELECT tenant FROM users")
+        .scalar_as()
+        .await
+        .unwrap();
+    assert_eq!(remaining, 2);
+}
+
+#[tokio::test]
+async fn indexed_sql_in_transaction_and_savepoint() {
+    use neotales_dbapi::prelude::*;
+    let pool = readable_pool().await;
+    let cap = RowLimit::new(10, 4096).unwrap();
+    pool.transaction(TxOptions::default(), async |tx| {
+        tx.sql("INSERT INTO users (name, tenant, amount) VALUES (?1, ?2, ?3)")
+            .bind("transaction")
+            .bind(3_i64)
+            .bind(1_i64)
+            .execute()
+            .await?;
+        tx.with_savepoint("read", async |step| {
+            let row = step
+                .sql("SELECT name FROM users WHERE tenant = ?1")
+                .bind(3_i64)
+                .row_limit(cap)
+                .one()
+                .await?;
+            assert_eq!(row.read::<String>("name")?, "transaction");
+            assert_eq!(row.read_at::<String>(0)?, "transaction");
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .unwrap();
+}
+
 #[neotales_dbapi::model(table = "defaults_only")]
 struct DefaultsOnly {
     #[default]
@@ -37,7 +185,7 @@ async fn model_create_using_only_database_defaults() {
     );
     assert_eq!(
         DefaultsOnly::query(&mut executor)
-            .get()
+            .all()
             .await
             .unwrap()
             .len(),
@@ -125,7 +273,7 @@ async fn sqlite_models_timestamps_returning_soft_deletes_and_relations() {
     );
     let users = User::query(&mut exec)
         .order_by(User::id)
-        .get()
+        .all()
         .await
         .unwrap();
     assert_eq!(users.len(), 2);
@@ -236,7 +384,7 @@ async fn sqlite_models_timestamps_returning_soft_deletes_and_relations() {
     assert!(
         Post::query(&mut exec)
             .with_trashed()
-            .get()
+            .all()
             .await
             .unwrap()
             .is_empty()
@@ -254,18 +402,18 @@ async fn sqlite_models_timestamps_returning_soft_deletes_and_relations() {
         .delete(user.id)
         .await
         .unwrap();
-    assert_eq!(User::query(&mut exec).get().await.unwrap().len(), 1);
+    assert_eq!(User::query(&mut exec).all().await.unwrap().len(), 1);
     assert_eq!(
         User::query(&mut exec)
             .only_trashed()
-            .get()
+            .all()
             .await
             .unwrap()
             .len(),
         1
     );
     User::query(&mut exec).restore(user.id).await.unwrap();
-    assert_eq!(User::query(&mut exec).get().await.unwrap().len(), 2);
+    assert_eq!(User::query(&mut exec).all().await.unwrap().len(), 2);
     assert!(
         User::query(&mut exec)
             .first()

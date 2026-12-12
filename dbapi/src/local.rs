@@ -821,7 +821,7 @@ impl<'a, 'q> PoolQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.pool.dialect(), self.query)?;
+        let (sql, options) = self.config.build_first(self.pool.dialect(), self.query)?;
         self.pool.fetch_first_async(&sql, options).await
     }
 
@@ -955,7 +955,9 @@ impl<'a, 'q> SessionQueryRunner<'a, 'q> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.session.dialect(), self.query)?;
+        let (sql, options) = self
+            .config
+            .build_first(self.session.dialect(), self.query)?;
         self.session.fetch_first_async(&sql, options).await
     }
 
@@ -1088,7 +1090,7 @@ impl<'a, 'q, 'session> TxQueryRunner<'a, 'q, 'session> {
     /// # Errors
     /// Returns rendering, unsupported-dialect, overflow, or provider errors.
     pub async fn first(self) -> Result<Option<Row>, DbError> {
-        let (sql, options) = self.config.build(self.tx.dialect(), self.query)?;
+        let (sql, options) = self.config.build_first(self.tx.dialect(), self.query)?;
         self.tx.fetch_first_async(&sql, options).await
     }
 

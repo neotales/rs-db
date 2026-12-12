@@ -46,11 +46,11 @@ use worker::Env;
 async fn record_events(env: &Env, body: &str) -> Result<Vec<u64>, DbError> {
     let pool = D1Pool::from_env(env, "DB")?;
     let params = [Parameter::new(DbType::Text, Value::Text(body.to_owned()))?];
-    pool.execute_uncertain_async("INSERT INTO events (body) VALUES (?)", &params).await?;
+    pool.execute_uncertain_async("INSERT INTO events (kind) VALUES (?)", &params).await?;
 
     let batch = vec![
-        D1BatchStatement::new("INSERT INTO events (body) VALUES (?)", vec![params[0].clone()])?,
-        D1BatchStatement::new("INSERT INTO events (body) VALUES (?)", vec![params[0].clone()])?,
+        D1BatchStatement::new("INSERT INTO events (kind) VALUES (?)", vec![params[0].clone()])?,
+        D1BatchStatement::new("INSERT INTO events (kind) VALUES (?)", vec![params[0].clone()])?,
     ];
     pool.batch_uncertain_async(batch).await
 }

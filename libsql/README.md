@@ -35,7 +35,7 @@ async fn query() -> Result<(), neotales_dbapi::DbError> {
     let rows = provider
         .fetch_all_async(
             "SELECT 1 AS answer",
-            QueryOptions::new().limit(RowLimit::new(1, 64)?),
+            QueryOptions::new().row_limit(RowLimit::new(1, 64)?),
         )
         .await?;
     assert_eq!(rows.len(), 1);

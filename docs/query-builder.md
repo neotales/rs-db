@@ -201,37 +201,41 @@ let rows: Vec<(String, Option<String>)> = pool
 
 ### 6. Transactions
 
-Direct fluent builders work identically on `&mut dyn Transaction` inside `with_transaction`:
+Prefer async closure transactions. One lease covers the entire callback, including
+`tx.with_savepoint` for an inner rollback boundary:
 
 ```rust
-use neotales_dbapi::{TxOptions, with_transaction};
-use neotales_dbapi::query::prelude::*;
+use neotales_dbapi::prelude::*;
 
-let mut session = pool.acquire_async().await?;
-let profile_exists = with_transaction(session.as_mut(), TxOptions::default(), |tx| {
-    Box::pin(async move {
-        let user_id: i64 = tx
-            .insert_into("users")
-            .set("name", "Ada")
-            .set("active", true)
-            .returning("id")
-            .scalar_as()
-            .await?;
+let profile_exists = pool.transaction(TxOptions::default(), async |tx| {
+    let user_id: i64 = tx
+        .insert_into("users")
+        .set("name", "Ada")
+        .set("active", true)
+        .returning("id")
+        .scalar_as()
+        .await?;
 
-        tx.insert_into("profiles")
+    tx.with_savepoint("profile", async |step| {
+        step.insert_into("profiles")
             .set("user_id", user_id)
             .set("bio", "Computing pioneer")
             .execute()
-            .await?;
-
-        tx.from("profiles")
-            .where_eq("user_id", user_id)
-            .exists()
             .await
-    })
+    }).await?;
+
+    tx.from("profiles")
+        .where_eq("user_id", user_id)
+        .exists()
+        .await
 })
 .await?;
 ```
+
+Propagating a savepoint error also rolls back outer work. Continue only after
+successful savepoint cleanup. The boxed `with_transaction(session, options,
+|tx| Box::pin(async move { ... }))` form remains available for explicit
+`DbFuture + Send` callback contracts.
 
 ### 7. Decoding Into Your Own Struct (`FromRow`)
 
@@ -335,7 +339,59 @@ Dense, machine-scannable specification for code generation and review.
   - On direct builders (`SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, `DeleteBuilder`):
     `.timeout(Duration)`, `.no_timeout()`, `.row_limit(RowLimit)`, `.replay_safe()`,
     `.telemetry(QuerySetting)`, `.sql_capture(QuerySetting)`.
-  - On `*QueryRunner` (`pool.query(&q)`): same, except `.limit(RowLimit)` sets the DBAPI fetch cap.
+  - On `*QueryRunner` (`pool.query(&q)`) and `pool.sql(...)`: the same `.row_limit(RowLimit)`
+    configures the DBAPI fetch budget. `.limit(RowLimit)` remains a warning-free compatibility
+    alias on AST runners and `QueryOptions`; prefer `.row_limit` in new code.
+
+### Indexed SQL and grouped predicates
+
+```rust
+use neotales_dbapi::prelude::*;
+
+let user: (i64, String) = pool.sql("SELECT id, name FROM users WHERE id = ?1")
+    .bind(id)
+    .row_limit(RowLimit::new(10, 65_536)?)
+    .one_as()
+    .await?;
+
+let total: i64 = pool.from("orders")
+    .where_eq("tenant_id", tenant_id)
+    .where_any([col("status").eq("paid"), col("status").eq("shipped")])
+    .where_between("amount", 10, 100)
+    .select_expr(sum(col("amount")))
+    .scalar_as()
+    .await?;
+```
+
+`.sql` accepts trusted statement text, never concatenated user input. `.bind`
+appends values in 1-based indexed order. Conversion, arity and SQL validation
+errors fail before dispatch; parameter compilation happens once per terminal.
+The same configuration and terminals work on pools, sessions, transactions and
+`&mut dyn Executor`. Pool calls preserve policy/retry wrappers without an extra lease.
+
+Low-level `QueryOptions::named` / `bind_named` accept `@name` and `:name`.
+Supply each name once; repeated SQL references reuse that value. Duplicate
+supplied names and switches between positional, indexed and named modes are
+sticky `InvalidArgument` errors before dispatch. Native mode remains the
+explicit provider-specific escape.
+
+`where_any` conjoins a nonempty OR group with earlier predicates, including tenant
+constraints on updates and deletes. Empty groups fail closed. `where_between`
+and `where_not_between` conjoin inclusive ranges. `sum`, `avg`, `min`, `max`,
+`count_expr` and `count_distinct` build expressions, not separate query terminals.
+
+`first` / `first_as` clamp simple SELECT SQL to `min(existing_limit, 1)`, preserving
+LIMIT 0, ordering and offsets, including MSSQL TOP/OFFSET. Raw SQL, overrides,
+locks, compound queries and RETURNING statements drain unchanged. `one` /
+`one_as` never clamp to one: a second row must produce `TooManyRows`.
+All reads retain bounded draining and late provider errors.
+
+### MSSQL renderers and execution
+
+`render_mssql_merge` supports a restricted single row of parameters, not arbitrary
+multi-row upserts. `render_mssql_output_inserted` covers INSERT and UPDATE, not
+DELETE. Model `.returning()` still rejects MSSQL. Rendering support does not
+promise a provider accepts every SQL shape.
 
 ### Dialect Compatibility & Fail-Closed Matrix
 
@@ -343,9 +399,9 @@ Dense, machine-scannable specification for code generation and review.
 | --- | --- | --- | --- | --- | --- |
 | Placeholders | `$1, $2` | `?` | `?` | `@P1, @P2` | `{p1:Type}` |
 | Identifier quotes | `"id"` | `"id"` | `` `id` `` | `[id]` | `` `id` `` |
-| `RETURNING` (`INSERT`/`DELETE`) | Yes | Yes | `Unsupported` (MySQL) / Yes (MariaDB) | `Unsupported` | `Unsupported` |
-| `RETURNING` (`UPDATE`) | Yes | Yes | `Unsupported` | `Unsupported` | `Unsupported` |
-| `upsert` / `ON CONFLICT` | Yes | Yes | `Unsupported` (use `on_duplicate_key_update*`) | `Unsupported` | `Unsupported` |
+| `RETURNING` (`INSERT`/`DELETE`) | Yes | Yes | `Unsupported` (MySQL) / Yes (MariaDB) | INSERT via OUTPUT INSERTED; DELETE unsupported | `Unsupported` |
+| `RETURNING` (`UPDATE`) | Yes | Yes | `Unsupported` | OUTPUT INSERTED | `Unsupported` |
+| `upsert` / `ON CONFLICT` | Yes | Yes | `Unsupported` (use `on_duplicate_key_update*`) | Restricted single-row MERGE | `Unsupported` |
 | `ILIKE` | Native `ILIKE` | `LOWER(..) LIKE LOWER(..)` | `LOWER(..) LIKE LOWER(..)` | `LOWER(..) LIKE LOWER(..)` | Native `ILIKE` |
 | `OFFSET` without `LIMIT` | Yes | `LIMIT -1 OFFSET n` | `Unsupported` | Needs `ORDER BY` | Yes |
 | `OFFSET` without `ORDER BY` | Yes | Yes | Needs `LIMIT` | `Unsupported` | Yes |

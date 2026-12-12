@@ -28,7 +28,7 @@ cargo add neotales-dbapi --features model-macros
 ```
 
 ```rust,no_run
-use neotales_dbapi::{Pool, model::{Model, ModelError}};
+use neotales_dbapi::prelude::*;
 
 #[neotales_dbapi::model(table = "users")]
 struct User {
@@ -49,11 +49,28 @@ async fn create_user(pool: &dyn Pool) -> Result<u64, ModelError> {
 Model `.returning()` rejects MSSQL, although the lower-level `Insert` and `Update`
 builders support its `OUTPUT` clause.
 
+Read models with `User::query(&mut executor).all().await?`; `.all()` is bounded,
+`.first()` is optional, and `.one()` on query runners rejects duplicates.
+
+**Bind indexed SQL without macros.** SQL text must be trusted. Bind user values;
+never concatenate them into the statement.
+
+```rust,no_run
+use neotales_dbapi::prelude::*;
+
+async fn user(pool: &dyn Pool, id: i64) -> Result<(i64, String), DbError> {
+    pool.sql("SELECT id, name FROM users WHERE id = ?1")
+        .bind(id)
+        .row_limit(RowLimit::new(10, 65_536)?)
+        .one_as()
+        .await
+}
+```
+
 **Build and execute dialect-safe CRUD queries.** Call `.from(...)`, `.insert_into(...)`, `.update(...)`, or `.delete_from(...)` directly on any `Pool`, `Session`, or `Transaction`.
 
 ```rust,no_run
-use neotales_dbapi::query::prelude::*;
-use neotales_dbapi::{DbError, Pool};
+use neotales_dbapi::prelude::*;
 
 async fn query_users(pool: &dyn Pool) -> Result<Vec<(i64, String)>, DbError> {
     pool.insert_into("users")
@@ -63,7 +80,8 @@ async fn query_users(pool: &dyn Pool) -> Result<Vec<(i64, String)>, DbError> {
 
     pool.from("users")
         .select(["id", "email"])
-        .where_eq("active", true)
+        .where_any([col("active").eq(true), col("email").eq("ada@example.org")])
+        .where_between("id", 1, 1000)
         .order_asc("id")
         .limit(50)
         .all_as::<(i64, String)>()
@@ -71,7 +89,12 @@ async fn query_users(pool: &dyn Pool) -> Result<Vec<(i64, String)>, DbError> {
 }
 ```
 
-**Define and introspect schemas across 8 dialects.** Call `.schema()` on `Send` or `!Send` (`local::Pool`) targets, or compile driver-free scripts with `SchemaBuilder`.
+Aggregate with `.select_expr(sum(col("amount"))).scalar_as::<i64>().await?`;
+`avg`, `min`, and `max` build aggregate expressions too.
+
+**Compile schemas for 8 dialects.** Call `.schema()` on supported live targets,
+or compile driver-free scripts with `SchemaBuilder`. D1 supports offline plans,
+not live DBAPI schema execution or introspection.
 
 ```rust,no_run
 use neotales_dbapi::schema::prelude::*;
@@ -107,22 +130,19 @@ async fn migrate_and_inspect(pool: &dyn Pool) -> Result<String, DbError> {
 }
 ```
 
-**Run atomic transactions.** `with_transaction` acquires a session, begins a transaction, commits on `Ok`, and rolls back on `Err`. Unconfirmed commits return `ErrorKind::CommitOutcomeUnknown` instead of claiming rollback.
+**Run atomic transactions.** `pool.transaction` acquires one session, commits on
+`Ok`, and rolls back on `Err`. Unconfirmed commits return
+`ErrorKind::CommitOutcomeUnknown` instead of claiming rollback.
 
 ```rust,no_run
-use neotales_dbapi::query::prelude::*;
-use neotales_dbapi::{DbError, Pool, QueryOptions, TxOptions, with_transaction};
+use neotales_dbapi::prelude::*;
 
 async fn transfer(pool: &dyn Pool) -> Result<u64, DbError> {
-    let mut session = pool.acquire_async().await?;
-    with_transaction(&mut *session, TxOptions::default(), |tx| {
-        Box::pin(async move {
-            tx.execute_async(
-                "UPDATE accounts SET balance = balance - 10 WHERE id = $1",
-                QueryOptions::new().bind_i64(1),
-            )
+    pool.transaction(TxOptions::default(), async |tx| {
+        tx.sql("UPDATE accounts SET balance = balance - 10 WHERE id = ?1")
+            .bind(1_i64)
+            .execute()
             .await
-        })
     })
     .await
 }
@@ -139,7 +159,7 @@ async fn read_pages(session: &mut dyn Session) -> Result<Vec<Page>, DbError> {
     let reader = session
         .fetch_async(
             "SELECT name FROM users ORDER BY name",
-            QueryOptions::new().limit(RowLimit::new(100, 65_536)?),
+            QueryOptions::new().row_limit(RowLimit::new(100, 65_536)?),
         )
         .await?;
     PageStream::new(reader, PageSize::try_from(25)?)

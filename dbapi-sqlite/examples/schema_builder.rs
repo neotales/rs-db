@@ -104,7 +104,7 @@ async fn main() -> Result<(), DbError> {
     let row = pool
         .fetch_one_async(
             "SELECT id, headline, votes FROM post_summaries",
-            QueryOptions::new().limit(RowLimit::new(1, 1024)?),
+            QueryOptions::new().row_limit(RowLimit::new(1, 1024)?),
         )
         .await?;
     println!(

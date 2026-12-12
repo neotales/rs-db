@@ -2,8 +2,12 @@
 
 `neotales-dbapi` provides a dialect-aware, fail-closed DDL & schema builder modeled on Laravel's
 Schema/Blueprint API, alongside live schema introspection, transactional SQLite table rebuilds, and
-driver-free `SchemaPlan` / `neotales-migration` integration across all 8 supported dialects:
+driver-free `SchemaPlan` rendering across all 8 dialects:
 `Postgres`, `MySql`, `MariaDb`, `Sqlite`, `LibSql`, `D1`, `Mssql`, and `ClickHouse`.
+
+Seven migration backends execute migrations; there is no D1 migration backend.
+D1 supports offline compilation and explicit uncertain writes, not live DBAPI
+table rebuilds, foreign-key control or schema introspection.
 
 Import everything with:
 
@@ -105,7 +109,7 @@ Inside `Blueprint` closures:
 
 ## Part 3 — SQLite Automatic Table Rebuilds
 
-Because SQLite / libSQL / D1 cannot execute `ALTER COLUMN`, `ADD PRIMARY KEY`, `DROP CONSTRAINT`,
+Because SQLite / libSQL cannot execute `ALTER COLUMN`, `ADD PRIMARY KEY`, `DROP CONSTRAINT`,
 or dropping a column covered by an index/foreign key/check in place, `pool.schema().alter(...)`
 automatically plans and runs a transactional rebuild inside `sqlite.rs`:
 
@@ -115,6 +119,27 @@ automatically plans and runs a transactional rebuild inside `sqlite.rs`:
 4. Drops covering secondary/unique indexes cleanly when a column is dropped with `drop_column`.
 
 *Note:* Static `alter.to_sql(Dialect::Sqlite)` fails closed with `ErrorKind::Unsupported` for alterations requiring live `sqlite_master` inspection; execute those via `.schema().alter(...)` or `SchemaPlan::execute_on_*`.
+
+### Index prefixes, partial fallbacks and checks
+
+`IndexColumn::new("email").prefix(191)` requests a MySQL/MariaDB index prefix.
+Other dialects reject unsupported prefixes rather than silently dropping them.
+The default `PartialIndexFallback::Error` rejects unsupported partial indexes.
+Explicit `PartialIndexFallback::DropPredicateNonUnique` allows MySQL/MariaDB to
+emit a full non-unique lookup index, preserving its name, ordering and prefixes.
+It does not enforce the original partial uniqueness; enforce that in the write
+transaction.
+
+`schema::check` constructs dialect-aware checks with `byte_len`,
+`nullable_byte_len`, `hex`, `zero_bytes` and `pattern`. Choose `check::Storage`
+and `check::Length` explicitly. MSSQL text lengths count UTF-16 units.
+
+`SchemaCompileOptions::default_schema(dialect, ident)` adds a default qualifier;
+explicit qualifiers win. `mssql_restrict_as_no_action()` opts into MSSQL foreign
+key RESTRICT mapping. Pass options to `SchemaPlan::to_sql_with_options` or
+`to_script_with_options`, or compile migrations with the same options.
+The live builder uses default options: do not preview qualified SQL then execute
+an unqualified live plan.
 
 ---
 
@@ -177,11 +202,11 @@ let pg_migrations = suite.compile(Dialect::PostgreSql)?;
 | Feature | Postgres | MySQL | MariaDB | SQLite / LibSQL / D1 | MSSQL | ClickHouse |
 | --- | --- | --- | --- | --- | --- | --- |
 | `CreateTable` / `DropTable` / `DropTableIfExists` | Full | Full | Full | Full | Full (`object_id` guard for `IF NOT EXISTS`) | Full (`MergeTree` default) |
-| `AlterTable` (add/drop/rename/modify column) | Full | Full | Full | In-place add/rename + live rebuild | Add/drop/change column (live `sp_rename` blocked by provider gate) | Add/modify/drop/rename column |
+| `AlterTable` (add/drop/rename/modify column) | Full | Full | Full | In-place add/rename + live rebuild (not D1) | Add/drop/change column (live `sp_rename` blocked by provider gate) | Add/modify/drop/rename column |
 | `RenameTable` / `RenameIndex` | Full | Full | Full | Full (`RenameIndex` live) | Compiles `sp_rename` statically; rejected live by `dbapi-mssql` `check_no_indirect` | `RenameTable` supported |
 | `CreateIndex` (B-tree / Unique / Partial / Include) | Full + `CONCURRENTLY` | Index / Unique / FullText / Spatial | Index / Unique / FullText / Spatial / Vector | Index / Unique / Partial | Index / Unique / Include / Filtered / Spatial | `Unsupported` |
 | `CreateView` / `MaterializedView` | View + Materialized View | View (`OR REPLACE`) | View (`OR REPLACE`) | View (no `OR REPLACE`) | View (`CREATE OR ALTER`) | View + Materialized View |
-| `without_foreign_key_constraints` | Deferred constraints | `foreign_key_checks=0` | `foreign_key_checks=0` | Transactional `PRAGMA foreign_keys=OFF` (SQLite/D1) or `PRAGMA defer_foreign_keys=ON` (LibSQL) + `PRAGMA foreign_key_check` | `Unsupported` | `Unsupported` |
+| `without_foreign_key_constraints` | Deferred constraints | `foreign_key_checks=0` | `foreign_key_checks=0` | Transactional `PRAGMA foreign_keys=OFF` (SQLite) or `PRAGMA defer_foreign_keys=ON` (LibSQL) + `PRAGMA foreign_key_check`; D1 unsupported | `Unsupported` | `Unsupported` |
 | Introspection (`tables`, `columns`, `indexes`, `fks`, `views`) | Full + `types()` | Full | Full | Full | Full | `tables`, `columns`, `views` |
 
 ### Provider-Specific Behavior & Local (`!Send`) Support

@@ -44,10 +44,10 @@ async fn query(root_der: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let row = session
         .fetch_one_async(
             "SELECT 42::bigint AS answer",
-            QueryOptions::new().limit(RowLimit::new(1, 14)?),
+            QueryOptions::new().row_limit(RowLimit::new(1, 14)?),
         )
         .await?;
-    assert_eq!(row.get::<i64>("answer")?, 42);
+    assert_eq!(row.read::<i64>("answer")?, 42);
     Ok(())
 }
 ```

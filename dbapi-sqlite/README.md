@@ -96,8 +96,8 @@ async fn async_tx(pool: &SqlitePoolProvider) -> Result<u64, DbError> {
 fn sync_read() -> Result<i64, DbError> {
     let pool = SqlitePoolProvider::connect_sync(SqliteConfig::new("app.sqlite"))?;
     let mut session = pool.acquire_sync_sqlite()?;
-    let row = session.fetch_one("SELECT 1 AS answer", QueryOptions::new().limit(RowLimit::new(1, 64)?))?;
-    row.get::<i64>("answer")
+    let row = session.fetch_one("SELECT 1 AS answer", QueryOptions::new().row_limit(RowLimit::new(1, 64)?))?;
+    row.read::<i64>("answer")
 }
 ```
 

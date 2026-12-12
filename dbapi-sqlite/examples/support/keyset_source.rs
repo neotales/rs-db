@@ -227,7 +227,7 @@ impl PageSource for KeysetSource {
             parameters.push(i64_param(after.1)?);
             parameters.push(i64_param(usize_i64(lookahead)?)?);
 
-            let options = QueryOptions::new().bind_all(&parameters).limit(limit);
+            let options = QueryOptions::new().bind_all(&parameters).row_limit(limit);
             let reader = self.session.fetch_async(&self.sql, options).await?;
             let mut rows = read_single_set(reader).await?;
 

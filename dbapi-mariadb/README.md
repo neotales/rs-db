@@ -36,7 +36,7 @@ async fn fetch_names() -> Result<Vec<String>, DbError> {
     let rows = provider
         .fetch_all_async(
             "SELECT name FROM users WHERE id = ?",
-            QueryOptions::new().bind_all(&params).limit(RowLimit::new(10, 4096)?),
+            QueryOptions::new().bind_all(&params).row_limit(RowLimit::new(10, 4096)?),
         )
         .await?;
     rows.into_iter().map(|r| r.read::<String>("name")).collect()

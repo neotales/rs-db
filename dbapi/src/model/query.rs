@@ -105,7 +105,7 @@ impl<'a, M: Model> ModelQuery<'a, M> {
     ///
     /// # Errors
     /// Returns render, provider, bound or decoding failures.
-    pub async fn get(self) -> Result<Vec<M>, ModelError> {
+    pub async fn all(self) -> Result<Vec<M>, ModelError> {
         let query = self.select(None, false)?;
         Ok(M::from_rows(
             &self

@@ -329,6 +329,9 @@ struct ScriptedSession {
     late: Option<ErrorKind>,
 }
 impl Session for ScriptedSession {
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        Some(neotales_dbapi::Dialect::Sqlite)
+    }
     fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
         Box::pin(async { Ok(0) })
     }
@@ -354,6 +357,36 @@ impl Session for ScriptedSession {
 
 fn scripted_session(rows: usize, late: Option<ErrorKind>) -> ScriptedSession {
     ScriptedSession { rows, late }
+}
+
+#[test]
+fn first_runners_keep_late_errors_and_one_detects_duplicates() {
+    use neotales_dbapi::prelude::*;
+    let query = Select::from_table("items").select("value");
+    let mut session = scripted_session(1, Some(ErrorKind::Busy));
+    assert_eq!(
+        block_on(session.query(&query).first()).unwrap_err().kind(),
+        ErrorKind::Busy
+    );
+    let mut session = scripted_session(1, Some(ErrorKind::Busy));
+    assert_eq!(
+        block_on(session.from("items").select("value").first_as::<(i64,)>())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Busy
+    );
+    let mut session = scripted_session(1, Some(ErrorKind::Busy));
+    assert_eq!(
+        block_on(session.sql("SELECT value FROM items").first())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Busy
+    );
+    let mut session = scripted_session(2, None);
+    assert_eq!(
+        block_on(session.query(&query).one()).unwrap_err().kind(),
+        ErrorKind::TooManyRows
+    );
 }
 
 #[test]

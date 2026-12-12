@@ -40,7 +40,7 @@ run does not establish hosted behavior.
 
 Install dependencies separately, with network access, using `npm ci --ignore-scripts
 --no-audit --no-fund` in this directory. The lock pins Miniflare and its transitive packages.
-Then, on Linux with unprivileged user/network namespaces, `ip`, Rust 1.98.1 including the
+Then, on Linux with unprivileged user/network namespaces, `ip`, Rust 1.100.0 including the
 wasm32-unknown-unknown target, and wasm-bindgen-cli 0.2.130:
 
 ```sh

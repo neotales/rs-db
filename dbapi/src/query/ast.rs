@@ -2132,6 +2132,40 @@ impl fmt::Debug for Select {
 
 macro_rules! impl_where_shortcuts {
     () => {
+        /// Conjoins a nonempty OR group with existing constraints.
+        #[must_use]
+        pub fn where_any(mut self, predicates: impl IntoExprList) -> Self {
+            let predicates = predicates.into_expr_list();
+            if predicates.is_empty() {
+                self.error
+                    .get_or_insert(DbError::new(crate::ErrorKind::InvalidArgument));
+                return self;
+            }
+            self.where_expr(Expr::Or(predicates))
+        }
+
+        /// Conjoins an inclusive range with existing constraints.
+        #[must_use]
+        pub fn where_between(
+            self,
+            column: impl IntoColumnExpr,
+            low: impl IntoExpr,
+            high: impl IntoExpr,
+        ) -> Self {
+            self.where_expr(column.into_column_expr().between(low, high))
+        }
+
+        /// Conjoins an excluded inclusive range with existing constraints.
+        #[must_use]
+        pub fn where_not_between(
+            self,
+            column: impl IntoColumnExpr,
+            low: impl IntoExpr,
+            high: impl IntoExpr,
+        ) -> Self {
+            self.where_expr(column.into_column_expr().not_between(low, high))
+        }
+
         /// Adds `column = value` to the `WHERE` clause (conjoined with `AND`).
         #[must_use]
         pub fn where_eq(self, column: impl IntoColumnExpr, value: impl IntoExpr) -> Self {
