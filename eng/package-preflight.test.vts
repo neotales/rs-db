@@ -1,8 +1,30 @@
 import assert from "vael:assert";
 import { run, test } from "vael:test";
-import { readTextFileSync } from "vael:fs";
-import { classify, validatePublishOrder, workspaceMetadata } from "./lib/package-preflight.vts";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { classify, PACKAGES, validatePublishOrder, workspaceMetadata } from "./lib/package-preflight.vts";
 import { parseToml } from "./lib/toml.vts";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+// The workflow deliberately uses a literal shell array. Reject syntax changes rather than
+// silently extracting only a subset of a new publish command.
+function releasePackages(workflow: string): string[] {
+  const arrays = [...workflow.matchAll(/^\s*packages=\(\s*\n([\s\S]*?)^\s*\)/gm)];
+  assert.strictEquals(arrays.length, 1, "expected one release packages array");
+  const names = arrays[0]![1]!.trim().split(/\s+/);
+  assert.ok(names.every((name) => /^neotales-[a-z0-9-]+$/.test(name)));
+  return names;
+}
+
+function assertReleaseParity(workflow: string): void {
+  const packages = releasePackages(workflow);
+  assert.strictEquals(packages.length, PACKAGES.length);
+  for (let index = 0; index < PACKAGES.length; index++) {
+    assert.strictEquals(packages[index], PACKAGES[index], `publish package at index ${index}`);
+  }
+}
 
 const VERSIONS: Record<string, string> = {
   "neotales-dbapi": "0.0.0-alpha.0",
@@ -172,8 +194,21 @@ test("publish DAG: target-specific renamed and inherited dev versions", () => {
 });
 test("publish DAG: actual workspace release list", () => {
   validatePublishOrder(
-    workspaceMetadata("."), undefined, readTextFileSync, parseToml(readTextFileSync("Cargo.toml")),
+    workspaceMetadata(ROOT), PACKAGES, (file) => readFileSync(file, "utf8"),
+    parseToml(readFileSync(join(ROOT, "Cargo.toml"), "utf8")),
   );
+});
+
+test("release workflow: exact publish list parity", () => {
+  assertReleaseParity(readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8"));
+});
+test("release workflow: mismatched order, membership and missing array fail", () => {
+  const workflow = (names: readonly string[]) => `packages=(\n${names.join("\n")}\n)\n`;
+  assertReleaseParity(workflow(PACKAGES));
+  assert.throws(() => assertReleaseParity(workflow([...PACKAGES].reverse())));
+  assert.throws(() => assertReleaseParity(workflow(PACKAGES.slice(1))));
+  assert.throws(() => assertReleaseParity(workflow([...PACKAGES, "neotales-extra"])));
+  assert.throws(() => assertReleaseParity(""));
 });
 
 // Also execute when invoked as `vjs eng/package-preflight.test.vts`, not only via `vjs test`.

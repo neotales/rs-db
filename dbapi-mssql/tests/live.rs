@@ -4,6 +4,7 @@
 //! published; the test uses a loopback-only proxy to the container bridge.
 
 use std::{
+    cell::RefCell,
     net::{IpAddr, SocketAddr},
     process::Command,
     sync::atomic::Ordering,
@@ -29,7 +30,32 @@ mod keyset_plan;
 const IMAGE: &str = "mcr.microsoft.com/mssql/server";
 const TAG: &str = "2022-CU28-GDR1-ubuntu-22.04@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff";
 
-#[neotales_dbapi::model(table = "model_events", schema = "dbo", timestamps, soft_deletes)]
+thread_local! {
+    // The lifecycle test uses Tokio's current-thread runtime, so hooks remain test-local.
+    static MODEL_HOOKS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+fn assert_model_hooks(count: usize) {
+    const EXPECTED: &[&str] = &[
+        "before_create",
+        "after_create",
+        "before_update",
+        "after_update",
+        "before_delete",
+        "after_delete",
+        "before_update",
+        "after_update",
+    ];
+    MODEL_HOOKS.with(|events| assert_eq!(*events.borrow(), EXPECTED[..count]));
+}
+
+#[neotales_dbapi::model(
+    table = "model_events",
+    schema = "dbo",
+    timestamps,
+    soft_deletes,
+    hooks
+)]
 struct ModelEvent {
     #[default]
     id: i64,
@@ -39,11 +65,45 @@ struct ModelEvent {
     deleted_at: Option<DbTimestamp>,
 }
 
+impl neotales_dbapi::model::ModelHooks for ModelEvent {
+    fn creating(_: &neotales_dbapi::model::Fill<Self>) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("before_create"));
+        Ok(())
+    }
+    fn created(_: &neotales_dbapi::model::Fill<Self>) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("after_create"));
+        Ok(())
+    }
+    fn updating(
+        _: &i64,
+        _: &neotales_dbapi::model::Fill<Self>,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("before_update"));
+        Ok(())
+    }
+    fn updated(
+        _: &i64,
+        _: &neotales_dbapi::model::Fill<Self>,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("after_update"));
+        Ok(())
+    }
+    fn deleting(_: &i64) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("before_delete"));
+        Ok(())
+    }
+    fn deleted(_: &i64) -> Result<(), neotales_dbapi::DbError> {
+        MODEL_HOOKS.with(|events| events.borrow_mut().push("after_delete"));
+        Ok(())
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Docker; run tests/live.sh"]
 async fn timestamped_model_non_returning_lifecycle() {
     use neotales_dbapi::model::Model;
 
+    MODEL_HOOKS.with(|events| events.borrow_mut().clear());
     let password = disposable_password();
     let container = start_mssql(&password).await;
     assert_no_published_ports(&container);
@@ -66,6 +126,7 @@ async fn timestamped_model_non_returning_lifecycle() {
             .unwrap(),
         1
     );
+    assert_model_hooks(2);
     let initial = ModelEvent::query(&mut session)
         .first()
         .await
@@ -91,6 +152,7 @@ async fn timestamped_model_non_returning_lifecycle() {
     assert_eq!(updated.label, "updated");
     assert_eq!(updated.created_at, initial.created_at);
     assert_ne!(updated.updated_at, initial.updated_at);
+    assert_model_hooks(4);
     assert_eq!(
         ModelEvent::query(&mut session)
             .delete(initial.id)
@@ -112,6 +174,7 @@ async fn timestamped_model_non_returning_lifecycle() {
         .unwrap();
     assert!(deleted.deleted_at.is_some());
     assert_eq!(deleted.updated_at, deleted.deleted_at.unwrap());
+    assert_model_hooks(6);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         ModelEvent::query(&mut session)
@@ -127,6 +190,7 @@ async fn timestamped_model_non_returning_lifecycle() {
     assert!(restored.deleted_at.is_none());
     assert_eq!(restored.created_at, initial.created_at);
     assert_ne!(restored.updated_at, deleted.updated_at);
+    assert_model_hooks(8);
     drop_table(session.as_mut(), "model_events").await;
     drop(session);
     provider.close().await;

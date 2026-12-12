@@ -3329,6 +3329,90 @@ fn map_write_error(error: tiberius::error::Error) -> DbError {
 
 #[cfg(test)]
 mod tests {
+    // Critical bounds check through the renderer and the actual restricted provider parser.
+    #[test]
+    fn merge_exact_depth_16_and_17_match_provider() {
+        use neotales_dbapi::query::{BinOp, prelude::*};
+        use neotales_dbapi::{DbError, Dialect, InvalidArgumentReason};
+
+        let render = |predicate| {
+            Insert::into("items")
+                .set("id", 1_i64)
+                .on_conflict(["id"])
+                .do_update_where([("id", excluded("id"))], predicate)
+                .returning("id")
+                .render(Dialect::Mssql)
+        };
+        let not_seven = |mut expr: Expr| {
+            for _ in 0..7 {
+                expr = !expr;
+            }
+            expr
+        };
+        let mut bases = vec![
+            (col("id") + 1_i64).eq(2_i64),
+            (col("id") - 1_i64).ne(2_i64),
+            (col("id") + 1_i64).lt(2_i64),
+            (col("id") + 1_i64).le(2_i64),
+            (col("id") + 1_i64).gt(2_i64),
+            (col("id") + 1_i64).ge(2_i64),
+            (col("id") + 1_i64).is_distinct_from(2_i64),
+            (col("id") + 1_i64).is_not_distinct_from(2_i64),
+            (col("id") + 1_i64).is_null(),
+            (col("id") - 1_i64).is_not_null(),
+            Expr::And(vec![col("id").eq(1_i64), col("id").eq(2_i64)]),
+            Expr::Or(vec![col("id").eq(1_i64), col("id").eq(2_i64)]),
+        ];
+        for op in [BinOp::And, BinOp::Or] {
+            bases.push(Expr::Binary {
+                left: Box::new(col("id").eq(1_i64)),
+                op,
+                right: Box::new(col("id").eq(2_i64)),
+            });
+        }
+        for base in bases {
+            let exact = not_seven(base);
+            // Singleton And/Or emits no parentheses and must not consume depth.
+            for exact in [exact.clone(), Expr::And(vec![Expr::Or(vec![exact])])] {
+                let query = render(exact.clone()).unwrap();
+                assert!(super::parse_merge(query.sql()).unwrap(), "{}", query.sql());
+                assert!(
+                    super::check_fetch_statement(
+                        query.sql(),
+                        &super::scan_sql(query.sql()).unwrap()
+                    )
+                    .is_ok()
+                );
+                assert!(super::check_single_write(query.sql()).is_ok());
+                assert!(super::check_arity(query.sql(), query.parameters()).is_ok());
+
+                // A real n-ary group adds one, taking the exact same predicate to 17.
+                assert_eq!(
+                    render(Expr::And(vec![exact, col("id").eq(1_i64)])).unwrap_err(),
+                    DbError::invalid(InvalidArgumentReason::ExpressionTooDeep),
+                );
+                let deeper = query
+                    .sql()
+                    .replace("WHEN MATCHED AND ", "WHEN MATCHED AND (")
+                    .replace(" THEN UPDATE", " AND [t].[id] = @P1) THEN UPDATE");
+                assert!(super::parse_merge(&deeper).is_err(), "{deeper}");
+            }
+        }
+        // IN/BETWEEN/LIKE and non-additive arithmetic are outside the restricted MERGE
+        // grammar; do not admit them merely because their parentheses fit the bound.
+        for predicate in [
+            col("id").in_list([1_i64]),
+            col("id").between(1_i64, 2_i64),
+            col("id").like("x"),
+            (col("id") * 2_i64).eq(1_i64),
+        ] {
+            assert_eq!(
+                render(predicate).unwrap_err().kind(),
+                neotales_dbapi::ErrorKind::Unsupported
+            );
+        }
+    }
+
     // Critical renderer/provider parser boundary, including exact nesting and identifier decoding.
     #[test]
     fn merge_not_depth_matches_renderer_boundary() {

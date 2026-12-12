@@ -269,6 +269,55 @@ fn merge_insert() -> Insert {
 }
 
 #[test]
+fn default_values_rejects_explicit_writes_in_both_orders() {
+    use neotales_dbapi::{DbError, InvalidArgumentReason};
+    let default = Insert::into("entries").default_values();
+    let row = || row! { id: 1_i64 };
+    for insert in [
+        default.clone().set("id", 1_i64),
+        Insert::into("entries").set("id", 1_i64).default_values(),
+        default.clone().row(row()),
+        Insert::into("entries").row(row()).default_values(),
+        default.clone().rows([row()]),
+        Insert::into("entries").rows([row()]).default_values(),
+        default.clone().rows([]),
+        Insert::into("entries").rows([]).default_values(),
+        default.clone().columns(["id"]),
+        Insert::into("entries").columns(["id"]).default_values(),
+        default.clone().values([1_i64]),
+        Insert::into("entries").values([1_i64]).default_values(),
+        default.clone().values_many([] as [[i64; 1]; 0]),
+        Insert::into("entries")
+            .values_many([] as [[i64; 1]; 0])
+            .default_values(),
+    ] {
+        for dialect in [
+            Dialect::Sqlite,
+            Dialect::LibSql,
+            Dialect::D1,
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::MariaDb,
+            Dialect::Mssql,
+            Dialect::ClickHouse,
+        ] {
+            assert_eq!(
+                insert.render(dialect).unwrap_err(),
+                DbError::invalid(InvalidArgumentReason::InsertArityMismatch),
+            );
+        }
+    }
+    assert_eq!(
+        default
+            .clone()
+            .default_values()
+            .render(Dialect::Sqlite)
+            .unwrap(),
+        default.render(Dialect::Sqlite).unwrap(),
+    );
+}
+
+#[test]
 fn issue_0006_targeted_merge_retains_key_and_guard() {
     let insert = merge_insert()
         .on_conflict(["tenant", "id"])

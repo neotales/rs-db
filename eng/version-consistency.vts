@@ -8,7 +8,7 @@
 //     VERSION_SET=0.0.0-alpha.5 vjs eng/version-consistency.vts
 
 import { execSync } from "vael:exec";
-import { readTextFileSync, writeTextFileSync } from "vael:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { posix as path } from "vael:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -87,7 +87,7 @@ function collectInternalPathDeps(depTable: TomlTable | null, out: string[]): voi
 }
 
 function parseManifest(manifestPath: string): { packageVersion: string; requirements: string[] } {
-  const parsed = parseToml(readTextFileSync(manifestPath));
+  const parsed = parseToml(readFileSync(manifestPath, "utf8"));
   const pkg = asTable(parsed["package"]);
   const packageVersion = pkg ? pkg["version"] : undefined;
   if (typeof packageVersion !== "string") {
@@ -115,7 +115,7 @@ function parseManifest(manifestPath: string): { packageVersion: string; requirem
 }
 
 function setManifest(manifestPath: string, newVersion: string): void {
-  const raw = readTextFileSync(manifestPath);
+  const raw = readFileSync(manifestPath, "utf8");
   const lines = raw.split(/(\r?\n)/);
   let inPackage = false;
   let seenPackageVersion = false;
@@ -145,7 +145,7 @@ function setManifest(manifestPath: string, newVersion: string): void {
     out.push(line + ending);
   }
 
-  writeTextFileSync(manifestPath, out.join(""));
+  writeFileSync(manifestPath, out.join(""), "utf8");
 }
 
 function workspaceMetadata(): CargoMetadata {

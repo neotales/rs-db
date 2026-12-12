@@ -17,12 +17,17 @@ use super::{
 };
 
 const MAX_RENDER_DEPTH: usize = 128;
+// Inclusive bound shared with dbapi-mssql's restricted predicate parser.
+const MAX_MERGE_PREDICATE_DEPTH: usize = 16;
 
-// Keep matched expressions inside the provider's restricted predicate grammar/depth.
+// Count emitted scalar/predicate parentheses and NOT keywords, not AST nodes. Comparisons,
+// additive arithmetic and IS NULL each emit one group; NOT emits a group plus a keyword.
+// Singleton n-ary expressions emit no group. IN/BETWEEN/LIKE and all other variants remain
+// outside the provider's restricted MERGE grammar even when their depth would fit.
 fn validate_merge_expression(expr: &Expr, predicate: bool) -> Result<(), DbError> {
     let mut stack = vec![(expr, predicate, 0usize)];
     while let Some((expr, predicate, depth)) = stack.pop() {
-        if depth >= 16 {
+        if depth > MAX_MERGE_PREDICATE_DEPTH {
             return Err(DbError::invalid(InvalidArgumentReason::ExpressionTooDeep));
         }
         match (predicate, expr) {
@@ -67,7 +72,8 @@ fn validate_merge_expression(expr: &Expr, predicate: bool) -> Result<(), DbError
                 stack.push((right, true, depth + 1));
             }
             (true, Expr::And(items) | Expr::Or(items)) if !items.is_empty() => {
-                stack.extend(items.iter().map(|expr| (expr, true, depth + 1)));
+                let group = usize::from(items.len() > 1);
+                stack.extend(items.iter().map(|expr| (expr, true, depth + group)));
             }
             (
                 true,

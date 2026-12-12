@@ -1,7 +1,7 @@
 // Classifier and dry-run helpers for workspace package publishing preflight.
 
 import { execSync } from "vael:exec";
-import { readTextFileSync } from "vael:fs";
+import { readFileSync } from "node:fs";
 import { parseToml, type TomlTable } from "./toml.vts";
 
 export const PACKAGES: readonly string[] = [
@@ -66,7 +66,7 @@ export function workspaceMetadata(root: string): CargoMetadata {
     stdout: "piped",
     stderr: "piped",
   });
-  if (!output.success) throw new Error("cargo metadata failed");
+  if (!output.success) throw new Error(`cargo metadata failed in ${root}: ${output.errorText()}`);
   return JSON.parse(output.text()) as CargoMetadata;
 }
 
@@ -111,7 +111,7 @@ function versionedDevDependency(
 export function validatePublishOrder(
   metadata: CargoMetadata,
   order: readonly string[] = PACKAGES,
-  readManifest: (path: string) => string = readTextFileSync,
+  readManifest: (path: string) => string = (file) => readFileSync(file, "utf8"),
   workspaceManifest?: TomlTable,
 ): void {
   const members = new Set(metadata.workspace_members);

@@ -6,9 +6,8 @@
 //     PREFLIGHT_CLASSIFY_FILE=out.txt PREFLIGHT_PACKAGE=neotales-dbapi PREFLIGHT_STATUS=101 vjs eng/package-preflight.vts
 
 import { execSync } from "vael:exec";
-import { readFileSync, readTextFileSync } from "vael:fs";
+import { readFileSync } from "node:fs";
 import { posix as path } from "vael:path";
-import { Buffer } from "node:buffer";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
@@ -22,8 +21,8 @@ function runDryRuns(allowDirty: boolean): number {
   validatePublishOrder(
     workspaceMetadata(ROOT),
     PACKAGES,
-    readTextFileSync,
-    parseToml(readTextFileSync(path.join(ROOT, "Cargo.toml"))),
+    (file) => readFileSync(file, "utf8"),
+    parseToml(readFileSync(path.join(ROOT, "Cargo.toml"), "utf8")),
   );
   const versions = workspaceVersions(ROOT);
   let failed = 0;
@@ -69,7 +68,7 @@ function main(): number {
       console.error(`invalid PREFLIGHT_STATUS: ${statusRaw}`);
       return 2;
     }
-    const output = Buffer.from(readFileSync(classifyFile)).toString("utf8");
+    const output = readFileSync(classifyFile, "utf8");
     const [accepted, reason] = classify(output, status, pkg, workspaceVersions(ROOT));
     console.log(reason);
     return accepted ? 0 : 1;

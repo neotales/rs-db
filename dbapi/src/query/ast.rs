@@ -2598,6 +2598,14 @@ pub struct Insert {
     pub(crate) returning: Vec<SelectItem>,
     pub(crate) overrides: Vec<(Dialect, BuiltQuery)>,
     pub(crate) error: Option<DbError>,
+    values_mode: InsertValuesMode,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InsertValuesMode {
+    Unset,
+    Defaults,
+    Explicit,
 }
 
 impl fmt::Debug for Insert {
@@ -2744,14 +2752,22 @@ impl ConflictBuilder {
 impl Insert {
     /// Inserts one row using only database defaults.
     ///
-    /// Must not be combined with existing columns or rows. `ClickHouse` and conflict clauses
-    /// on default-only inserts are unsupported. Returning follows the dialect's normal rules.
+    /// Repeated calls are idempotent. Combining this with explicit columns, `.set()`, `.row()`,
+    /// `.rows()` or `.values()` (including their batch variants) in either order records
+    /// [`InvalidArgumentReason::InsertArityMismatch`], surfaced on validation/render.
+    /// `ClickHouse` and conflict clauses on default-only inserts are unsupported.
+    /// Returning follows the dialect's normal rules.
     #[must_use]
     pub fn default_values(mut self) -> Self {
-        if !self.columns.is_empty() || !self.rows.is_empty() {
-            self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
-        } else {
-            self.rows.push(Vec::new());
+        match self.values_mode {
+            InsertValuesMode::Explicit => {
+                self.record_error(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
+            }
+            InsertValuesMode::Defaults => {}
+            InsertValuesMode::Unset => {
+                self.values_mode = InsertValuesMode::Defaults;
+                self.rows.push(Vec::new());
+            }
         }
         self
     }
@@ -2769,7 +2785,16 @@ impl Insert {
             returning: Vec::new(),
             overrides: Vec::new(),
             error,
+            values_mode: InsertValuesMode::Unset,
         }
+    }
+
+    fn explicit_values(&mut self) -> Result<(), DbError> {
+        if self.values_mode == InsertValuesMode::Defaults {
+            return Err(DbError::invalid(InvalidArgumentReason::InsertArityMismatch));
+        }
+        self.values_mode = InsertValuesMode::Explicit;
+        Ok(())
     }
 
     fn record_error(&mut self, err: DbError) {
@@ -2786,6 +2811,10 @@ impl Insert {
     /// records a validation error surfaced on render.
     #[must_use]
     pub fn set(mut self, column: impl IntoIdent, expr: impl IntoExpr) -> Self {
+        if let Err(err) = self.explicit_values() {
+            self.record_error(err);
+            return self;
+        }
         let id = match column.into_ident() {
             Ok(id) => id,
             Err(err) => {
@@ -2846,6 +2875,10 @@ impl Insert {
     /// columns record [`InvalidArgumentReason::InsertArityMismatch`].
     #[must_use]
     pub fn row(mut self, row: NamedRow) -> Self {
+        if let Err(err) = self.explicit_values() {
+            self.record_error(err);
+            return self;
+        }
         if let Some(err) = row.error {
             self.record_error(err);
             return self;
@@ -2910,6 +2943,10 @@ impl Insert {
     where
         I: IntoIterator<Item = NamedRow>,
     {
+        if let Err(err) = self.explicit_values() {
+            self.record_error(err);
+            return self;
+        }
         for row in rows {
             self = self.row(row);
         }
@@ -2923,6 +2960,10 @@ impl Insert {
         I: IntoIterator<Item = C>,
         C: IntoIdent,
     {
+        if let Err(err) = self.explicit_values() {
+            self.record_error(err);
+            return self;
+        }
         if !self.columns.is_empty() || !self.rows.is_empty() {
             self.record_error(DbError::new(ErrorKind::InvalidArgument));
             return self;
@@ -2961,6 +3002,10 @@ impl Insert {
         I: IntoIterator<Item = R>,
         R: IntoRow,
     {
+        if let Err(err) = self.explicit_values() {
+            self.record_error(err);
+            return self;
+        }
         for row in rows {
             self = self.values(row);
         }
@@ -2978,6 +3023,7 @@ impl Insert {
     }
 
     fn push_checked_row(&mut self, row: Vec<Expr>) -> Result<(), DbError> {
+        self.explicit_values()?;
         if row.is_empty()
             || (!self.columns.is_empty() && row.len() != self.columns.len())
             || self
