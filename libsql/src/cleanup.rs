@@ -112,6 +112,26 @@ struct Pending {
     completed: bool,
 }
 
+// pending is settled under the mutex; releasing keeps waiters blocked while
+// arbitrary retained destructors run outside it, including during unwinding.
+struct FinishGuard<'a> {
+    owner: &'a RemoteCleanup,
+    releasing: bool,
+    completed: bool,
+}
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed || std::thread::panicking() {
+            self.owner.failed.store(true, Ordering::Release);
+        }
+        if self.releasing {
+            self.owner.releasing.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.owner.changed.notify_waiters();
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         let mut retained = self
@@ -128,20 +148,61 @@ impl Drop for Pending {
         } else {
             None
         };
+        let mut finish = FinishGuard {
+            owner: &self.owner,
+            releasing: resources.is_some(),
+            completed: false,
+        };
         drop(retained);
         if let Some(resources) = resources {
             // Arbitrary public retention hooks may reenter this owner from Drop.
             // Keep waiters pending until their resources have actually been released.
             drop(resources);
-            self.owner.releasing.fetch_sub(1, Ordering::AcqRel);
         }
-        self.owner.changed.notify_waiters();
+        finish.completed = self.completed;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Private completion boundary: a retained destructor must not strand waiters.
+    #[tokio::test]
+    async fn panicking_retained_destructor_finishes_failed_cleanup() {
+        #[derive(Debug)]
+        struct PanickingDrop;
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("synthetic retained destructor panic");
+            }
+        }
+        let owner = RemoteCleanup::new(1, Duration::from_secs(1));
+        owner.pending.store(1, Ordering::Release);
+        owner.retain_until_complete(PanickingDrop);
+        let pending = Pending {
+            owner: owner.clone(),
+            completed: true,
+        };
+        let waiting = owner.clone();
+        let waiter = tokio::spawn(async move { waiting.wait().await });
+        tokio::task::yield_now().await;
+        let error = tokio::spawn(async move { drop(pending) })
+            .await
+            .unwrap_err();
+        assert!(error.is_panic());
+        assert!(!tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("retained destructor panic stranded an existing waiter")
+            .unwrap());
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(100), owner.wait())
+                .await
+                .expect("retained destructor panic stranded cleanup")
+        );
+        assert_eq!(owner.pending.load(Ordering::Acquire), 0);
+        assert_eq!(owner.releasing.load(Ordering::Acquire), 0);
+    }
 
     // Private completion branching: Drop must be allowed to reenter the tracker.
     #[tokio::test]

@@ -1,6 +1,6 @@
 import assert from "vael:assert";
 import { run, test } from "vael:test";
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync, existsSync, copyFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -9,7 +9,7 @@ import { execSync } from "vael:exec";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { CONFIRM, SECRET_KEYS, preparePolicy, contextPolicy, identity, tursoHost, approvalPolicy,
   artifactPolicy, cleanupNeeded, cleanupPolicy, dispatchPolicy, budget, resultPolicy, digest, target, snapshotEnv,
-  classifyD1Response, d1CleanupAllowed, finishD1, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
+  classifyD1Response, d1CleanupAllowed, finishD1, actionsApprovalPolicy, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // TMP/TEMP also permit testing with TMPDIR absent without using OS-default scratch.
@@ -77,6 +77,16 @@ test("approval is per-run, bounded, independent free-tier attestation", () => {
     { free: false }, { overages: true }, { headroom: false }, { scratchExclusive: false },
     { leaseExclusive: false }, { unresolved: true }, { free: "true" }])
     refuses(() => approvalPolicy(JSON.stringify({ ...approval, ...edit }), expected));
+});
+test("Turso Actions approval binds directly to runner run ID and SHA", () => {
+  const approved = { ...approval, run_id: expected.run };
+  const runner = { GITHUB_ACTIONS: "true", GITHUB_RUN_ID: expected.run, GITHUB_SHA: expected.sha };
+  actionsApprovalPolicy(approved, runner);
+  for (const edit of [{ run_id: undefined }, { run_id: "other" }, { run: "other" }, { sha: "other" }])
+    refuses(() => actionsApprovalPolicy({ ...approved, ...edit }, runner));
+  for (const edit of [{ GITHUB_RUN_ID: undefined }, { GITHUB_RUN_ID: "other" },
+    { GITHUB_SHA: undefined }, { GITHUB_SHA: "other" }])
+    refuses(() => actionsApprovalPolicy(approved, { ...runner, ...edit }));
 });
 test("artifact manifest detects changed, missing and extra files", () => {
   const original = { binary: digest("original"), revision: digest(expected.sha) };
@@ -194,6 +204,68 @@ test("real entrypoint no-journal cleanup is a nonmutating no-op", () => {
     assert.ok(result.success, "no journal means no cloud dispatch");
     assert.ok(result.text().includes('"cleanup":"no-op"'));
   }
+});
+test("real launcher stages a compiled Turso subprocess and quarantines its offline handoff refusal", () => {
+  const dir = mkdtempSync(join(TEMP, "launcher-subprocess-"));
+  function command(args: string[], cwd = dir): string {
+    const result = execSync(args, { cwd, clearEnv: true,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, CARGO_BUILD_JOBS: "2", TMPDIR: TEMP },
+      stdout: "piped", stderr: "piped", timeout: 600000 });
+    assert.ok(result.success, "offline fixture command failed");
+    return result.text().trim();
+  }
+  try {
+    // Build/select the real integration-test artifact, never a shell stand-in.
+    const build = command(["cargo", "test", "--locked", "-p", "neotales-dbapi-libsql",
+      "--features", "cloud-vetting", "--test", "turso_cloud", "--no-run", "--message-format=json"], ROOT);
+    const artifacts = build.split("\n").filter(line => line.startsWith("{"))
+      .map(line => JSON.parse(line)).filter(a => a.reason === "compiler-artifact"
+        && a.target?.name === "turso_cloud" && a.profile?.test && a.executable);
+    assert.strictEquals(artifacts.length, 1);
+    // An isolated clean dev repo runs the unmodified launcher. Its script path
+    // deliberately differs from the compiled binary's source repo, so even a
+    // fully consistent nonce/PID/manifest handoff must fail before provider use.
+    mkdirSync(join(dir, "eng/lib"), { recursive: true });
+    for (const file of ["live-cloud.vts", "lib/live-cloud.vts", "lib/live-cloud-files.vts"])
+      copyFileSync(join(ROOT, "eng", file), join(dir, "eng", file));
+    writeFileSync(join(dir, ".gitignore"), "/target/\n");
+    command(["git", "init", "-q", "-b", "dev"]);
+    command(["git", "add", "eng", ".gitignore"]);
+    command(["git", "-c", "user.name=Offline test", "-c", "user.email=offline@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-qm", "Offline launcher fixture"]);
+    const sha = command(["git", "rev-parse", "HEAD"]);
+    const stageDir = join(dir, "target/live-cloud-turso");
+    const stage = join(stageDir, "stage");
+    mkdirSync(stage, { recursive: true, mode: 0o700 });
+    chmodSync(stageDir, 0o700);
+    chmodSync(stage, 0o700);
+    const binary = join(stage, "turso_cloud");
+    copyFileSync(artifacts[0].executable, binary);
+    chmodSync(binary, 0o700);
+    atomicJournal(join(stageDir, "manifest.json"), { target: "turso", sha,
+      run: expected.run, hashes: { turso_cloud: hashFile(binary) } });
+    const now = Math.floor(Date.now() / 1000);
+    const result = execSync([process.execPath, join(dir, "eng/live-cloud.vts")], {
+      cwd: dir, clearEnv: true, env: { ...manual, PATH: process.env.PATH,
+        CARGO_BUILD_JOBS: "2", TMPDIR: TEMP, GITHUB_SHA: sha, GITHUB_RUN_ID: expected.run,
+        LIVE_CLOUD_TARGET: "turso", LIVE_CLOUD_PHASE: "run",
+        TURSO_DATABASE_URL: "libsql://fixture.turso.io", TURSO_AUTH_TOKEN: "offline-sensitive-token",
+        VET_APPROVAL: JSON.stringify({ ...approval, sha, run_id: expected.run,
+          identity: digest("turso\nfixture.turso.io"), issued: now, expires: now + 600 }) },
+      stdout: "piped", stderr: "piped", timeout: 15000,
+    });
+    assert.ok(!result.success && !result.timedOut);
+    assert.ok(result.text().includes('"error":"probe-handoff"'),
+      "launcher must observe the child's pre-provider handoff refusal");
+    const journal = JSON.parse(readFileSync(join(stageDir, "journal.json"), "utf8"));
+    assert.strictEquals(journal.primaryError, "probe-handoff");
+    assert.strictEquals(journal.state, "quarantine");
+    assert.strictEquals(journal.cleanup, "failed");
+    assert.strictEquals(journal.cleanupAttempted, true);
+    assert.strictEquals(existsSync(join(stageDir, "phase.lock")), false);
+    assert.strictEquals(existsSync(join(stageDir, "launcher.lock")), false);
+    assert.ok(!result.text().includes("offline-sensitive-token") && !result.text().includes(dir));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("manual workflow has only dispatch, environment-scoped secrets and full action pins", () => {
   const workflow = read(".github/workflows/live-cloud-vetting.yml");

@@ -9,7 +9,7 @@ import { execSync } from "vael:exec";
 import { fetch, type FetchOptions, type FetchResponse } from "vael:fetch";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { target, snapshotEnv, preparePolicy, contextPolicy, identity, approvalPolicy, artifactPolicy,
-  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, classifyD1Response, type Journal } from "./lib/live-cloud.vts";
+  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, classifyD1Response, actionsApprovalPolicy, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const env = snapshotEnv(process.env);
@@ -25,7 +25,7 @@ let launcherLock: string | null = null;
 function errorClass(error: unknown): string {
   const safe = ["artifact-hash", "artifact-integrity", "artifact-link", "artifact-selection",
     "test-selection", "worker-size", "wrangler-contract", "bindgen-version", "run-id",
-    "subprocess", "deadline", "probe-result", "probe-marker", "probe-budget", "worker-probe",
+    "subprocess", "probe-handoff", "probe-authorization", "deadline", "probe-result", "probe-marker", "probe-budget", "worker-probe",
     "worker-result", "worker-terminal", "worker-outcome-unknown", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
     "approval", "approval-binding", "approval-expiry", "spend-policy", "scope", "endpoint",
     "prepare-secrets", "outstanding-run", "dirty-revision", "confirmation", "manual-context",
@@ -41,6 +41,13 @@ function command(args: string[], cwd = ROOT, extra: Record<string, string> = {},
     timeout, env: { CARGO_BUILD_JOBS: "2", CARGO_TARGET_DIR: join(ROOT, "target"),
       WRANGLER_SEND_METRICS: "false", WRANGLER_LOG: "none", WRANGLER_WRITE_LOGS: "false", ...extra } });
   requirePolicy(!result.timedOut, "deadline");
+  // Recognize only static pre-provider refusal categories from our exact binary.
+  // Never forward captured runner/provider diagnostics or input values.
+  if (!result.success && args[0] === join(STAGE, "turso_cloud")) {
+    const diagnostic = result.text() + result.errorText();
+    if (diagnostic.includes("journal ownership refused")) throw new Error("probe-handoff");
+    if (diagnostic.includes("authorization refused")) throw new Error("probe-authorization");
+  }
   requirePolicy(result.success, "subprocess");
   return result.text();
 }
@@ -215,6 +222,7 @@ async function execute(): Promise<void> {
   contextPolicy(env, Boolean(process.stdin.isTTY));
   const a = approvalPolicy(env.VET_APPROVAL, { target: vendor, sha: revision, run: m.run,
     identity: identity(vendor, env), now: Math.floor(Date.now() / 1000) });
+  if (vendor === "turso") actionsApprovalPolicy(a, env);
   artifactPolicy(m.hashes, hashes());
   let j = journal();
   if (j) requirePolicy(j.target === vendor && j.sha === m.sha && j.run === m.run, "journal-binding");

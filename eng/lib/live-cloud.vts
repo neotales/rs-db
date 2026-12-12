@@ -57,7 +57,13 @@ export function identity(target: Target, env: Env): string {
 export interface Approval {
   target: Target; sha: string; run: string; issued: number; expires: number; identity: string;
   free: boolean; overages: boolean; headroom: boolean; scratchExclusive: boolean;
-  leaseExclusive: boolean; unresolved: boolean;
+  leaseExclusive: boolean; unresolved: boolean; run_id?: string;
+}
+/** Runner scope is authoritative in protected Actions, not in a local caller's env. */
+export function actionsApprovalPolicy(a: Approval, env: Env): void {
+  if (env.GITHUB_ACTIONS === "true") requirePolicy(Boolean(env.GITHUB_RUN_ID && env.GITHUB_SHA)
+    && a.run_id === env.GITHUB_RUN_ID && a.run === env.GITHUB_RUN_ID
+    && a.sha === env.GITHUB_SHA, "approval-binding");
 }
 export function approvalPolicy(raw: string | undefined, expected: {
   target: Target; sha: string; run: string; identity: string; now: number;

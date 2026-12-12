@@ -98,14 +98,51 @@ issuer may reset `run` to NULL and `cleaned` to 0 **only after** inspecting and
 signing off the previous run. Never clear a marker to make a retry work.
 
 Turso atomically inserts each run ID into `rs_db_vet_claims` before fixture
-mutation. A duplicate run fails even on direct binary invocation. Cleanup
+mutation. A duplicate run fails at this database-side one-use gate. Cleanup
 requires the matching run and revision and claims `cleaned` once. Launcher
 invocations must also match the private staged executable, manifest and journal.
-Each child requires a fresh phase-lock nonce, the live launcher as its direct
-parent, and matching run, phase, revision and manifest digest. The launcher
+Each child verifies its own executable's SHA-256 against `manifest.json`,
+a fresh phase-lock nonce, the direct parent PID, and matching run, phase,
+revision and manifest digest. On Linux the parent's `/proc/<ppid>/cmdline`
+must also reference this repository's `eng/live-cloud.vts` (resolved canonically,
+relative to the parent's cwd where needed). The launcher
 removes the handoff immediately after the child exits. Direct invocations without
 this handoff are refused, including from a terminal. Actions additionally
-requires `GITHUB_SHA` to match the approved revision.
+requires approval `run_id` and `sha` to match runner-provided `GITHUB_RUN_ID`
+and `GITHUB_SHA`, as well as the manifest's run and revision.
+
+### Trust boundary: authorization versus local guardrails
+
+The external controls are the protected GitHub Environment with a required
+non-self reviewer withholding a short-lived, database-scoped `TURSO_AUTH_TOKEN`
+until approval; the database-side atomic one-use `rs_db_vet_claims` gate; and
+the independently verified free-only, non-billable account plan with overages
+disabled. These respectively control credential release, reject harness replay
+across runners/laptops, and bound spending outside the local process.
+Actions runner scope is meaningful within that protected workflow. These
+protections must be verified before enabling hosted mode; this offline suite
+does not verify Environment settings, credential scope or the account plan.
+
+The local `phase.lock`, nonce, `manifest.json`, file permissions, executable hash
+and parent-process checks are **same-UID defense in depth against accidental
+invocation and CI misuse**, not a cryptographic privilege boundary. An operator
+or compromised process running as the same OS user can forge files/environment,
+imitate command-line arguments or change the launcher. Local files and environment
+cannot prove independent human authorization against that operator. A holder of
+sufficient database privileges can also alter the claims table; it is a replay
+gate for the approved harness, not protection against stolen database credentials.
+Keep credentials short-lived, never clear claims to retry, and revoke access after
+reconciliation. A reviewed local terminal run relies on independent operator
+approval and protected credential injection, not on a self-authenticating handoff.
+
+Offline Rust tests execute the actual compiled ignored test and check specific
+pre-provider refusal diagnostics for absent/forged handoffs, wrong Actions scope,
+changed executable digests and a non-launcher parent. The launcher test runs the
+unmodified launcher in an isolated clean repository with the actual staged
+binary: the copied script's identity intentionally differs from the binary's
+source repository, so the child refuses before provider access and the launcher
+records quarantine and removes its locks. These are refusal tests, not evidence
+of a successful hosted connection or authorization against a malicious same-UID user.
 
 ## Prepare, approve, run, cleanup
 
@@ -130,6 +167,7 @@ The reviewer provisions a separate structured `VET_APPROVAL` for each run:
 target: turso | d1
 sha: full reviewed git SHA
 run: exact manifest run ID/nonce
+run_id: Turso Actions only: exact GITHUB_RUN_ID (also equal to run)
 issued: Unix seconds
 expires: Unix seconds, later than now and no more than 3600 after issued
 identity: lowercase SHA-256 digest of the canonical identity below

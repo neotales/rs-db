@@ -67,18 +67,49 @@ fn manual_context(
 fn journal_ownership(get: &impl Fn(&str) -> Option<String>, cleanup: bool) -> Result<bool> {
     #[cfg(unix)]
     {
+        let parent_pid = std::os::unix::process::parent_id();
         journal_ownership_at(
             get,
             cleanup,
             &std::env::current_exe().map_err(|_| "journal")?,
-            std::os::unix::process::parent_id(),
-        )
+            parent_pid,
+        )?;
+        launcher_parent(parent_pid)?;
+        Ok(true)
     }
     #[cfg(not(unix))]
     {
         let _ = (get, cleanup);
         Err("launcher-platform")
     }
+}
+
+// Same-UID accidental-invocation guard, NOT authentication of a local operator.
+#[cfg(target_os = "linux")]
+fn launcher_parent(parent_pid: u32) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let launcher = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eng/live-cloud.vts")
+        .canonicalize()
+        .map_err(|_| "launcher-identity")?;
+    let proc = std::path::Path::new("/proc").join(parent_pid.to_string());
+    let cmdline = std::fs::read(proc.join("cmdline")).map_err(|_| "launcher-identity")?;
+    let cwd = std::fs::read_link(proc.join("cwd")).map_err(|_| "launcher-identity")?;
+    if !cmdline.split(|b| *b == 0).skip(1).any(|arg| {
+        !arg.is_empty()
+            && cwd
+                .join(std::ffi::OsStr::from_bytes(arg))
+                .canonicalize()
+                .is_ok_and(|path| path == launcher)
+    }) {
+        return Err("launcher-identity");
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn launcher_parent(_: u32) -> Result<()> {
+    Err("launcher-platform")
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -188,6 +219,17 @@ fn authorize(get: impl Fn(&str) -> Option<String>, now: u64) -> Result<(String, 
         serde_json::from_str(&get("VET_APPROVAL").ok_or("approval")?).map_err(|_| "approval")?;
     let sha = get("LIVE_CLOUD_SHA").ok_or("approval")?;
     let run = get("LIVE_CLOUD_RUN").ok_or("approval")?;
+    // Runner-provided scope is independent of the local handoff files. It is
+    // authoritative only inside protected Actions, not against a same-UID caller.
+    if get("GITHUB_ACTIONS").as_deref() == Some("true")
+        && (get("GITHUB_RUN_ID").is_none()
+            || approval["run_id"].as_str() != get("GITHUB_RUN_ID").as_deref()
+            || get("GITHUB_RUN_ID").as_deref() != Some(run.as_str())
+            || get("GITHUB_SHA").is_none()
+            || approval["sha"].as_str() != get("GITHUB_SHA").as_deref())
+    {
+        return Err("approval-actions");
+    }
     let hash = ring::digest::digest(
         &ring::digest::SHA256,
         format!("turso\n{hostname}").as_bytes(),
@@ -618,6 +660,51 @@ fn launcher_fixture() -> LauncherFixture {
 
 #[cfg(unix)]
 impl LauncherFixture {
+    #[cfg(target_os = "linux")]
+    fn subprocess(
+        &self,
+        executable: &std::path::Path,
+        approval: &serde_json::Value,
+    ) -> std::process::Command {
+        let mut command = std::process::Command::new(executable);
+        command.env_clear().args([
+            "--ignored",
+            "--exact",
+            "turso_cloud_smoke",
+            "--test-threads=1",
+            "--nocapture",
+        ]);
+        for key in [
+            "LIVE_CLOUD_JOURNAL",
+            "LIVE_CLOUD_LOCK",
+            "LIVE_CLOUD_SHA",
+            "LIVE_CLOUD_RUN",
+            "LIVE_CLOUD_PHASE",
+            "LIVE_CLOUD_HANDOFF_TOKEN",
+            "GITHUB_ACTIONS",
+            "CI",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_REF",
+            "GITHUB_RUN_ATTEMPT",
+            "GITHUB_ACTOR",
+            "GITHUB_TRIGGERING_ACTOR",
+            "GITHUB_RUN_ID",
+            "GITHUB_SHA",
+        ] {
+            command.env(key, self.get(key).unwrap());
+        }
+        command.env("CARGO_BUILD_JOBS", "2");
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            command.env("TMPDIR", tmpdir);
+        }
+        command
+            .env("VET_CONFIRM", "VET-FREE-SCRATCH")
+            .env("TURSO_DATABASE_URL", "libsql://fixture.turso.io")
+            .env("TURSO_AUTH_TOKEN", "synthetic")
+            .env("VET_APPROVAL", approval.to_string());
+        command
+    }
+
     fn get(&self, key: &str) -> Option<String> {
         match key {
             "LIVE_CLOUD_JOURNAL" => Some(self.journal.to_str().unwrap().into()),
@@ -780,6 +867,98 @@ fn launcher_cleanup_handoff_and_private_staging_are_verified() {
     assert!(check(&get, false).is_err());
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn actual_compiled_subprocess_refuses_before_provider_connection() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = launcher_fixture();
+    let current = std::env::current_exe().unwrap();
+    std::fs::copy(&current, &fixture.executable).unwrap();
+    std::fs::set_permissions(&fixture.executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let manifest_path = fixture.directory.path().join("manifest.json");
+    let manifest = serde_json::json!({
+        "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
+        "hashes": { "turso_cloud": sha256(&std::fs::read(&current).unwrap()) }
+    });
+    private_write(&manifest_path, &manifest.to_string());
+    let mut handoff = fixture.handoff.clone();
+    handoff["launcher_pid"] = serde_json::json!(std::process::id());
+    handoff["manifest_digest"] = serde_json::json!(sha256(manifest.to_string().as_bytes()));
+    private_write(&fixture.journal, &fixture.record.to_string());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let approval = serde_json::json!({
+        "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
+        "run_id": "synthetic-run", "identity": sha256(b"turso\nfixture.turso.io"),
+        "issued": now, "expires": now + 600, "free": true, "overages": false,
+        "headroom": true, "scratchExclusive": true, "leaseExclusive": true, "unresolved": false
+    });
+    for case in [
+        "no-handoff",
+        "wrong-run",
+        "wrong-sha",
+        "empty-lock",
+        "direct",
+        "wrong-digest",
+    ] {
+        private_write(&fixture.lock, &handoff.to_string());
+        private_write(&manifest_path, &manifest.to_string());
+        let mut command = fixture.subprocess(
+            if case == "no-handoff" {
+                &current
+            } else {
+                &fixture.executable
+            },
+            &approval,
+        );
+        match case {
+            "no-handoff" => {
+                command.env_remove("LIVE_CLOUD_JOURNAL");
+            }
+            "wrong-run" => {
+                command.env("GITHUB_RUN_ID", "other");
+            }
+            "wrong-sha" => {
+                command.env("GITHUB_SHA", "other");
+            }
+            "empty-lock" => private_write(&fixture.lock, ""),
+            "wrong-digest" => {
+                let mut changed = manifest.clone();
+                changed["hashes"]["turso_cloud"] = serde_json::json!("0".repeat(64));
+                private_write(&manifest_path, &changed.to_string());
+                let mut changed_handoff = handoff.clone();
+                changed_handoff["manifest_digest"] =
+                    serde_json::json!(sha256(changed.to_string().as_bytes()));
+                private_write(&fixture.lock, &changed_handoff.to_string());
+            }
+            _ => {}
+        }
+        let output = command.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{case}");
+        // Assert the actual pre-provider refusal, not merely a nonzero exit
+        // (which could also mean a provider connection was attempted and failed).
+        let refusal = if matches!(case, "wrong-run" | "wrong-sha") {
+            "authorization refused: \"approval-actions\""
+        } else if case == "direct" {
+            "journal ownership refused: \"launcher-identity\""
+        } else {
+            "journal ownership refused: \"journal\""
+        };
+        assert!(
+            text.contains(refusal),
+            "{case}: missing pre-provider refusal"
+        );
+        assert!(!text.contains("hosted probe failed"), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn direct_run_id_replay_is_rejected_at_database_boundary() {
     use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
@@ -940,6 +1119,60 @@ fn approval_binds_identity_and_refuses_paid_or_stale_runs() {
         let mut edited = approval.clone();
         edited[key] = value;
         assert!(check(&edited).is_err());
+    }
+}
+
+#[test]
+fn actions_authorization_uses_runner_scope_not_just_handoff_scope() {
+    let now = 1000;
+    let approval = serde_json::json!({
+        "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
+        "run_id": "synthetic-run", "identity": sha256(b"turso\nfixture.turso.io"),
+        "issued": 900, "expires": 1200, "free": true, "overages": false,
+        "headroom": true, "scratchExclusive": true, "leaseExclusive": true, "unresolved": false
+    });
+    let get = |key: &str| {
+        Some(
+            match key {
+                "VET_CONFIRM" => "VET-FREE-SCRATCH",
+                "TURSO_DATABASE_URL" => "libsql://fixture.turso.io",
+                "TURSO_AUTH_TOKEN" => "synthetic",
+                "GITHUB_ACTIONS" => "true",
+                "LIVE_CLOUD_SHA" | "GITHUB_SHA" => "synthetic-sha",
+                "LIVE_CLOUD_RUN" | "GITHUB_RUN_ID" => "synthetic-run",
+                "LIVE_CLOUD_PHASE" => "run",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    };
+    let check = |record: &serde_json::Value, key: &str, value: Option<&str>| {
+        authorize(
+            |k| {
+                if k == "VET_APPROVAL" {
+                    Some(record.to_string())
+                } else if k == key {
+                    value.map(str::to_owned)
+                } else {
+                    get(k)
+                }
+            },
+            now,
+        )
+    };
+    assert!(check(&approval, "", None).is_ok());
+    for key in ["GITHUB_RUN_ID", "GITHUB_SHA"] {
+        for value in [None, Some("other")] {
+            assert_eq!(check(&approval, key, value), Err("approval-actions"));
+        }
+    }
+    for key in ["run_id", "sha"] {
+        let mut missing = approval.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert_eq!(check(&missing, "", None), Err("approval-actions"));
+        let mut changed = approval.clone();
+        changed[key] = serde_json::json!("other");
+        assert_eq!(check(&changed, "", None), Err("approval-actions"));
     }
 }
 
