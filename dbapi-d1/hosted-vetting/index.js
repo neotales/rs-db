@@ -55,10 +55,12 @@ export default { async fetch(request, env) {
     // Rust owns sentinel checks, atomic one-use claims and the fixed smoke/cleanup
     // program. The facade is the outer budget guard, including batch members.
     await hosted_probe(db, env.RUN_ID, phase === 'cleanup');
-    return Response.json({ revision: env.BUILD_SHA, stage: phase, complete: true,
+    return Response.json({ revision: env.BUILD_SHA, run_id: env.RUN_ID,
+      stage: phase, complete: true, db_settled: true,
       metadata_complete: false, ...counts });
   } catch {
-    // A rejected write remains uncertain. No provider text or automatic retries.
+    // A rejected write remains uncertain even after this handler unwinds.
+    // NEVER attach db_settled to this generic quarantine response.
     return Response.json({ stage: 'quarantine', complete: false, ...counts }, { status: 409 });
   }
 } };

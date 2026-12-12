@@ -9,7 +9,7 @@ import { execSync } from "vael:exec";
 import { fetch, type FetchOptions, type FetchResponse } from "vael:fetch";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { target, snapshotEnv, preparePolicy, contextPolicy, identity, approvalPolicy, artifactPolicy,
-  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, type Journal } from "./lib/live-cloud.vts";
+  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, classifyD1Response, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const env = snapshotEnv(process.env);
@@ -21,7 +21,7 @@ const MANIFEST = join(DIR, "manifest.json");
 const JOURNAL = join(DIR, "journal.json");
 const started = Date.now();
 let revision = "";
-let phaseLock: string | null = null;
+let launcherLock: string | null = null;
 function errorClass(error: unknown): string {
   const safe = ["artifact-hash", "artifact-integrity", "artifact-link", "artifact-selection",
     "test-selection", "worker-size", "wrangler-contract", "bindgen-version", "run-id",
@@ -156,7 +156,7 @@ async function removeWorker(run: string): Promise<void> {
   const absent = await http(url, { method: "GET", headers });
   requirePolicy(absent.status === 404, "worker-absence");
 }
-async function invokeWorker(m: Manifest, secret: string, phase: string): Promise<void> {
+async function invokeWorker(m: Manifest, secret: string, phase: string, j: Journal): Promise<void> {
   let response: FetchResponse;
   try {
     response = await http(`https://${scriptName(m.run)}.${env.VET_WORKERS_SUBDOMAIN}.workers.dev/`, {
@@ -164,26 +164,28 @@ async function invokeWorker(m: Manifest, secret: string, phase: string): Promise
         "x-vet-sha": m.sha, "x-vet-phase": phase },
     });
   } catch { throw new Error("worker-outcome-unknown"); }
-  if (response.status === 409) {
-    const body = response.json<Record<string, unknown>>();
-    requirePolicy(body.stage !== "quarantine" || body.complete !== false, "worker-terminal");
-  }
-  requirePolicy(response.ok, "worker-probe");
   const body = response.json<Record<string, unknown>>();
-  requirePolicy(body.complete === true && body.revision === m.sha && body.stage === phase
-    && Number.isSafeInteger(body.statements) && body.statements > 0
-    && body.statements <= (phase === "run" ? 12 : 4), "worker-result");
+  const outcome = classifyD1Response(j, response.status, body, phase);
+  requirePolicy(outcome !== "unknown", "worker-outcome-unknown");
+  requirePolicy(outcome === "complete", "worker-terminal");
   // Copy only explicitly allowed numeric metadata. Missing raw-read metrics stay unknown.
   console.log(JSON.stringify({ stage: phase, revision: m.sha.slice(0, 12), statements: body.statements,
     rows_read: Number.isSafeInteger(body.rows_read) ? body.rows_read : null,
     rows_written: Number.isSafeInteger(body.rows_written) ? body.rows_written : null }));
 }
 function turso(m: Manifest, phase: string, timeout: number): void {
-  const output = command([join(STAGE, "turso_cloud"), "--ignored", "--exact", "turso_cloud_smoke",
-    "--test-threads=1", "--nocapture"], STAGE, {
-    LIVE_CLOUD_SHA: m.sha, LIVE_CLOUD_RUN: m.run, LIVE_CLOUD_PHASE: phase,
-    LIVE_CLOUD_JOURNAL: JOURNAL, LIVE_CLOUD_LOCK: phaseLock ?? "",
-  }, timeout);
+  const lock = join(DIR, "phase.lock");
+  const nonce = randomBytes(32).toString("hex");
+  claimLock(lock, { nonce, launcher_pid: process.pid, phase, run_id: m.run,
+    revision: m.sha, manifest_digest: hashFile(MANIFEST) });
+  let output: string;
+  try {
+    output = command([join(STAGE, "turso_cloud"), "--ignored", "--exact", "turso_cloud_smoke",
+      "--test-threads=1", "--nocapture"], STAGE, {
+      LIVE_CLOUD_SHA: m.sha, LIVE_CLOUD_RUN: m.run, LIVE_CLOUD_PHASE: phase,
+      LIVE_CLOUD_JOURNAL: JOURNAL, LIVE_CLOUD_LOCK: lock, LIVE_CLOUD_HANDOFF_TOKEN: nonce,
+    }, timeout);
+  } finally { unlinkSync(lock); }
   requirePolicy(output.includes("1 passed") && output.includes('"cleanup":"complete"'), "probe-result");
   // Do not forward test-runner output, even when it seems harmless.
   const marker = output.split("\n").find(line => line.includes('{"stage":"complete"'));
@@ -202,9 +204,10 @@ async function execute(): Promise<void> {
   // A backstop following failed preparation must not manufacture owned resources.
   if (phase === "cleanup" && !existsSync(JOURNAL)) { emit("cleanup", "no-op"); return; }
   privateDir(DIR);
-  const lock = join(DIR, "phase.lock");
+  // Serialize the whole launcher separately from the short-lived child handoff.
+  const lock = join(DIR, "launcher.lock");
   claimLock(lock);
-  phaseLock = lock;
+  launcherLock = lock;
   const m = JSON.parse(readFileSync(MANIFEST, "utf8")) as Manifest;
   revision = cleanRevision();
   requirePolicy(m.sha === revision && m.target === vendor, "approved-revision");
@@ -276,13 +279,11 @@ async function execute(): Promise<void> {
         if (existsSync(cfg)) unlinkSync(cfg);
       }
       j.smoke = "unknown"; write(JOURNAL, j);
-      await invokeWorker(m, invocation, "run");
-      j.smoke = "complete";
+      await invokeWorker(m, invocation, "run", j);
     }
     fixtureClean = true;
   } catch (error) {
     primary = errorClass(error);
-    if (primary === "worker-terminal") j.smoke = "terminal";
   }
   finally {
     j.cleanupAttempted = true; write(JOURNAL, j);
@@ -296,7 +297,7 @@ async function execute(): Promise<void> {
     }
     if (vendor === "d1" && j.resourceOwned) {
       failed = !await finishD1(j, fixtureClean,
-        () => invokeWorker(m, invocation, "cleanup"), () => removeWorker(m.run));
+        () => invokeWorker(m, invocation, "cleanup", j), () => removeWorker(m.run));
       fixtureClean = j.db_cleanup === "complete";
     }
     j.cleanup = failed || !fixtureClean ? "failed" : "complete";
@@ -308,7 +309,7 @@ async function execute(): Promise<void> {
       worker_cleanup: j.worker_cleanup, db_cleanup: j.db_cleanup }));
   }
   emit(j.state, j.cleanup, primary ?? (j.cleanupError ? "cleanup" : undefined));
-  requirePolicy(!primary && j.cleanup === "complete", "probe-quarantine");
+  requirePolicy(!primary && j.cleanup === "complete", primary ?? "probe-quarantine");
 }
 
 try { await execute(); }
@@ -318,8 +319,8 @@ catch (error) {
   process.exitCode = 1;
 }
 finally {
-  if (phaseLock) {
-    try { unlinkSync(phaseLock); }
+  if (launcherLock) {
+    try { unlinkSync(launcherLock); }
     catch { emit("refused", "inspect-journal", "phase-lock"); process.exitCode = 1; }
   }
 }

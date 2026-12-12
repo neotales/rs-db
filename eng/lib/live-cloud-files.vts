@@ -1,5 +1,6 @@
 // Bounded filesystem effects shared by preparation and integrity verification.
-import { openSync, closeSync, writeFileSync, renameSync, chmodSync } from "node:fs";
+import { openSync, closeSync, writeSync, writeFileSync, renameSync, chmodSync, unlinkSync } from "node:fs";
+import { Buffer } from "node:buffer";
 import { execSync } from "vael:exec";
 
 /** Coreutils streams large files; pinned VaelJS caps BOTH readFile and cumulative Hash input. */
@@ -13,16 +14,35 @@ export function hashFile(path: string): string {
 }
 
 /** Atomic exclusive claim. An abandoned lock requires operator reconciliation. */
-export function claimLock(path: string): void {
+export function claimLock(path: string, record?: unknown): void {
   const fd = openSync(path, "wx", 0o600);
-  closeSync(fd);
+  try {
+    if (record !== undefined) {
+      const bytes = Buffer.from(JSON.stringify(record), "utf8");
+      let offset = 0;
+      while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset, null);
+        if (written <= 0) throw new Error("phase-lock");
+        offset += written;
+      }
+    }
+  } catch (error) {
+    try { unlinkSync(path); } catch {}
+    throw error;
+  } finally { closeSync(fd); }
 }
 
 /** Replace a complete private record; an interrupted write cannot truncate its predecessor. */
 export function atomicJournal(path: string, value: unknown): void {
-  writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
-  chmodSync(`${path}.tmp`, 0o600);
-  renameSync(`${path}.tmp`, path);
+  const tmpPath = `${path}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(value), { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, path);
+  } catch (error) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw error;
+  }
 }
 
 /** Linux ownership checks without the process.getuid/getgid APIs absent in pinned VaelJS. */

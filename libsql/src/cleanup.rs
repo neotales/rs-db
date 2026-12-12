@@ -14,6 +14,7 @@ use tokio::sync::{Notify, Semaphore};
 pub struct RemoteCleanup {
     slots: Arc<Semaphore>,
     pending: AtomicUsize,
+    releasing: AtomicUsize,
     failed: AtomicBool,
     changed: Notify,
     timeout: Duration,
@@ -26,6 +27,7 @@ impl RemoteCleanup {
         Arc::new(Self {
             slots: Arc::new(Semaphore::new(capacity)),
             pending: AtomicUsize::new(0),
+            releasing: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             changed: Notify::new(),
             timeout,
@@ -65,16 +67,20 @@ impl RemoteCleanup {
     /// Keeps admission or other resources until the actual tasks finish or are cancelled.
     /// Cancelling a separate waiter cannot release these resources.
     pub fn retain_until_complete(&self, resource: impl Send + std::fmt::Debug + 'static) {
+        let mut resource = Some(resource);
         let mut retained = self
             .retained
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.pending.load(Ordering::Acquire) != 0 {
-            retained.push(Box::new(resource));
+            retained.push(Box::new(resource.take().expect("present resource")));
         }
+        drop(retained);
+        drop(resource);
     }
 
-    /// Waits for every owned task, returning false if cleanup was aborted.
+    /// Waits for every owned task and retained resource release.
+    /// Returns false if cleanup was aborted.
     pub async fn wait(&self) -> bool {
         loop {
             let notified = self.changed.notified();
@@ -85,7 +91,9 @@ impl RemoteCleanup {
                     .retained
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.pending.load(Ordering::Acquire) == 0 {
+                if self.pending.load(Ordering::Acquire) == 0
+                    && self.releasing.load(Ordering::Acquire) == 0
+                {
                     return !self.failed.load(Ordering::Acquire);
                 }
             }
@@ -114,10 +122,19 @@ impl Drop for Pending {
         if !self.completed {
             self.owner.failed.store(true, Ordering::Release);
         }
-        if self.owner.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            retained.clear();
-        }
+        let resources = if self.owner.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.owner.releasing.fetch_add(1, Ordering::AcqRel);
+            Some(std::mem::take(&mut *retained))
+        } else {
+            None
+        };
         drop(retained);
+        if let Some(resources) = resources {
+            // Arbitrary public retention hooks may reenter this owner from Drop.
+            // Keep waiters pending until their resources have actually been released.
+            drop(resources);
+            self.owner.releasing.fetch_sub(1, Ordering::AcqRel);
+        }
         self.owner.changed.notify_waiters();
     }
 }
@@ -125,6 +142,94 @@ impl Drop for Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Private completion branching: Drop must be allowed to reenter the tracker.
+    #[tokio::test]
+    async fn retained_destructors_reenter_without_holding_the_mutex() {
+        #[derive(Debug)]
+        struct Reentrant {
+            owner: Arc<RemoteCleanup>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Reentrant {
+            fn drop(&mut self) {
+                // try_lock makes the regression fail instead of hanging the suite.
+                assert!(self.owner.retained.try_lock().is_ok());
+                self.owner.retain_until_complete(());
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        let owner = RemoteCleanup::new(1, Duration::from_secs(1));
+        let dropped = Arc::new(AtomicBool::new(false));
+        // Both the no-task and last-task paths must release outside the mutex.
+        owner.retain_until_complete(Reentrant {
+            owner: owner.clone(),
+            dropped: dropped.clone(),
+        });
+        assert!(dropped.swap(false, Ordering::AcqRel));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        owner.spawn(async {
+            let _ = receive.await;
+        });
+        owner.retain_until_complete(Reentrant {
+            owner: owner.clone(),
+            dropped: dropped.clone(),
+        });
+        send.send(()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), owner.wait())
+            .await
+            .unwrap());
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    // Private completion boundary: zero tasks must not wake waiters before Drop finishes.
+    #[test]
+    fn wait_includes_resource_release_outside_the_mutex() {
+        #[derive(Debug)]
+        struct BlockingDrop {
+            started: std::sync::mpsc::SyncSender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+        let owner = RemoteCleanup::new(1, Duration::from_secs(5));
+        let (started, dropping) = std::sync::mpsc::sync_channel(1);
+        let (release, finish) = std::sync::mpsc::sync_channel(1);
+        let cleanup = owner.clone();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    cleanup.spawn(async {});
+                    cleanup.retain_until_complete(BlockingDrop {
+                        started,
+                        release: finish,
+                    });
+                    cleanup.wait().await
+                })
+        });
+        dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let waiting = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(20), owner.wait()).await
+        });
+        release.send(()).unwrap();
+        assert!(
+            waiting.is_err(),
+            "wait returned before retained resources were released"
+        );
+        assert!(worker.join().unwrap());
+        assert!(runtime.block_on(owner.wait()));
+    }
 
     #[test]
     fn runtime_shutdown_is_not_successful_cleanup() {

@@ -39,7 +39,11 @@ fn host(value: &str) -> Result<String> {
     Ok(host.into())
 }
 
-fn manual_context(get: &impl Fn(&str) -> Option<String>, terminal: bool) -> Result<()> {
+fn manual_context(
+    get: &impl Fn(&str) -> Option<String>,
+    terminal: bool,
+    launched: bool,
+) -> Result<()> {
     if get("GITHUB_ACTIONS").is_some() || get("CI").is_some() {
         if get("GITHUB_ACTIONS").as_deref() != Some("true")
             || get("GITHUB_EVENT_NAME").as_deref() != Some("workflow_dispatch")
@@ -48,30 +52,111 @@ fn manual_context(get: &impl Fn(&str) -> Option<String>, terminal: bool) -> Resu
             || get("GITHUB_RUN_ID") != get("LIVE_CLOUD_RUN")
             || get("GITHUB_ACTOR").is_none_or(|actor| actor.is_empty() || actor.ends_with("[bot]"))
             || get("GITHUB_ACTOR") != get("GITHUB_TRIGGERING_ACTOR")
+            || !launched
+            || get("GITHUB_SHA").is_none()
+            || get("GITHUB_SHA") != get("LIVE_CLOUD_SHA")
         {
             return Err("manual-context");
         }
-    } else if !terminal {
+    } else if !terminal && !launched {
         return Err("operator-terminal");
     }
     Ok(())
 }
 
 fn journal_ownership(get: &impl Fn(&str) -> Option<String>, cleanup: bool) -> Result<bool> {
-    let Some(path) = get("LIVE_CLOUD_JOURNAL") else {
-        if get("LIVE_CLOUD_LOCK").is_some() {
-            return Err("journal");
-        }
-        return Ok(false);
-    };
+    #[cfg(unix)]
+    {
+        journal_ownership_at(
+            get,
+            cleanup,
+            &std::env::current_exe().map_err(|_| "journal")?,
+            std::os::unix::process::parent_id(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (get, cleanup);
+        Err("launcher-platform")
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut output, byte| {
+            write!(output, "{byte:02x}").expect("string formatting");
+            output
+        })
+}
+
+// Private branching boundary, exercised offline without connecting or DB replay.
+#[cfg(unix)]
+fn journal_ownership_at(
+    get: &impl Fn(&str) -> Option<String>,
+    cleanup: bool,
+    executable: &std::path::Path,
+    parent_pid: u32,
+) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let path = get("LIVE_CLOUD_JOURNAL").ok_or("journal")?;
     let path = std::path::Path::new(&path);
     let parent = path.parent().ok_or("journal")?;
     let lock = get("LIVE_CLOUD_LOCK").ok_or("journal")?;
+    let directory = std::fs::symlink_metadata(parent).map_err(|_| "journal")?;
+    let executable = std::fs::canonicalize(executable).map_err(|_| "journal")?;
     if path.file_name().and_then(|s| s.to_str()) != Some("journal.json")
         || std::path::Path::new(&lock) != parent.join("phase.lock")
-        || !std::fs::symlink_metadata(&lock)
-            .map_err(|_| "journal")?
-            .is_file()
+        || !parent.is_absolute()
+        || std::fs::canonicalize(parent).map_err(|_| "journal")? != parent
+        || !directory.is_dir()
+        || directory.permissions().mode() & 0o077 != 0
+        || executable != parent.join("stage/turso_cloud")
+    {
+        return Err("journal");
+    }
+    let manifest_path = parent.join("manifest.json");
+    for file in [path, std::path::Path::new(&lock), manifest_path.as_path()] {
+        let metadata = std::fs::symlink_metadata(file).map_err(|_| "journal")?;
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o777 != 0o600
+            || metadata.uid() != directory.uid()
+        {
+            return Err("journal");
+        }
+    }
+    if std::fs::metadata(&executable).map_err(|_| "journal")?.uid() != directory.uid() {
+        return Err("journal");
+    }
+    let stage = std::fs::symlink_metadata(parent.join("stage")).map_err(|_| "journal")?;
+    if !stage.is_dir() || stage.permissions().mode() & 0o077 != 0 || stage.uid() != directory.uid()
+    {
+        return Err("journal");
+    }
+    let manifest_bytes = std::fs::read(manifest_path).map_err(|_| "journal")?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|_| "journal")?;
+    let handoff: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock).map_err(|_| "journal")?)
+            .map_err(|_| "journal")?;
+    let token = get("LIVE_CLOUD_HANDOFF_TOKEN").ok_or("journal")?;
+    let phase = if cleanup { "cleanup" } else { "run" };
+    if token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || handoff["nonce"] != token
+        || parent_pid == 0
+        || handoff["launcher_pid"].as_u64() != Some(u64::from(parent_pid))
+        || handoff["phase"] != phase
+        || get("LIVE_CLOUD_PHASE").as_deref() != Some(phase)
+        || handoff["run_id"].as_str() != get("LIVE_CLOUD_RUN").as_deref()
+        || handoff["revision"].as_str() != get("LIVE_CLOUD_SHA").as_deref()
+        || handoff["manifest_digest"] != sha256(&manifest_bytes)
+        || manifest["sha"] != handoff["revision"]
+        || manifest["run"] != handoff["run_id"]
+        || manifest["target"] != "turso"
+        || manifest["hashes"]["turso_cloud"]
+            != sha256(&std::fs::read(executable).map_err(|_| "journal")?)
     {
         return Err("journal");
     }
@@ -386,8 +471,7 @@ async fn turso_cloud_smoke() {
         authorize(|key| std::env::var(key).ok(), now).expect("authorization refused");
     let get = |key: &str| std::env::var(key).ok();
     let launched = journal_ownership(&get, cleanup).expect("journal ownership refused");
-    manual_context(&get, std::io::stdin().is_terminal() || launched)
-        .expect("manual context refused");
+    manual_context(&get, std::io::stdin().is_terminal(), launched).expect("manual context refused");
     let run = get("LIVE_CLOUD_RUN").expect("run");
     let sha = get("LIVE_CLOUD_SHA").expect("sha");
     // All provider errors collapse to static categories; never print provider diagnostics.
@@ -435,6 +519,8 @@ fn manual_context_refuses_automatic_ci_and_retries() {
         ("GITHUB_TRIGGERING_ACTOR", "reviewer"),
         ("GITHUB_RUN_ID", "synthetic-run"),
         ("LIVE_CLOUD_RUN", "synthetic-run"),
+        ("GITHUB_SHA", "synthetic-sha"),
+        ("LIVE_CLOUD_SHA", "synthetic-sha"),
     ];
     let get = |key: &str| {
         approved
@@ -442,7 +528,8 @@ fn manual_context_refuses_automatic_ci_and_retries() {
             .find(|(k, _)| *k == key)
             .map(|(_, v)| (*v).to_owned())
     };
-    assert!(manual_context(&get, false).is_ok());
+    assert!(manual_context(&get, false, true).is_ok());
+    assert!(manual_context(&get, true, false).is_err());
     for (key, value) in [
         ("GITHUB_EVENT_NAME", "push"),
         ("GITHUB_EVENT_NAME", "pull_request"),
@@ -454,41 +541,176 @@ fn manual_context_refuses_automatic_ci_and_retries() {
         ("GITHUB_ACTOR", "automation[bot]"),
         ("GITHUB_TRIGGERING_ACTOR", "other"),
         ("GITHUB_RUN_ID", "other"),
+        ("GITHUB_SHA", "other"),
     ] {
         assert!(
             manual_context(
                 &|k| if k == key { Some(value.into()) } else { get(k) },
+                true,
                 true
             )
             .is_err()
         );
     }
-    assert!(manual_context(&|k| (k == "CI").then(|| "true".into()), true).is_err());
-    assert!(manual_context(&|_| None, false).is_err());
-    assert!(manual_context(&|_| None, true).is_ok());
+    assert!(manual_context(&|k| (k == "CI").then(|| "true".into()), true, true).is_err());
+    assert!(manual_context(&|_| None, false, false).is_err());
+    assert!(manual_context(&|_| None, true, false).is_ok());
 }
 
-#[test]
-fn launcher_journal_must_own_the_exact_run_phase_and_lock() {
+#[cfg(unix)]
+struct LauncherFixture {
+    directory: tempfile::TempDir,
+    journal: std::path::PathBuf,
+    lock: std::path::PathBuf,
+    executable: std::path::PathBuf,
+    record: serde_json::Value,
+    handoff: serde_json::Value,
+}
+
+#[cfg(unix)]
+fn private_write(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(unix)]
+fn launcher_fixture() -> LauncherFixture {
+    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let journal = directory.path().join("journal.json");
     let lock = directory.path().join("phase.lock");
+    let executable = directory.path().join("stage/turso_cloud");
+    std::fs::create_dir(executable.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        executable.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(&executable, b"offline-binary").unwrap();
+    let manifest_path = directory.path().join("manifest.json");
+    let manifest = serde_json::json!({
+        "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
+        "hashes": { "turso_cloud": sha256(b"offline-binary") }
+    })
+    .to_string();
+    let nonce = "a".repeat(64);
+    let handoff = serde_json::json!({
+        "nonce": nonce, "launcher_pid": std::os::unix::process::parent_id(),
+        "phase": "run", "run_id": "synthetic-run", "revision": "synthetic-sha",
+        "manifest_digest": sha256(manifest.as_bytes())
+    });
+    private_write(&manifest_path, &manifest);
     let record = serde_json::json!({
         "target": "turso", "sha": "synthetic-sha", "run": "synthetic-run",
         "state": "intent", "resourceOwned": true, "cleanupAttempted": false, "cleanup": "pending"
     });
-    let get = |key: &str| match key {
-        "LIVE_CLOUD_JOURNAL" => Some(journal.to_str().unwrap().into()),
-        "LIVE_CLOUD_LOCK" => Some(lock.to_str().unwrap().into()),
-        "LIVE_CLOUD_SHA" => Some("synthetic-sha".into()),
-        "LIVE_CLOUD_RUN" => Some("synthetic-run".into()),
-        _ => None,
+    LauncherFixture {
+        directory,
+        journal,
+        lock,
+        executable,
+        record,
+        handoff,
+    }
+}
+
+#[cfg(unix)]
+impl LauncherFixture {
+    fn get(&self, key: &str) -> Option<String> {
+        match key {
+            "LIVE_CLOUD_JOURNAL" => Some(self.journal.to_str().unwrap().into()),
+            "LIVE_CLOUD_LOCK" => Some(self.lock.to_str().unwrap().into()),
+            "LIVE_CLOUD_SHA" | "GITHUB_SHA" => Some("synthetic-sha".into()),
+            "LIVE_CLOUD_RUN" | "GITHUB_RUN_ID" => Some("synthetic-run".into()),
+            "LIVE_CLOUD_PHASE" => Some("run".into()),
+            "LIVE_CLOUD_HANDOFF_TOKEN" => Some("a".repeat(64)),
+            "GITHUB_ACTIONS" | "CI" => Some("true".into()),
+            "GITHUB_EVENT_NAME" => Some("workflow_dispatch".into()),
+            "GITHUB_REF" => Some("refs/heads/dev".into()),
+            "GITHUB_RUN_ATTEMPT" => Some("1".into()),
+            "GITHUB_ACTOR" | "GITHUB_TRIGGERING_ACTOR" => Some("reviewer".into()),
+            _ => None,
+        }
+    }
+
+    fn check(&self, get: &impl Fn(&str) -> Option<String>, cleanup: bool) -> Result<()> {
+        let launched = journal_ownership_at(
+            get,
+            cleanup,
+            &self.executable,
+            std::os::unix::process::parent_id(),
+        )?;
+        manual_context(get, false, launched)
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn launcher_journal_must_own_the_exact_run_phase_and_lock() {
+    let fixture = launcher_fixture();
+    let LauncherFixture {
+        journal,
+        lock,
+        executable: _,
+        record,
+        handoff,
+        ..
+    } = &fixture;
+    let get = |key: &str| fixture.get(key);
+    let check = |get: &dyn Fn(&str) -> Option<String>, cleanup| {
+        let get = |key: &str| get(key);
+        fixture.check(&get, cleanup)
     };
-    std::fs::write(&journal, record.to_string()).unwrap();
-    assert!(journal_ownership(&get, false).is_err());
-    std::fs::write(&lock, "").unwrap();
-    assert_eq!(journal_ownership(&get, false), Ok(true));
-    assert!(journal_ownership(&get, true).is_err());
+    private_write(journal, &record.to_string());
+    assert!(check(&get, false).is_err());
+    private_write(lock, "");
+    assert!(check(&get, false).is_err(), "empty lock is not ownership");
+    private_write(lock, &handoff.to_string());
+    assert!(check(&get, false).is_ok());
+    assert!(check(&get, true).is_err());
+    for (key, value) in [
+        ("nonce", serde_json::json!("b".repeat(64))),
+        ("launcher_pid", serde_json::json!(0)),
+        ("launcher_pid", serde_json::json!(std::process::id())),
+        ("phase", serde_json::json!("cleanup")),
+        ("run_id", serde_json::json!("stale-run")),
+        ("revision", serde_json::json!("stale-sha")),
+        ("manifest_digest", serde_json::json!("stale-manifest")),
+    ] {
+        let mut edited = handoff.clone();
+        edited[key] = value;
+        private_write(lock, &edited.to_string());
+        assert!(check(&get, false).is_err(), "{key}");
+    }
+    private_write(lock, &handoff.to_string());
+    for key in [
+        "LIVE_CLOUD_HANDOFF_TOKEN",
+        "GITHUB_SHA",
+        "LIVE_CLOUD_LOCK",
+        "LIVE_CLOUD_JOURNAL",
+    ] {
+        assert!(
+            check(&|k| if k == key { None } else { get(k) }, false).is_err(),
+            "{key}"
+        );
+        assert!(
+            check(
+                &|k| if k == key {
+                    Some("mismatched".into())
+                } else {
+                    get(k)
+                },
+                false
+            )
+            .is_err(),
+            "{key}"
+        );
+    }
+    assert!(
+        journal_ownership_at(&get, false, journal, std::os::unix::process::parent_id()).is_err()
+    );
     for (key, value) in [
         ("run", serde_json::json!("other")),
         ("sha", serde_json::json!("other")),
@@ -499,9 +721,63 @@ fn launcher_journal_must_own_the_exact_run_phase_and_lock() {
     ] {
         let mut edited = record.clone();
         edited[key] = value;
-        std::fs::write(&journal, edited.to_string()).unwrap();
-        assert!(journal_ownership(&get, false).is_err());
+        private_write(journal, &edited.to_string());
+        assert!(check(&get, false).is_err());
     }
+    private_write(journal, &record.to_string());
+    std::fs::remove_file(journal).unwrap();
+    assert!(check(&get, false).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn launcher_cleanup_handoff_and_private_staging_are_verified() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = launcher_fixture();
+    let LauncherFixture {
+        journal,
+        lock,
+        executable,
+        record,
+        handoff,
+        ..
+    } = &fixture;
+    let get = |key: &str| fixture.get(key);
+    let check = |get: &dyn Fn(&str) -> Option<String>, cleanup| {
+        let get = |key: &str| get(key);
+        fixture.check(&get, cleanup)
+    };
+    let mut cleanup_record = record.clone();
+    cleanup_record["cleanupAttempted"] = serde_json::json!(true);
+    let mut cleanup_handoff = handoff.clone();
+    cleanup_handoff["phase"] = serde_json::json!("cleanup");
+    private_write(journal, &cleanup_record.to_string());
+    private_write(lock, &cleanup_handoff.to_string());
+    assert!(
+        check(
+            &|k| if k == "LIVE_CLOUD_PHASE" {
+                Some("cleanup".into())
+            } else {
+                get(k)
+            },
+            true
+        )
+        .is_ok()
+    );
+    private_write(lock, &handoff.to_string());
+    private_write(journal, &record.to_string());
+    std::fs::write(executable, b"modified").unwrap();
+    assert!(check(&get, false).is_err());
+    std::fs::write(executable, b"offline-binary").unwrap();
+    std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(check(&get, false).is_err());
+    private_write(lock, &handoff.to_string());
+    std::fs::set_permissions(
+        fixture.directory.path(),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(check(&get, false).is_err());
 }
 
 #[tokio::test]

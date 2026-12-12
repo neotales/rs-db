@@ -56,6 +56,7 @@ test('missing sentinel fails closed and never emits provider text', async () => 
     assert.equal(response.status, 409);
     const result = await response.json();
     assert.equal(result.stage, 'quarantine');
+    assert.equal(result.db_settled, undefined);
     assert.equal(result.statements, 1);
     assert.ok(!JSON.stringify(result).includes('SQLITE'));
   } finally { await mf.dispose(); }
@@ -71,6 +72,8 @@ test('real shared probe, precise budget, empty header, one-use claim and cleanup
     assert.equal(response.status, 200, JSON.stringify(result));
     assert.equal(result.complete, true);
     assert.equal(result.revision, sha);
+    assert.equal(result.run_id, run);
+    assert.equal(result.db_settled, true);
     assert.equal(result.statements, 12);
     assert.deepEqual((await db.prepare("SELECT name FROM sqlite_schema WHERE name='probe_people'").all()).results, []);
     const cleanup = await request(mf, { 'x-vet-phase': 'cleanup' });

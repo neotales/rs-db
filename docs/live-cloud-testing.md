@@ -100,8 +100,12 @@ signing off the previous run. Never clear a marker to make a retry work.
 Turso atomically inserts each run ID into `rs_db_vet_claims` before fixture
 mutation. A duplicate run fails even on direct binary invocation. Cleanup
 requires the matching run and revision and claims `cleaned` once. Launcher
-invocations must also match the locked local phase journal. Direct invocations
-must pass the same manual CI context or run from an operator terminal.
+invocations must also match the private staged executable, manifest and journal.
+Each child requires a fresh phase-lock nonce, the live launcher as its direct
+parent, and matching run, phase, revision and manifest digest. The launcher
+removes the handoff immediately after the child exits. Direct invocations without
+this handoff are refused, including from a terminal. Actions additionally
+requires `GITHUB_SHA` to match the approved revision.
 
 ## Prepare, approve, run, cleanup
 
@@ -176,10 +180,11 @@ secrets and approvals. Neither receives the other's scope.
 | Deadline | 90s including cleanup; outer smoke cutoff 70s | bounded deployment and 10s HTTP calls; expiry ≤1h |
 | Invocation | one exact prebuilt ignored test; cleanup-only if needed | ≤2 authenticated POSTs: smoke and, only if needed, cleanup |
 
-Turso uses one sequential lease at a time, checks the permanent sentinel,
-pre-drops only its reserved table, renders a tiny SchemaPlan, inserts two rows,
+Turso uses one sequential lease at a time, checks the permanent sentinel and
+claims the run. Normal smoke creates its reserved fixture through a tiny SchemaPlan, inserts two rows,
 performs typed bounded selection, verifies rollback, commits and reads on a fresh
-session, drops and independently checks absence. Connection `SELECT 1`,
+session, drops and independently checks absence. Only cleanup pre-drops the
+reserved fixture after claiming cleanup ownership. Connection `SELECT 1`,
 BEGIN/COMMIT/ROLLBACK are charged before dispatch. Protocol close is not SQL.
 No Docker fallback, faults, negative auth or savepoint stress runs against cloud.
 
@@ -205,8 +210,10 @@ if teardown succeeds. A failed teardown fails the run.
 
 On timeout, unknown write/commit, cancellation, failed cleanup or quota anomaly:
 
-D1 smoke timeout or lost response does not establish Worker termination. Do not
-race that request with SQL cleanup. The launcher removes the ephemeral script
+D1 smoke timeout, lost response or generic `quarantine` does not establish
+database settlement, even after the Worker handler unwinds. SQL cleanup requires
+explicit positive settlement evidence bound to the same run and revision; never
+race an uncertain write with SQL cleanup. The launcher removes the ephemeral script
 separately and records `worker_cleanup=removed` and
 `db_cleanup=unverified_quarantined`, never `cleanup=complete`. Script removal
 is not a database cancellation fence. Independent operator reconciliation must

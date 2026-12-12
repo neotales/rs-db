@@ -693,9 +693,13 @@ impl Compiler<'_> {
                 self.has_code = true;
                 Ok(index + 3)
             }
-            _ if index
-                .checked_sub(1)
-                .is_some_and(|prev| is_ident_byte(self.bytes[prev])) =>
+            _ if index.checked_sub(1).is_some_and(|prev| {
+                if self.dialect == Dialect::Postgres {
+                    is_pg_ident_cont(self.bytes[prev])
+                } else {
+                    is_ident_byte(self.bytes[prev])
+                }
+            }) =>
             {
                 Err(invalid())
             }
@@ -1065,7 +1069,18 @@ mod tests {
             assert!(compile("SELECT :bar", &Params::Named(&map), dialect).is_ok());
             assert!(compile("SELECT @bar", &Params::Named(&map), dialect).is_ok());
         }
-        for sql in ["SELECT payload@>'{}'", "SELECT payload@@'x'"] {
+        for sql in ["SELECT café@bar", "SELECT foo$@bar"] {
+            assert!(compile(sql, &Params::Named(&map), Dialect::Postgres).is_err());
+        }
+        for sql in [
+            "SELECT payload@>'{}'",
+            "SELECT payload@@'x'",
+            "SELECT café@>'{}'",
+            "SELECT foo$@@'x'",
+            "SELECT '{}' <@ payload",
+            "SELECT payload@?'x'",
+            "SELECT payload@-@'x'",
+        ] {
             assert!(compile(sql, &Params::Indexed(&[]), Dialect::Postgres).is_ok());
         }
     }

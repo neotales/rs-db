@@ -85,10 +85,31 @@ export interface Journal {
   worker_cleanup?: "removed" | "failed";
   db_cleanup?: "complete" | "failed" | "unverified_quarantined";
   smoke?: "not_started" | "unknown" | "terminal" | "complete";
+  settled?: { run: string; sha: string };
+}
+/** Only positive, run-bound settlement evidence permits another SQL request.
+ * Handler unwinding (including WriteOutcomeUnknown) is not database settlement.
+ */
+export function classifyD1Response(journal: Journal, status: number,
+  body: Record<string, unknown>, phase: string): "complete" | "terminal" | "unknown" {
+  const settled = body.stage === phase && body.run_id === journal.run
+    && body.revision === journal.sha && body.db_settled === true;
+  const complete = settled && status >= 200 && status < 300 && body.complete === true
+    && Number.isSafeInteger(body.statements) && Number(body.statements) > 0
+    && Number(body.statements) <= (phase === "run" ? 12 : 4);
+  const outcome = complete ? "complete"
+    : settled && body.complete === false ? "terminal" : "unknown";
+  if (phase === "run") {
+    journal.smoke = outcome;
+    delete journal.settled;
+    if (outcome !== "unknown") journal.settled = { run: journal.run, sha: journal.sha };
+  }
+  return outcome;
 }
 /** Unknown completion is never authority to race another SQL request. */
 export function d1CleanupAllowed(journal: Journal): boolean {
-  return journal.smoke === "terminal";
+  return journal.smoke === "terminal" && journal.settled?.run === journal.run
+    && journal.settled?.sha === journal.sha;
 }
 export function d1CleanupResult(journal: Journal, fixtureClean: boolean, workerRemoved: boolean): void {
   journal.worker_cleanup = workerRemoved ? "removed" : "failed";

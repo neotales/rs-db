@@ -1,6 +1,6 @@
 import assert from "vael:assert";
 import { run, test } from "vael:test";
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, lstatSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
@@ -9,10 +9,11 @@ import { execSync } from "vael:exec";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { CONFIRM, SECRET_KEYS, preparePolicy, contextPolicy, identity, tursoHost, approvalPolicy,
   artifactPolicy, cleanupNeeded, cleanupPolicy, dispatchPolicy, budget, resultPolicy, digest, target, snapshotEnv,
-  d1CleanupAllowed, finishD1, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
+  classifyD1Response, d1CleanupAllowed, finishD1, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const TEMP = process.env.TMPDIR || os.tmpdir();
+// TMP/TEMP also permit testing with TMPDIR absent without using OS-default scratch.
+const TEMP = process.env.TMPDIR || process.env.TMP || process.env.TEMP || os.tmpdir();
 const read = (name: string) => readFileSync(join(ROOT, name), "utf8");
 function refuses(fn: () => unknown): void {
   let refused = false;
@@ -111,6 +112,21 @@ test("large executable hashing is bounded and phase locks are exclusive", () => 
     refuses(() => claimLock(lock));
     assert.strictEquals(lstatSync(lock).mode & 0o077, 0);
     assert.strictEquals(unixOwner(lock), unixIdentity().uid);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test("launcher handoff lock records bind to the direct child's live parent PID", () => {
+  const dir = mkdtempSync(join(TEMP, "handoff-unit-"));
+  try {
+    const path = join(dir, "phase.lock");
+    const record = { nonce: "a".repeat(64), launcher_pid: process.pid, phase: "run",
+      run_id: expected.run, revision: expected.sha, manifest_digest: digest("manifest") };
+    claimLock(path, record);
+    refuses(() => claimLock(path, { ...record, phase: "cleanup" }));
+    assert.strictEquals(JSON.stringify(JSON.parse(readFileSync(path, "utf8"))), JSON.stringify(record));
+    assert.strictEquals(lstatSync(path).mode & 0o777, 0o600);
+    const child = execSync(["sh", "-c", 'printf "%s" "$PPID"'], { stdout: "piped", stderr: "piped" });
+    assert.ok(child.success);
+    assert.strictEquals(Number(child.text()), record.launcher_pid);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("journal prevents replay and cleanup without ownership", () => {
@@ -236,8 +252,73 @@ test("D1 lost response quarantines DB independently of Worker removal", async ()
     assert.strictEquals(j.cleanup, "failed");
     assert.strictEquals(j.state, "quarantine");
     assert.strictEquals(j.primaryError, "deadline");
-    assert.strictEquals(d1CleanupAllowed({ ...j, smoke: "terminal" }), true);
+    assert.strictEquals(d1CleanupAllowed({ ...j, smoke: "terminal" }), false);
   }
+});
+test("Worker uncertain binding write through launcher classifier deletes ONLY the Worker", async () => {
+  // Execute the real JS handler and binding facade with an uncertain write at
+  // the WASM boundary. No network, WASM build, credentials, or cloud DB required.
+  const source = read("dbapi-d1/hosted-vetting/index.js")
+    .replace(/^import .*;\n/gm, "")
+    .replace("export function budgetBinding", "function budgetBinding")
+    .replace("export default", "return");
+  const effects: string[] = [];
+  const worker = new Function("init", "wasm", "authorize", "hosted_probe", "Response", source)(
+    async () => {}, {}, () => true,
+    async (db: { prepare: (sql: string) => { run: () => Promise<void> } }) => {
+      await db.prepare("synthetic write").run();
+    },
+    { json: (body: Record<string, unknown>, options?: { status: number }) =>
+      ({ body, status: options?.status ?? 200 }) },
+  );
+  const response = await worker.fetch({
+    method: "POST", headers: { get: (key: string) => key === "x-vet-phase" ? "run" : "" },
+  }, {
+    RUN_ID: expected.run, BUILD_SHA: expected.sha, DB: {
+      prepare() { return { async run() {
+        effects.push("binding-write");
+        throw new Error("WriteOutcomeUnknown");
+      } }; },
+    },
+  });
+  assert.strictEquals(response.status, 409);
+  assert.strictEquals(response.body.stage, "quarantine");
+  assert.strictEquals(response.body.statements, 1);
+  const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
+    resourceOwned: true, cleanupAttempted: true, cleanup: "pending" };
+  assert.strictEquals(classifyD1Response(j, response.status, response.body, "run"), "unknown");
+  j.primaryError = "worker-outcome-unknown";
+  assert.strictEquals(await finishD1(j, false,
+    async () => { effects.push("sql-cleanup"); },
+    async () => { effects.push("worker-remove"); }), false);
+  assert.strictEquals(effects.join(","), "binding-write,worker-remove");
+  assert.strictEquals(j.worker_cleanup, "removed");
+  assert.strictEquals(j.db_cleanup, "unverified_quarantined");
+  assert.strictEquals(j.state, "quarantine");
+  assert.strictEquals(j.primaryError, "worker-outcome-unknown");
+});
+test("D1 settlement evidence must be positive and bound to the exact run and revision", () => {
+  const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
+    resourceOwned: true, cleanupAttempted: true, cleanup: "pending" };
+  const body = { stage: "run", run_id: j.run, revision: j.sha,
+    complete: false, db_settled: true };
+  for (const edit of [{ db_settled: false }, { db_settled: undefined }, { run_id: "other" },
+    { revision: "other" }, { stage: "quarantine" }, { stage: "cleanup" }]) {
+    assert.strictEquals(classifyD1Response(j, 409, { ...body, ...edit }, "run"), "unknown");
+    assert.strictEquals(d1CleanupAllowed(j), false);
+  }
+  assert.strictEquals(classifyD1Response(j, 409, body, "run"), "terminal");
+  assert.strictEquals(d1CleanupAllowed(j), true);
+  assert.strictEquals(classifyD1Response(j, 200, { ...body, complete: true, statements: 12 }, "run"), "complete");
+});
+test("failed atomic rename removes the private temporary sibling", () => {
+  const dir = mkdtempSync(join(TEMP, "journal-failure-"));
+  try {
+    const path = join(dir, "occupied");
+    mkdirSync(path);
+    refuses(() => atomicJournal(path, { private: "synthetic" }));
+    assert.strictEquals(existsSync(`${path}.tmp`), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("atomic journal replacement preserves a complete private record", () => {
   const dir = mkdtempSync(join(TEMP, "journal-unit-"));
@@ -253,7 +334,9 @@ test("atomic journal replacement preserves a complete private record", () => {
 });
 test("D1 terminal failure permits ordered SQL cleanup, not a removal success shortcut", async () => {
   const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "quarantine",
-    resourceOwned: true, cleanupAttempted: true, cleanup: "pending", smoke: "terminal", primaryError: "worker-terminal" };
+    resourceOwned: true, cleanupAttempted: true, cleanup: "pending", primaryError: "worker-terminal" };
+  assert.strictEquals(classifyD1Response(j, 409, { stage: "run", run_id: j.run,
+    revision: j.sha, complete: false, db_settled: true }, "run"), "terminal");
   const effects: string[] = [];
   assert.strictEquals(await finishD1(j, false,
     async () => { effects.push("sql-cleanup"); },
