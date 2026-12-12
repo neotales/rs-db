@@ -183,33 +183,49 @@ impl SchemaMigration {
     /// Returns [`Error::UnsupportedSchema`], [`Error::InvalidSchema`], or
     /// [`Error::InvalidDefinition`] when compilation or validation fails.
     pub fn compile(&self, dialect: impl Into<neotales_dbapi::Dialect>) -> Result<Migration, Error> {
+        self.compile_with_options(dialect, &SchemaCompileOptions::default())
+    }
+
+    /// Compiles with opt-in schema rendering defaults in both directions.
+    ///
+    /// # Errors
+    /// Returns schema compilation or migration-definition errors.
+    pub fn compile_with_options(
+        &self,
+        dialect: impl Into<SchemaDialect>,
+        options: &SchemaCompileOptions,
+    ) -> Result<Migration, Error> {
         let dialect = dialect.into();
-        let migration = match &self.down {
-            DownMode::Auto => {
-                Migration::from_schema_plan(self.version, &self.name, dialect, &self.up)?
-            }
-            DownMode::Explicit(down_plan) => Migration::from_schema_plan_with_down(
-                self.version,
-                &self.name,
-                dialect,
-                &self.up,
-                Some(down_plan),
-            )?,
+        let (up, down) = match &self.down {
+            DownMode::Auto => self
+                .up
+                .to_migration_scripts_with_options(dialect, options)
+                .map_err(|err| map_schema_err(&err))?,
+            DownMode::Explicit(down_plan) => (
+                self.up
+                    .to_script_with_options(dialect, options)
+                    .map_err(|err| map_schema_err(&err))?,
+                Some(
+                    down_plan
+                        .to_script_with_options(dialect, options)
+                        .map_err(|err| map_schema_err(&err))?,
+                ),
+            ),
             DownMode::ExplicitSql(down_sql) => {
                 let up_sql = self
                     .up
-                    .to_script(dialect)
+                    .to_script_with_options(dialect, options)
                     .map_err(|err| map_schema_err(&err))?;
-                Migration::new(self.version, &self.name, up_sql, Some(down_sql.clone()))?
+                (up_sql, Some(down_sql.clone()))
             }
-            DownMode::Irreversible => Migration::from_schema_plan_with_down(
-                self.version,
-                &self.name,
-                dialect,
-                &self.up,
+            DownMode::Irreversible => (
+                self.up
+                    .to_script_with_options(dialect, options)
+                    .map_err(|err| map_schema_err(&err))?,
                 None,
-            )?,
+            ),
         };
+        let migration = Migration::new(self.version, &self.name, up, down)?;
         Ok(if self.baseline {
             migration.into_baseline()
         } else {
@@ -259,11 +275,23 @@ impl SchemaMigrations {
         &self,
         dialect: impl Into<neotales_dbapi::Dialect>,
     ) -> Result<Migrations, Error> {
+        self.compile_with_options(dialect, &SchemaCompileOptions::default())
+    }
+
+    /// Compiles all definitions with the same opt-in defaults.
+    ///
+    /// # Errors
+    /// Returns compilation or ordering/uniqueness errors.
+    pub fn compile_with_options(
+        &self,
+        dialect: impl Into<SchemaDialect>,
+        options: &SchemaCompileOptions,
+    ) -> Result<Migrations, Error> {
         let dialect = dialect.into();
         let compiled = self
             .items
             .iter()
-            .map(|item| item.compile(dialect))
+            .map(|item| item.compile_with_options(dialect, options))
             .collect::<Result<Vec<_>, _>>()?;
         Migrations::new(compiled)
     }

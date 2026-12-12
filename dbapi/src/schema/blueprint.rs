@@ -206,6 +206,9 @@ pub struct IndexColumn {
     pub name: String,
     /// Optional explicit sort order (`ASC` or `DESC`).
     pub direction: Option<IndexDirection>,
+    /// MySQL/MariaDB secondary-index prefix in characters for text or bytes for binary.
+    /// Zero is invalid; all other dialects and primary keys reject prefixes.
+    pub prefix_len: Option<u32>,
 }
 
 impl IndexColumn {
@@ -215,6 +218,7 @@ impl IndexColumn {
         Self {
             name: name.into(),
             direction: None,
+            prefix_len: None,
         }
     }
 
@@ -224,8 +228,29 @@ impl IndexColumn {
         Self {
             name: name.into(),
             direction: Some(direction),
+            prefix_len: None,
         }
     }
+
+    /// Index only the first `length` characters or bytes (MySQL/MariaDB).
+    #[must_use]
+    pub const fn prefix(mut self, length: u32) -> Self {
+        self.prefix_len = Some(length);
+        self
+    }
+}
+
+/// Policy for partial indexes on engines without predicate support.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PartialIndexFallback {
+    /// Reject the index.
+    #[default]
+    Error,
+    /// On MySQL/MariaDB ordinary or unique secondary indexes, emit a full non-unique
+    /// lookup index, retaining its original name, order and prefixes.
+    /// Callers must enforce live-row uniqueness in their write transaction.
+    /// Without a predicate, or on engines supporting partial indexes, nothing changes.
+    DropPredicateNonUnique,
 }
 
 /// Conventional index/constraint name: `{table}_{columns}_{suffix}`, lowercase, `-` and `.` mapped to `_`.
@@ -479,6 +504,7 @@ pub(crate) enum ColumnPosition {
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ColumnDefinition {
+    pub(crate) indexed_string: bool,
     pub(crate) name: String,
     pub(crate) kind: ColumnType,
     pub(crate) nullable: bool,
@@ -503,6 +529,7 @@ pub struct ColumnDefinition {
 impl ColumnDefinition {
     const fn new(name: String, kind: ColumnType) -> Self {
         Self {
+            indexed_string: false,
             name,
             kind,
             nullable: false,
@@ -841,11 +868,23 @@ pub struct IndexDefinition {
     pub(crate) online: bool,
     pub(crate) if_not_exists: bool,
     pub(crate) where_expr: Option<Expr>,
+    pub(crate) partial_fallback: PartialIndexFallback,
     pub(crate) include: Vec<String>,
     pub(crate) lock: Option<Lock>,
 }
 
 impl IndexDefinition {
+    // PostgreSQL emits these unique definitions as indexes rather than constraints.
+    fn drop_kind(&self) -> IndexKind {
+        if self.kind == IndexKind::Unique
+            && (self.where_expr.is_some() || !self.include.is_empty() || self.if_not_exists)
+        {
+            IndexKind::Index
+        } else {
+            self.kind
+        }
+    }
+
     pub(crate) fn new(kind: IndexKind, columns: Vec<String>) -> Self {
         Self {
             kind,
@@ -856,9 +895,22 @@ impl IndexDefinition {
             online: false,
             if_not_exists: false,
             where_expr: None,
+            partial_fallback: PartialIndexFallback::Error,
             include: Vec::new(),
             lock: None,
         }
+    }
+
+    /// Replaces the ordered index column list, retaining each column's prefix and direction.
+    pub fn columns(&mut self, columns: impl IntoIterator<Item = IndexColumn>) -> &mut Self {
+        self.columns = columns.into_iter().collect();
+        self
+    }
+
+    /// Sets the policy for unsupported partial indexes.
+    pub const fn partial_index_fallback(&mut self, policy: PartialIndexFallback) -> &mut Self {
+        self.partial_fallback = policy;
+        self
     }
 
     /// Sets an explicit name instead of the conventional `{table}_{columns}_{kind}`.
@@ -1313,6 +1365,21 @@ impl Blueprint {
     /// Adds a variable-length string column (default 255).
     pub fn string(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.push_column(name, ColumnType::String(255))
+    }
+
+    /// Defines a string with an MSSQL-only 450 UTF-16-code-unit index-key cap.
+    ///
+    /// Later `.length()` calls retain the cap. Zero lengths are invalid at compilation.
+    /// This does not create an index or guarantee a composite index's size.
+    pub fn indexed_string(
+        &mut self,
+        name: impl Into<String>,
+        length: u32,
+    ) -> &mut ColumnDefinition {
+        let column = self.string(name);
+        column.length(length);
+        column.indexed_string = true;
+        column
     }
 
     /// Adds a tiny text column.
@@ -2003,6 +2070,19 @@ pub struct CreateIndex {
 }
 
 impl CreateIndex {
+    /// Replaces the ordered index columns.
+    #[must_use]
+    pub fn columns(mut self, columns: impl IntoIterator<Item = IndexColumn>) -> Self {
+        self.index.columns(columns);
+        self
+    }
+
+    /// Sets the policy for unsupported partial indexes.
+    #[must_use]
+    pub const fn partial_index_fallback(mut self, policy: PartialIndexFallback) -> Self {
+        self.index.partial_index_fallback(policy);
+        self
+    }
     /// Creates a non-unique index builder on `table(columns)`.
     #[must_use]
     pub fn new(table: impl IntoSchemaTable, columns: impl IntoColumns) -> Self {
@@ -2114,6 +2194,7 @@ impl CreateIndex {
 
 /// Standalone `DROP INDEX` builder.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent SQL modifiers plus inverse provenance.
 pub struct DropIndex {
     pub(crate) table: TableRef,
     pub(crate) kind: IndexKind,
@@ -2121,6 +2202,7 @@ pub struct DropIndex {
     pub(crate) if_exists: bool,
     pub(crate) concurrently: bool,
     pub(crate) cascade: bool,
+    pub(crate) auto_drop: bool,
 }
 
 impl DropIndex {
@@ -2134,6 +2216,7 @@ impl DropIndex {
             if_exists: false,
             concurrently: false,
             cascade: false,
+            auto_drop: false,
         }
     }
 
@@ -2504,7 +2587,8 @@ impl SchemaOp {
                     DropIndex::new(&create.table, name)
                 }
                 .if_exists();
-                drop.kind = create.index.kind;
+                drop.kind = create.index.drop_kind();
+                drop.auto_drop = true;
                 Some(Self::DropIndex(drop))
             }
             Self::RenameIndex(rename) => Some(Self::RenameIndex(RenameIndex::new(
@@ -2637,7 +2721,7 @@ fn reverse_alter(blueprint: &Blueprint) -> Option<AlterTable> {
                         }
                     };
                     rev.commands.push(Command::DropIndex {
-                        kind: index.kind,
+                        kind: index.drop_kind(),
                         name,
                     });
                 }

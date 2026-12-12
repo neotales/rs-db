@@ -115,6 +115,25 @@ assert_eq!(manifest.baseline().version(), 10);
 # Ok::<(), neotales_migration::Error>(())
 ```
 
+## Schema defaults and existing ledgers
+
+`SchemaMigration::compile_with_options` and `SchemaMigrations::compile_with_options`
+accept `SchemaCompileOptions`. Qualifiers are opt-in: use
+`default_schema(SchemaDialect::Postgres, Ident::new("public")?)` for the PostgreSQL
+runner's `SET LOCAL search_path = pg_catalog`, or `dbo` for MSSQL. Explicit qualifiers
+win. `mssql_restrict_as_no_action()` is a separate opt-in action mapping.
+
+Generated MSSQL column-drop rollback SQL now removes default constraints first. **This
+changes migration checksums.** Before upgrading, snapshot deployed up/down bytes and
+retain affected definitions as `Migration::new` with those exact bytes. Apply new
+defaults/options only to new versions. Never rewrite a ledger; raw legacy rollback
+scripts still have to pass the provider's preflight gate.
+
+`Seeder` and `Seeders` run only when explicitly invoked with a borrowed `Executor`.
+They do not own connections or participate in planning, checksums, or startup.
+Execution is serial and stops at the first unchanged error. Repeated calls repeat
+the work; the caller supplies idempotency and a transaction for atomicity.
+
 ## Licence 📜
 
 [MIT](LICENSE.md)

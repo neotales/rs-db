@@ -250,5 +250,139 @@ async fn live_mssql_blueprint_migrations_up_and_down() {
     assert!(!pool.schema().has_table("posts").await.unwrap());
     assert!(!pool.schema().has_table("authors").await.unwrap());
 
+    verify_wp1_defaults_and_guarded_indexes(&pool).await;
     pool.close().await;
+}
+
+async fn verify_wp1_defaults_and_guarded_indexes(pool: &MssqlPoolProvider) {
+    use neotales_dbapi::query::Ident;
+    use neotales_migration::{Migration, Migrations, SchemaCompileOptions};
+
+    pool.schema().create_schema("wp1").await.unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    session.execute_trusted_script_async(
+        "CREATE TABLE [dbo].[same_name] ([id] int NOT NULL); CREATE TABLE [wp1].[same_name] ([id] int NOT NULL);",
+        QueryOptions::new(),
+    ).await.unwrap();
+    drop(session);
+    let options = SchemaCompileOptions::default()
+        .default_schema(neotales_dbapi::Dialect::Mssql, Ident::new("wp1").unwrap());
+    let migrations = SchemaMigrations::new()
+        .migration(1, "defaults", |builder| {
+            builder.table("same_name", |table| {
+                table.integer("first").default(1);
+                table.string("second").length(40).default("two");
+                table.integer("plain").nullable();
+            })
+        })
+        .compile_with_options(Dialect::Mssql, &options)
+        .unwrap();
+    let backend = SqlServerBackend::new("dbo", "wp1_history", Duration::from_secs(5)).unwrap();
+    // Existing tables are deliberately caller-owned, not adopted by this column-only migration.
+    backend
+        .up(pool, "wp1", &migrations, "fp", &[])
+        .await
+        .unwrap();
+    assert!(
+        pool.schema()
+            .has_columns("wp1.same_name", ["first", "second", "plain"])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !pool
+            .schema()
+            .has_column("dbo.same_name", "first")
+            .await
+            .unwrap()
+    );
+    verify_wp1_guard_and_named_default(pool, &options).await;
+    // Drop the test index via the supported schema path before removing its column.
+    pool.schema()
+        .drop_index("wp1.same_name", "guarded")
+        .await
+        .unwrap();
+    backend
+        .down(pool, "wp1", &migrations, "fp", 1, &[])
+        .await
+        .unwrap();
+    for column in ["first", "second", "plain"] {
+        assert!(
+            !pool
+                .schema()
+                .has_column("wp1.same_name", column)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        pool.schema()
+            .has_column("dbo.same_name", "id")
+            .await
+            .unwrap()
+    );
+    pool.schema()
+        .table("wp1.same_name", |table| {
+            table.integer("direct").default(5);
+        })
+        .await
+        .unwrap();
+    pool.schema()
+        .table("wp1.same_name", |table| {
+            table.drop_column("direct");
+        })
+        .await
+        .unwrap();
+    assert!(
+        !pool
+            .schema()
+            .has_column("wp1.same_name", "direct")
+            .await
+            .unwrap()
+    );
+
+    let altered = migrations.as_slice()[0]
+        .down()
+        .unwrap()
+        .replace("DECLARE @ddl", "DECLARE @altered");
+    let invalid =
+        Migrations::new(vec![Migration::new(1, "altered", altered, None).unwrap()]).unwrap();
+    assert!(
+        backend
+            .up(pool, "invalid", &invalid, "fp", &[])
+            .await
+            .is_err()
+    );
+}
+
+async fn verify_wp1_guard_and_named_default(
+    pool: &MssqlPoolProvider,
+    options: &neotales_migration::SchemaCompileOptions,
+) {
+    use neotales_dbapi::schema::prelude::*;
+    let guard = SchemaBuilder::new()
+        .op(CreateIndex::new("same_name", "first")
+            .name("guarded")
+            .unique()
+            .if_not_exists())
+        .build()
+        .to_script_with_options(neotales_dbapi::Dialect::Mssql, options)
+        .unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    session
+        .execute_trusted_script_async(&guard, QueryOptions::new())
+        .await
+        .unwrap();
+    session
+        .execute_trusted_script_async(&guard, QueryOptions::new())
+        .await
+        .unwrap();
+    let named_default = format!(
+        "{}N'[wp1].[same_name]', N'second'; ALTER TABLE [wp1].[same_name] ADD CONSTRAINT [named_default] DEFAULT N'two' FOR [second];",
+        neotales_dbapi::schema::DROP_DEFAULT_PREFIX
+    );
+    session
+        .execute_trusted_script_async(&named_default, QueryOptions::new())
+        .await
+        .unwrap();
 }

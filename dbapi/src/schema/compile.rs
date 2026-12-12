@@ -13,9 +13,9 @@ use super::blueprint::{
     AlterTable, Blueprint, ColumnDefinition, ColumnPosition, ColumnType, ColumnValue, Command,
     CreateIndex, CreateSchema, CreateTable, CreateView, Deferral, DropIndex, DropSchema, DropTable,
     DropView, EnsureExtension, ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection,
-    IndexKind, IntegerSize, Lock, RenameIndex, RenameTable, SchemaOp, TextSize, TruncateTable,
-    conventional_index_name, ensure_non_empty, validate_name, validate_sql_token,
-    validate_table_ref,
+    IndexKind, IntegerSize, Lock, PartialIndexFallback, RenameIndex, RenameTable, SchemaOp,
+    TextSize, TruncateTable, conventional_index_name, ensure_non_empty, validate_name,
+    validate_sql_token, validate_table_ref,
 };
 use super::sqlite::{Rebuild, SqliteTask};
 
@@ -26,7 +26,15 @@ pub(crate) enum Step {
 }
 
 pub(crate) fn render_sql_only(dialect: Dialect, op: &SchemaOp) -> Result<Vec<String>, DbError> {
-    let steps = plan(dialect, op)?;
+    render_sql_only_with_options(dialect, op, &super::SchemaCompileOptions::default())
+}
+
+pub(crate) fn render_sql_only_with_options(
+    dialect: Dialect,
+    op: &SchemaOp,
+    options: &super::SchemaCompileOptions,
+) -> Result<Vec<String>, DbError> {
+    let steps = plan_with_options(dialect, op, options)?;
     steps
         .into_iter()
         .map(|step| match step {
@@ -37,8 +45,18 @@ pub(crate) fn render_sql_only(dialect: Dialect, op: &SchemaOp) -> Result<Vec<Str
 }
 
 pub(crate) fn plan(dialect: Dialect, op: &SchemaOp) -> Result<Vec<Step>, DbError> {
+    plan_with_options(dialect, op, &super::SchemaCompileOptions::default())
+}
+
+fn plan_with_options(
+    dialect: Dialect,
+    op: &SchemaOp,
+    options: &super::SchemaCompileOptions,
+) -> Result<Vec<Step>, DbError> {
     let mut compiler = Compiler {
         dialect,
+        options: options.clone(),
+        temporary_owner: None,
         sql_dialect: dialect_for(dialect),
         steps: Vec::new(),
     };
@@ -58,6 +76,8 @@ struct IndexEmitCtx<'a> {
 
 struct Compiler {
     dialect: Dialect,
+    options: super::SchemaCompileOptions,
+    temporary_owner: Option<TableRef>,
     sql_dialect: &'static dyn SqlDialect,
     steps: Vec<Step>,
 }
@@ -88,7 +108,7 @@ impl Compiler {
 
     fn table_sql(&self, table: &TableRef) -> Result<String, DbError> {
         validate_table_ref(table)?;
-        Ok(match &table.schema {
+        Ok(match self.resolved_schema(table) {
             Some(schema) => format!(
                 "{}.{}",
                 self.quote(schema.as_str()),
@@ -98,10 +118,23 @@ impl Compiler {
         })
     }
 
+    fn resolved_schema<'a>(&'a self, table: &'a TableRef) -> Option<&'a crate::query::Ident> {
+        if self.temporary_owner.as_ref() == Some(table) {
+            return table.schema.as_ref();
+        }
+        table.schema.as_ref().or_else(|| {
+            self.options
+                .schemas
+                .iter()
+                .find(|(dialect, _)| *dialect == self.dialect)
+                .map(|(_, schema)| schema)
+        })
+    }
+
     fn index_in_schema(&self, table: &TableRef, index_name: &str) -> Result<String, DbError> {
         validate_table_ref(table)?;
         validate_name(index_name)?;
-        Ok(match (&table.schema, self.dialect) {
+        Ok(match (self.resolved_schema(table), self.dialect) {
             (Some(schema), Dialect::Postgres | Dialect::Sqlite | Dialect::LibSql | Dialect::D1) => {
                 format!("{}.{}", self.quote(schema.as_str()), self.quote(index_name))
             }
@@ -113,6 +146,15 @@ impl Compiler {
         let mut out = String::with_capacity(text.len() + 2);
         write_ddl_string_literal(&mut out, self.dialect, text)?;
         Ok(out)
+    }
+
+    fn unicode_text(&self, text: &str) -> Result<String, DbError> {
+        let literal = self.ddl_text(text)?;
+        Ok(if literal.starts_with('N') {
+            literal
+        } else {
+            format!("N{literal}")
+        })
     }
 
     fn compile_op(&mut self, op: &SchemaOp) -> Result<(), DbError> {
@@ -142,7 +184,11 @@ impl Compiler {
 
     fn compile_create_table(&mut self, create: &CreateTable) -> Result<(), DbError> {
         let bp = &create.blueprint;
+        if bp.options.temporary {
+            self.temporary_owner = Some(bp.table.clone());
+        }
         validate_table_ref(&bp.table)?;
+        self.validate_blueprint(bp)?;
         if bp.columns.is_empty() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
@@ -455,6 +501,7 @@ impl Compiler {
     fn compile_alter_table(&mut self, alter: &AlterTable) -> Result<(), DbError> {
         let bp = &alter.blueprint;
         validate_table_ref(&bp.table)?;
+        self.validate_blueprint(bp)?;
         let opts = &bp.options;
         if opts.temporary
             || opts.engine.is_some()
@@ -835,6 +882,20 @@ impl Compiler {
         drop: &super::blueprint::DropColumns,
     ) -> Result<(), DbError> {
         ensure_non_empty(&drop.columns)?;
+        if self.dialect == Dialect::Mssql {
+            for column in &drop.columns {
+                validate_name(column)?;
+                let object = self.unicode_text(table_sql)?;
+                let literal = self.unicode_text(column)?;
+                self.sql(format!("{}{object}, {literal}", super::DROP_DEFAULT_PREFIX));
+                let if_exists = if drop.if_exists { "if exists " } else { "" };
+                self.sql(format!(
+                    "alter table {table_sql} drop column {if_exists}{}",
+                    self.quote(column)
+                ));
+            }
+            return Ok(());
+        }
         if self.is_sqlite_family() {
             self.sqlite(SqliteTask::DropColumns {
                 table: bp.table.clone(),
@@ -954,6 +1015,13 @@ impl Compiler {
     fn compile_rename_table(&mut self, rename: &RenameTable) -> Result<(), DbError> {
         let from_sql = self.table_sql(&rename.from)?;
         validate_table_ref(&rename.to)?;
+        if matches!(
+            self.dialect,
+            Dialect::Postgres | Dialect::Mssql | Dialect::Sqlite | Dialect::LibSql | Dialect::D1
+        ) && self.resolved_schema(&rename.from) != self.resolved_schema(&rename.to)
+        {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
         match self.dialect {
             Dialect::MySql | Dialect::MariaDb | Dialect::ClickHouse => {
                 let to_sql = self.table_sql(&rename.to)?;
@@ -1030,7 +1098,7 @@ impl Compiler {
             &drop.table,
             drop.kind,
             &name,
-            drop.if_exists,
+            drop.if_exists && !(drop.auto_drop && self.dialect == Dialect::MySql),
             drop.concurrently,
             drop.cascade,
         )
@@ -1229,6 +1297,7 @@ impl Compiler {
         index: &IndexDefinition,
         from_create_table: bool,
     ) -> Result<(), DbError> {
+        self.validate_index(index)?;
         if self.dialect == Dialect::ClickHouse {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
@@ -1254,6 +1323,10 @@ impl Compiler {
         if index.kind == IndexKind::Primary {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
+
+        // Resolve the name before weakening uniqueness, so reverse operations retain it.
+        let fallback_index = self.fallback_index(index);
+        let index = fallback_index.as_ref().unwrap_or(index);
 
         let table_sql = self.table_sql(table_ref)?;
         let quoted_name = self.quote(&name);
@@ -1287,14 +1360,7 @@ impl Compiler {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
 
-        let mut include_clause = String::new();
-        if !index.include.is_empty() {
-            let _ = write!(
-                include_clause,
-                " include ({})",
-                self.join_quoted_columns(&index.include)
-            );
-        }
+        let include_clause = self.include_clause(index);
 
         let mut where_clause = String::new();
         if let Some(pred) = &index.where_expr {
@@ -1331,12 +1397,53 @@ impl Compiler {
                     "create {unique}index {if_not_exists}{idx_name} on {tbl_name} ({cols_sql}){where_clause}"
                 )
             }
-            Dialect::Mssql => Self::emit_mssql_index(&ctx, index)?,
+            Dialect::Mssql => self.emit_guarded_mssql_index(&ctx, index, &name)?,
             Dialect::ClickHouse => unreachable!(),
         };
         self.push_mysql_algorithm(&mut sql, false, index.lock);
         self.sql(sql);
         Ok(())
+    }
+
+    fn fallback_index(&self, index: &IndexDefinition) -> Option<IndexDefinition> {
+        if index.where_expr.is_some()
+            && self.is_mysql_family()
+            && matches!(index.kind, IndexKind::Index | IndexKind::Unique)
+            && index.partial_fallback == PartialIndexFallback::DropPredicateNonUnique
+        {
+            let mut fallback = index.clone();
+            fallback.kind = IndexKind::Index;
+            fallback.where_expr = None;
+            Some(fallback)
+        } else {
+            None
+        }
+    }
+
+    fn include_clause(&self, index: &IndexDefinition) -> String {
+        if index.include.is_empty() {
+            String::new()
+        } else {
+            format!(" include ({})", self.join_quoted_columns(&index.include))
+        }
+    }
+
+    fn emit_guarded_mssql_index(
+        &self,
+        ctx: &IndexEmitCtx<'_>,
+        index: &IndexDefinition,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let sql = Self::emit_mssql_index(ctx, index)?;
+        if index.if_not_exists {
+            let object = self.unicode_text(ctx.table_sql)?;
+            let name = self.unicode_text(name)?;
+            Ok(format!(
+                "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID({object}, N'U') AND name = {name}) {sql}"
+            ))
+        } else {
+            Ok(sql)
+        }
     }
 
     fn emit_mssql_index(
@@ -1350,9 +1457,6 @@ impl Compiler {
         let where_clause = ctx.where_clause;
         match index.kind {
             IndexKind::Unique | IndexKind::Index => {
-                if index.if_not_exists {
-                    return Err(DbError::new(ErrorKind::Unsupported));
-                }
                 let unique = if index.kind == IndexKind::Unique {
                     "unique "
                 } else {
@@ -1592,7 +1696,17 @@ impl Compiler {
         if fk.columns.len() != fk.references.len() {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
-        let target_table_sql = self.table_sql(&fk.table)?;
+        let target_table_sql = if self.is_sqlite_family() {
+            if self.resolved_schema(&fk.table).is_some()
+                && self.resolved_schema(owner_table) != self.resolved_schema(&fk.table)
+            {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            validate_table_ref(&fk.table)?;
+            self.quote(fk.table.table.as_str())
+        } else {
+            self.table_sql(&fk.table)?
+        };
         let name = match &fk.name {
             Some(n) => {
                 validate_name(n)?;
@@ -1608,10 +1722,10 @@ impl Compiler {
             self.join_quoted_columns(&fk.references),
         );
         if let Some(action) = fk.on_delete {
-            let _ = write!(sql, " on delete {}", action.sql());
+            let _ = write!(sql, " on delete {}", self.action_sql(action));
         }
         if let Some(action) = fk.on_update {
-            let _ = write!(sql, " on update {}", action.sql());
+            let _ = write!(sql, " on update {}", self.action_sql(action));
         }
         if matches!(
             self.dialect,
@@ -1626,6 +1740,17 @@ impl Compiler {
             }
         }
         Ok(sql)
+    }
+
+    fn action_sql(&self, action: super::ReferentialAction) -> &'static str {
+        if self.dialect == Dialect::Mssql
+            && self.options.mssql_restrict
+            && action == super::ReferentialAction::Restrict
+        {
+            "no action"
+        } else {
+            action.sql()
+        }
     }
 
     fn compile_check_clause(&self, name: &str, expr: &Expr) -> Result<String, DbError> {
@@ -2058,7 +2183,14 @@ impl Compiler {
     fn mssql_column_type(&self, col: &ColumnDefinition) -> Result<String, DbError> {
         Ok(match &col.kind {
             ColumnType::Char(len) => format!("nchar({len})"),
-            ColumnType::String(len) => format!("nvarchar({len})"),
+            ColumnType::String(len) => format!(
+                "nvarchar({})",
+                if col.indexed_string {
+                    (*len).min(450)
+                } else {
+                    *len
+                }
+            ),
             ColumnType::Text(_) | ColumnType::Json | ColumnType::Jsonb => "nvarchar(max)".into(),
             ColumnType::Integer { size, .. } => match size {
                 IntegerSize::Tiny => "tinyint",
@@ -2147,6 +2279,9 @@ impl Compiler {
             .iter()
             .map(|c| {
                 let mut out = self.quote(&c.name);
+                if let Some(length) = c.prefix_len {
+                    let _ = write!(out, "({length})");
+                }
                 match c.direction {
                     Some(IndexDirection::Asc) => out.push_str(" asc"),
                     Some(IndexDirection::Desc) => out.push_str(" desc"),
@@ -2156,6 +2291,51 @@ impl Compiler {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    fn validate_blueprint(&self, bp: &Blueprint) -> Result<(), DbError> {
+        for column in &bp.columns {
+            validate_name(&column.name)?;
+            if column.indexed_string && matches!(column.kind, ColumnType::String(0)) {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
+        for cmd in &bp.commands {
+            if let Command::Index(index) = cmd {
+                self.validate_index(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_index(&self, index: &IndexDefinition) -> Result<(), DbError> {
+        if index.columns.is_empty() {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        if let Some(name) = &index.name {
+            validate_name(name)?;
+        }
+        for name in &index.include {
+            validate_name(name)?;
+        }
+        for col in &index.columns {
+            validate_name(&col.name)?;
+            if col.prefix_len == Some(0) {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
+        for col in &index.columns {
+            if col.prefix_len.is_some()
+                && (!self.is_mysql_family()
+                    || !matches!(index.kind, IndexKind::Index | IndexKind::Unique))
+            {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+        }
+        if index.kind == IndexKind::Primary && index.where_expr.is_some() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        Ok(())
     }
 
     fn join_quoted_columns(&self, columns: &[String]) -> String {
