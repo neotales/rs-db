@@ -149,7 +149,21 @@ use std::{
 pub type DbFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DbError>> + Send + 'a>>;
 
 /// SQL logical type used to define typed null parameters and expected row values.
+///
+/// External exhaustive matches deliberately fail; include a conservative wildcard.
+///
+/// ```compile_fail,E0004
+/// use neotales_dbapi::DbType;
+/// fn known(value: DbType) {
+///     match value {
+///         DbType::Bool | DbType::I64 | DbType::F64 | DbType::Text | DbType::Bytes
+///         | DbType::Uuid | DbType::Date | DbType::Timestamp | DbType::TimestampTz
+///         | DbType::Decimal | DbType::Json | DbType::Untyped => {}
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DbType {
     /// Boolean.
     Bool,
@@ -179,6 +193,7 @@ pub enum DbType {
 
 /// A supported, owned parameter or cell value.
 #[derive(Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     /// Null with an explicit (or `Untyped`) SQL type.
     Null(DbType),
@@ -582,6 +597,7 @@ impl<T: Into<Self> + StaticDbType> From<Option<T>> for Parameter {
 
 /// Database SQL dialect supported by `neotales-dbapi` providers, parameter binding, and query building.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
 pub enum Dialect {
     /// SQLite.
     Sqlite,
@@ -686,8 +702,16 @@ impl fmt::Display for Dialect {
 }
 
 /// Reported provider capabilities; true means the operation is supported as described.
+///
+/// Use [`Self::new`] and fluent overrides, not external record literals:
+///
+/// ```compile_fail,E0639
+/// use neotales_dbapi::Capabilities;
+/// let _ = Capabilities { transactions: true, ..Capabilities::default() };
+/// ```
 #[allow(clippy::struct_excessive_bools)] // Independent capability flags must be directly reportable.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// Interactive transactions on one acquired connection.
     pub transactions: bool,
@@ -699,8 +723,41 @@ pub struct Capabilities {
     pub trusted_scripts: bool,
 }
 
+impl Capabilities {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `transactions`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_transactions(mut self, transactions: bool) -> Self {
+        self.transactions = transactions;
+        self
+    }
+    /// Sets `isolation_level`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_isolation_level(mut self, isolation_level: bool) -> Self {
+        self.isolation_level = isolation_level;
+        self
+    }
+    /// Sets `read_only_transactions`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_read_only_transactions(mut self, read_only_transactions: bool) -> Self {
+        self.read_only_transactions = read_only_transactions;
+        self
+    }
+    /// Sets `trusted_scripts`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_trusted_scripts(mut self, trusted_scripts: bool) -> Self {
+        self.trusted_scripts = trusted_scripts;
+        self
+    }
+}
+
 /// Portable transaction isolation level.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum IsolationLevel {
     /// Serializable isolation.
     Serializable,
@@ -713,17 +770,54 @@ pub enum IsolationLevel {
 }
 /// Portable transaction options; omitted values retain provider-defined defaults.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct TxOptions {
     /// Requested isolation; unsupported requests fail before beginning.
     pub isolation: Option<IsolationLevel>,
     /// Requested read-only/access mode; unsupported requests fail before beginning.
     pub read_only: Option<bool>,
 }
+
+impl TxOptions {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `isolation`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_isolation(mut self, isolation: Option<IsolationLevel>) -> Self {
+        self.isolation = isolation;
+        self
+    }
+    /// Sets `read_only`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: Option<bool>) -> Self {
+        self.read_only = read_only;
+        self
+    }
+}
+
 /// Statement execution options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ExecuteOptions {
     /// Provider-defined timeout in milliseconds; `None` means no requested timeout.
     pub timeout_ms: Option<u64>,
+}
+
+impl ExecuteOptions {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `timeout_ms`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
 }
 
 /// Per-query inherit/off/on setting for telemetry or SQL capture.
@@ -740,6 +834,7 @@ pub enum QuerySetting {
 
 /// Whether a standalone pool operation may use the configured retry policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReplaySafety {
     /// Do not retry. SQL shape is never used to infer safety.
     #[default]
@@ -750,6 +845,7 @@ pub enum ReplaySafety {
 
 /// Pool retry configuration backed by `neotales-resilience`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RetryPolicy {
     /// Execute once. This is the default.
     #[default]
@@ -797,6 +893,7 @@ impl Error for InvalidRetryPolicy {}
 
 /// Per-operation retry configuration override.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RetrySetting {
     /// Use the containing pool's default.
     #[default]
@@ -868,6 +965,7 @@ impl fmt::Debug for RetryRuntime {
 
 /// Sanitized operation outcome used by the optional observer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TelemetryOutcome {
     /// The operation succeeded. Row contents and affected-row counts are not included.
     Success,
@@ -877,6 +975,7 @@ pub enum TelemetryOutcome {
 
 /// Fixed-cardinality operation name; SQL is never used as a metric label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Operation {
     /// One execute statement.
     Execute,
@@ -886,6 +985,7 @@ pub enum Operation {
 
 /// Safe telemetry event: no parameters, rows, results, driver text, or connection information.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct DbEvent {
     /// Fixed operation name suitable for a bounded metric label.
     pub operation: Operation,
@@ -895,6 +995,43 @@ pub struct DbEvent {
     pub outcome: TelemetryOutcome,
     /// Optional SQL text when capture was explicitly enabled and the hook retained it.
     pub sql: Option<String>,
+}
+
+impl DbEvent {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(operation: Operation, duration: Duration, outcome: TelemetryOutcome) -> Self {
+        Self {
+            operation,
+            duration,
+            outcome,
+            sql: None,
+        }
+    }
+    /// Sets `operation`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_operation(mut self, operation: Operation) -> Self {
+        self.operation = operation;
+        self
+    }
+    /// Sets `duration`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+    /// Sets `outcome`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: TelemetryOutcome) -> Self {
+        self.outcome = outcome;
+        self
+    }
+    /// Sets `sql`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_sql(mut self, sql: Option<String>) -> Self {
+        self.sql = sql;
+        self
+    }
 }
 
 /// Optional SQL-only hook. Returning `None` suppresses SQL text; returning a string replaces it.
@@ -911,6 +1048,7 @@ pub type DbObserver = Arc<dyn Fn(&DbEvent) + Send + Sync>;
 
 /// Pool-level defaults for telemetry, SQL capture, and retry support.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct PoolPolicy {
     /// Whether telemetry is enabled by default. No observer means no event is emitted.
     pub telemetry_enabled: bool,
@@ -930,6 +1068,63 @@ pub struct PoolPolicy {
     /// Default bounded fetch limit for operations that inherit.
     pub default_limit: RowLimit,
 }
+
+impl PoolPolicy {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `telemetry_enabled`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_telemetry_enabled(mut self, telemetry_enabled: bool) -> Self {
+        self.telemetry_enabled = telemetry_enabled;
+        self
+    }
+    /// Sets `sql_capture_enabled`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_sql_capture_enabled(mut self, sql_capture_enabled: bool) -> Self {
+        self.sql_capture_enabled = sql_capture_enabled;
+        self
+    }
+    /// Sets `sql_hook`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_sql_hook(mut self, sql_hook: Option<SqlCaptureHook>) -> Self {
+        self.sql_hook = sql_hook;
+        self
+    }
+    /// Sets `observer`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Option<DbObserver>) -> Self {
+        self.observer = observer;
+        self
+    }
+    /// Sets `retry`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+    /// Sets `retry_runtime`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_retry_runtime(mut self, retry_runtime: Option<RetryRuntime>) -> Self {
+        self.retry_runtime = retry_runtime;
+        self
+    }
+    /// Sets `default_timeout`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_default_timeout(mut self, default_timeout: Option<Duration>) -> Self {
+        self.default_timeout = default_timeout;
+        self
+    }
+    /// Sets `default_limit`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_default_limit(mut self, default_limit: RowLimit) -> Self {
+        self.default_limit = default_limit;
+        self
+    }
+}
+
 impl Default for PoolPolicy {
     fn default() -> Self {
         let defaults = PoolDefaults::default();
@@ -972,6 +1167,7 @@ impl fmt::Debug for PoolPolicy {
 
 /// Placeholder binding mode for SQL statements.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ParameterMode {
     /// Pass native dialect SQL and positional parameters through without rewriting.
     #[default]
@@ -1666,6 +1862,7 @@ pub enum LimitSetting {
 
 /// Defaults supplied by a pool for operations that inherit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct PoolDefaults {
     /// Default statement timeout. `None` means the pool chose no timeout.
     pub timeout: Option<Duration>,
@@ -1678,6 +1875,45 @@ pub struct PoolDefaults {
     /// Default retry policy.
     pub retry: RetryPolicy,
 }
+
+impl PoolDefaults {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `timeout`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+    /// Sets `limit`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_limit(mut self, limit: RowLimit) -> Self {
+        self.limit = limit;
+        self
+    }
+    /// Sets `telemetry_enabled`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_telemetry_enabled(mut self, telemetry_enabled: bool) -> Self {
+        self.telemetry_enabled = telemetry_enabled;
+        self
+    }
+    /// Sets `sql_capture_enabled`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_sql_capture_enabled(mut self, sql_capture_enabled: bool) -> Self {
+        self.sql_capture_enabled = sql_capture_enabled;
+        self
+    }
+    /// Sets `retry`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+}
+
 impl Default for PoolDefaults {
     fn default() -> Self {
         Self {
@@ -1694,6 +1930,7 @@ impl Default for PoolDefaults {
 
 /// Stable, sanitized error category. No driver message or query data is retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Invalid argument, including a zero bound or invalid parameter value.
     InvalidArgument,
@@ -1862,6 +2099,7 @@ impl fmt::Debug for DriverTextCode {
 
 /// Sanitized driver-specific error code (numeric or short ASCII identifier) with no free-form text.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum DriverCode {
     /// Numeric database error code (for example, `40613` on Azure SQL or `1205` deadlock).
     Numeric(i64),
@@ -1951,6 +2189,7 @@ pub struct DbError {
 }
 /// Static, safe explanation for [`ErrorKind::Constraint`] failures without driver text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ConstraintKind {
     /// Uniqueness or primary-key violation (`UNIQUE` / `PRIMARY KEY`).
     Unique,
@@ -1963,6 +2202,7 @@ pub enum ConstraintKind {
 }
 /// Static, safe explanation for invalid caller-supplied arguments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidArgumentReason {
     /// Parameter's value variant did not match its declared type.
     ParameterTypeMismatch,
@@ -4332,6 +4572,7 @@ where
 
 /// Savepoint failure stages. Formatting includes safe database causes only.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SavepointError {
     /// Creation failed; the lease is poisoned conservatively.
     Create(DbError),

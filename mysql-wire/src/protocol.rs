@@ -62,6 +62,7 @@ const MAX_WIRE_PACKET_LIMIT: u32 = 0x0100_0000;
 
 /// Configuration for opening a [`WireConn`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct WireConfig {
     /// Server hostname or IP literal.
     pub host: String,
@@ -79,6 +80,71 @@ pub struct WireConfig {
     pub connect_timeout: Duration,
     /// Row type decoding policy.
     pub decode_policy: DecodePolicy,
+}
+
+impl WireConfig {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(host: String, port: u16, user: String, database: String, tls: TlsMode) -> Self {
+        Self {
+            host,
+            port,
+            user,
+            password: None,
+            database,
+            tls,
+            connect_timeout: Duration::from_secs(15),
+            decode_policy: DecodePolicy::default(),
+        }
+    }
+    /// Sets `host`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_host(mut self, host: String) -> Self {
+        self.host = host;
+        self
+    }
+    /// Sets `port`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+    /// Sets `user`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_user(mut self, user: String) -> Self {
+        self.user = user;
+        self
+    }
+    /// Sets `password`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_password(mut self, password: Option<Zeroizing<String>>) -> Self {
+        self.password = password;
+        self
+    }
+    /// Sets `database`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_database(mut self, database: String) -> Self {
+        self.database = database;
+        self
+    }
+    /// Sets `tls`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_tls(mut self, tls: TlsMode) -> Self {
+        self.tls = tls;
+        self
+    }
+    /// Sets `connect_timeout`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+    /// Sets `decode_policy`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_decode_policy(mut self, decode_policy: DecodePolicy) -> Self {
+        self.decode_policy = decode_policy;
+        self
+    }
 }
 
 impl fmt::Debug for WireConfig {
@@ -122,8 +188,11 @@ impl WireConfig {
         {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
-        if matches!(self.tls, TlsMode::PlaintextLoopbackOnly) {
-            validate_loopback_host(&self.host)?;
+        match &self.tls {
+            TlsMode::PlaintextLoopbackOnly => validate_loopback_host(&self.host)?,
+            TlsMode::VerifyFull(_) | TlsMode::InsecureEncrypted | TlsMode::Plaintext => {}
+            // Reject unfamiliar security policy even when a cached connector is supplied.
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
         }
         Ok(())
     }
@@ -137,6 +206,7 @@ impl WireConfig {
             TlsMode::VerifyFull(roots) => TlsConnector::new(roots).map(Some).map_err(DbError::from),
             TlsMode::InsecureEncrypted => TlsConnector::insecure().map(Some).map_err(DbError::from),
             TlsMode::PlaintextLoopbackOnly | TlsMode::Plaintext => Ok(None),
+            _ => Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
 }

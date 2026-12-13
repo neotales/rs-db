@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 /// TLS policy for a [`MySqlConfig`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MySqlTls {
     /// Encrypt the connection, verify the server certificate against trusted roots (or the
     /// configured CA file), and verify the server host name.
@@ -212,16 +213,10 @@ impl MySqlConfig {
                 .connect_timeout(self.acquire_timeout)
                 .test_before_acquire(true);
         pool_config.validate()?;
-        let wire_config = WireConfig {
-            host: self.host,
-            port: self.port,
-            user: self.user,
-            password: self.password,
-            database: self.database,
-            tls,
-            connect_timeout: self.acquire_timeout,
-            decode_policy: self.decode_policy,
-        };
+        let wire_config = WireConfig::new(self.host, self.port, self.user, self.database, tls)
+            .with_password(self.password)
+            .with_connect_timeout(self.acquire_timeout)
+            .with_decode_policy(self.decode_policy);
         wire_config.validate()?;
         Ok((wire_config, pool_config))
     }
@@ -391,12 +386,11 @@ impl Pool for MySqlPoolProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: true,
-            read_only_transactions: true,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(true)
+            .with_read_only_transactions(true)
+            .with_trusted_scripts(true)
     }
 
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
@@ -617,6 +611,7 @@ impl MySqlSession {
                 IsolationLevel::RepeatableRead => "REPEATABLE READ",
                 IsolationLevel::ReadCommitted => "READ COMMITTED",
                 IsolationLevel::ReadUncommitted => "READ UNCOMMITTED",
+                _ => return Err(DbError::new(ErrorKind::Unsupported)),
             };
             let sql = format!("SET TRANSACTION ISOLATION LEVEL {level}");
             guard.conn_mut().wire.execute_text(&sql).await?;

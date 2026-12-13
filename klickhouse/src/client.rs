@@ -2841,6 +2841,7 @@ impl Drop for InsertGuard {
 
 /// Options set for a Clickhouse connection.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ClientOptions {
     pub username: String,
     pub password: String,
@@ -2850,6 +2851,46 @@ pub struct ClientOptions {
     /// OpenTelemetry trace context can be set via `opentelemetry_traceparent`
     /// and `opentelemetry_tracestate` keys.
     pub settings: IndexMap<String, String>,
+}
+
+impl ClientOptions {
+    /// Creates a value with the documented defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets `username`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_username(mut self, username: String) -> Self {
+        self.username = username;
+        self
+    }
+    /// Sets `password`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_password(mut self, password: String) -> Self {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        self.password = password;
+        self
+    }
+    /// Sets `default_database`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_default_database(mut self, default_database: String) -> Self {
+        self.default_database = default_database;
+        self
+    }
+    /// Sets `tcp_nodelay`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_tcp_nodelay(mut self, tcp_nodelay: bool) -> Self {
+        self.tcp_nodelay = tcp_nodelay;
+        self
+    }
+    /// Sets `settings`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_settings(mut self, settings: IndexMap<String, String>) -> Self {
+        self.settings = settings;
+        self
+    }
 }
 
 impl std::fmt::Debug for ClientOptions {

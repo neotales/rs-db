@@ -28,12 +28,11 @@ fn bounded_blob_capacity(length: u32, remaining: usize) -> Result<usize, DbError
 }
 
 pub(crate) fn d1_capabilities() -> Capabilities {
-    Capabilities {
-        transactions: false,
-        isolation_level: false,
-        read_only_transactions: false,
-        trusted_scripts: false,
-    }
+    Capabilities::default()
+        .with_transactions(false)
+        .with_isolation_level(false)
+        .with_read_only_transactions(false)
+        .with_trusted_scripts(false)
 }
 
 fn d1_error(kind: ErrorKind, symbolic: Option<&str>) -> DbError {

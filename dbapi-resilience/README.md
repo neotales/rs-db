@@ -35,7 +35,7 @@ let serverless_resume = DbError::new(ErrorKind::Unavailable)
     .with_numeric_code(40613);
 assert_eq!(
     rules.classify(serverless_resume, RetryContext::Acquire),
-    FailureDisposition::Retryable { trips_breaker: true }
+    FailureDisposition::retryable(true)
 );
 
 let auth_rejected = DbError::new(ErrorKind::Authentication)
@@ -43,7 +43,7 @@ let auth_rejected = DbError::new(ErrorKind::Authentication)
     .with_numeric_code(18456);
 assert_eq!(
     rules.classify(auth_rejected, RetryContext::Acquire),
-    FailureDisposition::Permanent { trips_breaker: false }
+    FailureDisposition::permanent(false)
 );
 ```
 
@@ -76,7 +76,7 @@ let transient = DbError::new(ErrorKind::Server)
     .with_numeric_code(9001);
 assert_eq!(
     rules.classify(transient, RetryContext::Read),
-    FailureDisposition::Retryable { trips_breaker: true }
+    FailureDisposition::retryable(true)
 );
 ```
 

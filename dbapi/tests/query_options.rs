@@ -14,10 +14,7 @@ impl Pool for DeadlinePool {
         Capabilities::default()
     }
     fn defaults(&self) -> PoolDefaults {
-        PoolDefaults {
-            timeout: Some(Duration::from_secs(4)),
-            ..PoolDefaults::default()
-        }
+        PoolDefaults::default().with_timeout(Some(Duration::from_secs(4)))
     }
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
         panic!("checking defaults does not acquire")
@@ -30,10 +27,7 @@ fn policy_inherits_provider_deadline_unless_overridden() {
     assert_eq!(inherited.defaults().timeout, Some(Duration::from_secs(4)));
     let overridden = PolicyPool::new(
         DeadlinePool,
-        PoolPolicy {
-            default_timeout: Some(Duration::from_secs(1)),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_default_timeout(Some(Duration::from_secs(1))),
     );
     assert_eq!(overridden.defaults().timeout, Some(Duration::from_secs(1)));
 }

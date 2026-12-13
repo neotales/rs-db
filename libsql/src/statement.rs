@@ -1,6 +1,6 @@
+pub use crate::Column;
 use crate::params::IntoParams;
 use crate::params::Params;
-pub use crate::Column;
 use crate::{Error, Result};
 use crate::{Row, Rows};
 

@@ -235,10 +235,11 @@ async fn public_transactions_preserve_affinity_options_arity_and_outcomes() {
         .unwrap();
     {
         let mut tx = session
-            .begin_async(TxOptions {
-                isolation: Some(IsolationLevel::Serializable),
-                read_only: Some(false),
-            })
+            .begin_async(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::Serializable))
+                    .with_read_only(Some(false)),
+            )
             .await
             .unwrap();
         let rows = tx.fetch_all_async("SELECT pg_backend_pid()::bigint AS pid,current_setting('transaction_isolation') AS isolation",
@@ -324,10 +325,11 @@ async fn public_transactions_preserve_affinity_options_arity_and_outcomes() {
     assert_eq!(count(&mut *session, "public_tx").await, 1);
     {
         let mut tx = session
-            .begin_async(TxOptions {
-                isolation: None,
-                read_only: Some(true),
-            })
+            .begin_async(
+                TxOptions::default()
+                    .with_isolation(None)
+                    .with_read_only(Some(true)),
+            )
             .await
             .unwrap();
         assert!(
@@ -344,10 +346,11 @@ async fn public_transactions_preserve_affinity_options_arity_and_outcomes() {
     }
     assert_eq!(
         session
-            .begin_async(TxOptions {
-                isolation: Some(IsolationLevel::ReadUncommitted),
-                read_only: None
-            })
+            .begin_async(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadUncommitted))
+                    .with_read_only(None)
+            )
             .await
             .err()
             .unwrap()

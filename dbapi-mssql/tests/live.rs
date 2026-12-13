@@ -1196,10 +1196,11 @@ async fn transactions_commit_rollback_and_isolation(provider: &MssqlPoolProvider
     .await;
 
     let mut transaction = session
-        .begin_async(TxOptions {
-            isolation: Some(neotales_dbapi::IsolationLevel::RepeatableRead),
-            read_only: Some(false),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(Some(neotales_dbapi::IsolationLevel::RepeatableRead))
+                .with_read_only(Some(false)),
+        )
         .await
         .unwrap();
     let rows = transaction
@@ -1234,10 +1235,11 @@ async fn transactions_commit_rollback_and_isolation(provider: &MssqlPoolProvider
     assert_eq!(rows[0].get::<i64>("value").unwrap(), 0);
 
     let mut transaction = session
-        .begin_async(TxOptions {
-            isolation: Some(neotales_dbapi::IsolationLevel::Serializable),
-            read_only: None,
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(Some(neotales_dbapi::IsolationLevel::Serializable))
+                .with_read_only(None),
+        )
         .await
         .unwrap();
     let error = transaction
@@ -1292,10 +1294,11 @@ async fn transactions_commit_rollback_and_isolation(provider: &MssqlPoolProvider
     drop(independent);
 
     let Err(error) = session
-        .begin_async(TxOptions {
-            isolation: None,
-            read_only: Some(true),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(None)
+                .with_read_only(Some(true)),
+        )
         .await
     else {
         panic!("read-only transactions must be rejected before dispatch");
@@ -1518,10 +1521,9 @@ async fn update_timeout_is_an_unknown_write(provider: &MssqlPoolProvider) {
 }
 
 async fn app_lock_is_transaction_owned_and_released(provider: &MssqlPoolProvider) {
-    let options = TxOptions {
-        isolation: None,
-        read_only: None,
-    };
+    let options = TxOptions::default()
+        .with_isolation(None)
+        .with_read_only(None);
     let mut holder = provider.acquire_mssql_session().await.unwrap();
     let holder_tx = holder
         .begin_app_locked_async(
@@ -1568,10 +1570,9 @@ async fn app_lock_is_transaction_owned_and_released(provider: &MssqlPoolProvider
         .begin_app_locked_async(
             "neotales-dbapi-mssql/test-lock",
             Duration::from_secs(1),
-            TxOptions {
-                isolation: None,
-                read_only: Some(true),
-            },
+            TxOptions::default()
+                .with_isolation(None)
+                .with_read_only(Some(true)),
         )
         .await
     else {
@@ -2044,24 +2045,21 @@ async fn transaction_drop_discards_uncommitted_work(provider: &MssqlPoolProvider
 async fn capabilities_and_policy_events(provider: &MssqlPoolProvider) {
     assert_eq!(
         provider.capabilities(),
-        Capabilities {
-            transactions: true,
-            isolation_level: true,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(true)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(true)
     );
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<DbEvent>::new()));
     let captured = std::sync::Arc::clone(&events);
     let pool = PolicyPool::new(
         provider.clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 captured.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     pool.fetch_all_async(
         "SELECT 1 AS value",
@@ -2093,10 +2091,11 @@ async fn capabilities_and_policy_events(provider: &MssqlPoolProvider) {
 async fn isolation_is_reset_on_checkout(provider: &MssqlPoolProvider) {
     let mut session = provider.acquire_async().await.unwrap();
     let mut transaction = session
-        .begin_async(TxOptions {
-            isolation: Some(neotales_dbapi::IsolationLevel::Serializable),
-            read_only: Some(false),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(Some(neotales_dbapi::IsolationLevel::Serializable))
+                .with_read_only(Some(false)),
+        )
         .await
         .unwrap();
     let rows = transaction

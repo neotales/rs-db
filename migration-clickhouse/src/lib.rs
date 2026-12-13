@@ -76,6 +76,7 @@ impl std::fmt::Display for DirtyState {
 
 /// Direction of an interrupted operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DirtyDirection {
     /// Applying a migration.
     Up,
@@ -102,6 +103,7 @@ impl DirtyDirection {
 
 /// Last persisted stage of an interrupted operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DirtyStage {
     /// The dirty marker was written; script completion is unknown.
     Started,
@@ -131,8 +133,22 @@ impl DirtyStage {
     }
 }
 
+#[cfg(test)]
+mod api_freeze_tests {
+    // Critical private ledger parsers: unknown persisted state must fail before
+    // reconciliation can issue writes or clear a dirty marker.
+    #[test]
+    fn unknown_dirty_state_is_not_a_recovery_decision() {
+        for value in ["future", "", "UP", "script_done_v2"] {
+            assert!(super::DirtyDirection::parse(value).is_none());
+            assert!(super::DirtyStage::parse(value).is_none());
+        }
+    }
+}
+
 /// Operator assertion used to clear a dirty ledger after manual inspection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReconcileOutcome {
     /// The intended schema effect is present. For `up`, record the migration; for `down`,
     /// remove the reverted migration from the ledger.
@@ -190,6 +206,7 @@ impl ModuleState {
 
 /// Stable, sanitized history-verification reasons.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HistoryReason {
     /// The requested binding differs from the registered module binding.
     #[error("binding fingerprint does not match the registered module")]
@@ -216,6 +233,7 @@ pub enum HistoryReason {
 
 /// Failure from ClickHouse module-history management. Driver text and SQL are never retained.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An identifier, identity, or lock timeout is invalid.
     #[error("invalid backend configuration")]

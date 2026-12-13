@@ -8,6 +8,7 @@ use neotales_resilience::{BreakerState, Clock, InvalidPolicy, SystemClock};
 
 /// State change produced by [`DbCircuitBreaker`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BreakerTransition {
     /// Breaker moved from `Closed` or `HalfOpen` into `Open`.
     Opened,

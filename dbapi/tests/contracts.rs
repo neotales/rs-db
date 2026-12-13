@@ -39,10 +39,7 @@ struct MockPool {
 }
 impl Pool for MockPool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            ..Capabilities::default()
-        }
+        Capabilities::default().with_transactions(true)
     }
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
         let drops = Arc::clone(&self.drops);
@@ -738,16 +735,14 @@ fn policy_retry_preserves_set_boundaries() {
     };
     let policy = PolicyPool::new(
         provider,
-        PoolPolicy {
-            retry: RetryPolicy::new(2, Delay::Fixed(Duration::ZERO), false).unwrap(),
-            retry_runtime: Some(RetryRuntime::new(
+        (PoolPolicy::default())
+            .with_retry(RetryPolicy::new(2, Delay::Fixed(Duration::ZERO), false).unwrap())
+            .with_retry_runtime(Some(RetryRuntime::new(
                 Arc::new(Cancellation::new()),
                 || Box::pin(pending()),
                 |_| Box::pin(ready_future(())),
                 || 0,
-            )),
-            ..PoolPolicy::default()
-        },
+            ))),
     );
     let limit = RowLimit::with_max_sets(10, 1024, 3).unwrap();
     let mut reader =
@@ -1217,10 +1212,7 @@ struct CaptureTx<'a> {
 
 impl Pool for CapturePool {
     fn capabilities(&self) -> neotales_dbapi::Capabilities {
-        neotales_dbapi::Capabilities {
-            transactions: true,
-            ..neotales_dbapi::Capabilities::default()
-        }
+        neotales_dbapi::Capabilities::default().with_transactions(true)
     }
     fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
         Some(neotales_dbapi::Dialect::Postgres)

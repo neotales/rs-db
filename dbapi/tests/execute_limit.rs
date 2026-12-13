@@ -192,10 +192,7 @@ fn async_bare_and_policy_pool_session_transaction_and_script_do_not_dispatch() {
     let spy = Spy::default();
     let wrapped = PolicyPool::new(
         spy.clone(),
-        PoolPolicy {
-            default_limit: RowLimit::new(2, 128).unwrap(),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_default_limit(RowLimit::new(2, 128).unwrap()),
     );
     for pool in [&spy as &dyn Pool, &wrapped as &dyn Pool] {
         invalid(run(pool.execute_async("write", options())));
@@ -254,10 +251,7 @@ fn blocking_policy_pool_session_transaction_and_script_do_not_dispatch() {
     let spy = Spy::default();
     let policy = PolicyPool::new(
         spy.clone(),
-        PoolPolicy {
-            default_limit: RowLimit::new(2, 128).unwrap(),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_default_limit(RowLimit::new(2, 128).unwrap()),
     );
     let pool = neotales_dbapi::blocking::BlockingPool::new(policy);
     invalid(sync::Pool::execute(&pool, "write", options()));

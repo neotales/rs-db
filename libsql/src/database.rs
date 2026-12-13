@@ -9,7 +9,7 @@ pub use libsql_sys::{Cipher, EncryptionConfig};
 
 use crate::{Connection, Result};
 #[cfg(any(feature = "remote", feature = "sync"))]
-use base64::{engine::general_purpose, Engine};
+use base64::{Engine, engine::general_purpose};
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 
@@ -753,8 +753,8 @@ impl Database {
     all(feature = "tls", feature = "remote"),
     all(feature = "tls", feature = "sync")
 ))]
-fn connector(
-) -> Result<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>> {
+fn connector()
+-> Result<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>> {
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -816,7 +816,7 @@ mod native_root_tests {
     use base64::Engine;
     use std::{process::Command, sync::Arc, time::Duration};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
     // The private connector's construction error cannot be isolated through the
     // public API without an unrelated Hrana fixture. Each child gets its own

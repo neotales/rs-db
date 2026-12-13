@@ -10,6 +10,10 @@ repository.workspace = true
 readme = "README.md"
 exclude = ["PUBLISHING.md"]
 
+keywords = ["database", "sql", "postgres", "asynchronous"]
+
+categories = ["database", "asynchronous"]
+
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 neotales-dbapi-tls = { path = "../dbapi-tls", version = "=0.0.0-alpha.5" }

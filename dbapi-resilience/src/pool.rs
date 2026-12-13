@@ -69,8 +69,8 @@ impl ResilientPool {
 fn resolve_retry_setting(setting: RetrySetting, default: RetryPolicy) -> Option<RetryPolicy> {
     match setting {
         RetrySetting::Inherit => Some(default),
-        RetrySetting::Off | RetrySetting::Use(neotales_dbapi::RetryPolicy::Disabled) => None,
         RetrySetting::Use(neotales_dbapi::RetryPolicy::Enabled { policy, .. }) => Some(policy),
+        _ => None,
     }
 }
 

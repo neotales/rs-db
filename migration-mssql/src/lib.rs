@@ -15,6 +15,7 @@ use std::time::Duration;
 
 /// Failure from SQL Server module-history management. Driver text is never retained.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An identifier, identity, fingerprint, or deadline is invalid.
     #[error("invalid backend configuration")]
@@ -53,6 +54,7 @@ pub enum Error {
 
 /// Stable ledger-verification reasons. No identity, fingerprint, SQL, or row data is retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HistoryReason {
     /// The requested binding differs from the registered module binding.
     #[error("binding fingerprint does not match the registered module")]
@@ -315,10 +317,9 @@ impl SqlServerBackend {
             .begin_app_locked_async(
                 &self.lock_resource,
                 self.lock_timeout,
-                TxOptions {
-                    isolation: Some(IsolationLevel::ReadCommitted),
-                    read_only: Some(false),
-                },
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadCommitted))
+                    .with_read_only(Some(false)),
             )
             .await
             .map_err(|error| {
@@ -399,10 +400,9 @@ impl SqlServerBackend {
             .begin_app_locked_async(
                 &self.lock_resource,
                 self.lock_timeout,
-                TxOptions {
-                    isolation: Some(IsolationLevel::ReadCommitted),
-                    read_only: Some(false),
-                },
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadCommitted))
+                    .with_read_only(Some(false)),
             )
             .await
             .map_err(|error| {

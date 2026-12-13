@@ -299,11 +299,9 @@ impl Executor for Counting {
     ) -> DbFuture<'a, Vec<Row>> {
         self.sql.push(sql.to_owned());
         self.params.push(options.parameters.len());
-        self.limits
-            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
-                limit: self.fetch_defaults(),
-                ..Default::default()
-            }));
+        self.limits.push(options.resolved_limit(
+            neotales_dbapi::PoolDefaults::default().with_limit(self.fetch_defaults()),
+        ));
         let rows = self
             .batches
             .pop_front()
@@ -316,11 +314,9 @@ impl Executor for Counting {
         options: QueryOptions,
     ) -> DbFuture<'a, Option<Row>> {
         self.sql.push(sql.to_owned());
-        self.limits
-            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
-                limit: self.fetch_defaults(),
-                ..Default::default()
-            }));
+        self.limits.push(options.resolved_limit(
+            neotales_dbapi::PoolDefaults::default().with_limit(self.fetch_defaults()),
+        ));
         Box::pin(async {
             if self.failure {
                 Err(DbError::new(ErrorKind::Server))
@@ -330,11 +326,9 @@ impl Executor for Counting {
         })
     }
     fn fetch_one_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, Row> {
-        self.limits
-            .push(options.resolved_limit(neotales_dbapi::PoolDefaults {
-                limit: self.fetch_defaults(),
-                ..Default::default()
-            }));
+        self.limits.push(options.resolved_limit(
+            neotales_dbapi::PoolDefaults::default().with_limit(self.fetch_defaults()),
+        ));
         if self.trace_dispatch {
             assert_eq!(
                 options.limit,

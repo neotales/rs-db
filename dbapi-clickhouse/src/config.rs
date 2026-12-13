@@ -197,10 +197,7 @@ impl ClickHouseConfig {
     }
 
     pub(crate) fn defaults(&self) -> PoolDefaults {
-        PoolDefaults {
-            timeout: Some(self.request_timeout),
-            ..PoolDefaults::default()
-        }
+        PoolDefaults::default().with_timeout(Some(self.request_timeout))
     }
 
     /// Validates every connection field without opening a socket or reading the trust bundle.

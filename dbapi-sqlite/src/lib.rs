@@ -130,6 +130,7 @@ use pool::PoolShared;
 /// loss: filesystem and storage-device write caches, WAL checkpointing, backups, and retained event
 /// copies remain the application's concern.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SqliteDurability {
     /// Leave SQLite's journal mode and synchronization setting unchanged.
     #[default]
@@ -441,12 +442,11 @@ impl neotales_dbapi::SqlitePool for SqlitePoolProvider {
 
 impl Pool for SqlitePoolProvider {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(false)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(true)
     }
 
     fn dialect(&self) -> Option<Dialect> {

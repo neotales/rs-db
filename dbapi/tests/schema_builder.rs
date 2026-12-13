@@ -500,7 +500,7 @@ fn wp1_check_helpers_cover_dialects_bounds_and_escaping() {
             ),
             Dialect::MySql | Dialect::MariaDb => ("octet_length(`text`)", "X'00ff'", "X'0000'"),
             Dialect::Mssql => ("(DATALENGTH([text]) / 2)", "0x00ff", "0x0000"),
-            Dialect::ClickHouse => unreachable!(),
+            _ => panic!("unexpected test dialect"),
         };
         assert!(sql.contains(length), "{dialect:?}");
         assert!(sql.contains(hex), "{dialect:?}");

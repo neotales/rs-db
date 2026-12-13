@@ -85,16 +85,11 @@ fn native_parameter<'a>(
         Value::Null(DbType::Text | DbType::Bytes | DbType::Decimal | DbType::Json) => {
             Ok(NativeParameter::NullableStringNull)
         }
-        Value::F64(_)
-        | Value::Null(_)
-        | Value::Uuid(_)
-        | Value::Date(_)
-        | Value::Timestamp(_)
-        | Value::TimestampTz(_) => Err(unsupported()),
         Value::Text(value) | Value::Decimal(value) | Value::Json(value) => {
             Ok(NativeParameter::Text(value.as_str()))
         }
         Value::Bytes(value) => Ok(NativeParameter::Bytes(value.as_slice())),
+        _ => Err(unsupported()),
     }
 }
 

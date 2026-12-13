@@ -8,10 +8,7 @@ struct MockPool;
 
 impl sync::Pool for MockPool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: false,
-            ..Capabilities::default()
-        }
+        Capabilities::default().with_transactions(false)
     }
 
     fn acquire(&self) -> Result<Box<dyn sync::Session>, DbError> {

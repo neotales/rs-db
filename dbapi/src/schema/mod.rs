@@ -111,12 +111,29 @@ pub struct SchemaPlan {
 
 /// Ordered offline preview. Execution still requires revalidation on the target.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SchemaPlanPreview {
     /// One result for each original operation, in order.
     pub operations: Vec<SchemaOperationPreview>,
 }
+
+impl SchemaPlanPreview {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(operations: Vec<SchemaOperationPreview>) -> Self {
+        Self { operations }
+    }
+    /// Sets `operations`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_operations(mut self, operations: Vec<SchemaOperationPreview>) -> Self {
+        self.operations = operations;
+        self
+    }
+}
+
 /// Original operation location and its dialect-specific compilation outcome.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SchemaOperationPreview {
     /// Zero-based operation index.
     pub op_index: usize,
@@ -125,7 +142,39 @@ pub struct SchemaOperationPreview {
     /// Static SQL or the reason static compilation cannot complete.
     pub outcome: SchemaOpPreview,
 }
+
+impl SchemaOperationPreview {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(op_index: usize, dialect: Dialect, outcome: SchemaOpPreview) -> Self {
+        Self {
+            op_index,
+            dialect,
+            outcome,
+        }
+    }
+    /// Sets `op_index`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_op_index(mut self, op_index: usize) -> Self {
+        self.op_index = op_index;
+        self
+    }
+    /// Sets `dialect`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+    /// Sets `outcome`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: SchemaOpPreview) -> Self {
+        self.outcome = outcome;
+        self
+    }
+}
+
 /// Offline compilation classification; a live SQLite rebuild is not unsupported DDL.
+#[non_exhaustive]
 pub enum SchemaOpPreview {
     /// Exact statements, including configured qualification.
     Static(Vec<String>),

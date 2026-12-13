@@ -79,10 +79,11 @@ async fn begin_honors_options_and_xact_locks_are_connection_affine() {
             let mut lease = pool.acquire().await.unwrap();
             let original = pid(&mut lease).await;
             let mut tx = lease
-                .begin(TxOptions {
-                    isolation,
-                    read_only: Some(read_only),
-                })
+                .begin(
+                    TxOptions::default()
+                        .with_isolation(isolation)
+                        .with_read_only(Some(read_only)),
+                )
                 .await
                 .unwrap();
             let rows = tx.fetch(
@@ -127,10 +128,11 @@ async fn begin_honors_options_and_xact_locks_are_connection_affine() {
     let lease = pool.acquire().await.unwrap();
     assert_eq!(
         lease
-            .begin(TxOptions {
-                isolation: Some(IsolationLevel::ReadUncommitted),
-                read_only: None
-            })
+            .begin(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadUncommitted))
+                    .with_read_only(None)
+            )
             .await
             .unwrap_err()
             .kind(),
@@ -323,10 +325,11 @@ async fn deferred_commit_error_is_authoritative_and_transaction_drop_discards() 
 async fn read_only_and_user_transaction_control_never_claim_success() {
     let lease = pool().acquire().await.unwrap();
     let mut tx = lease
-        .begin(TxOptions {
-            isolation: None,
-            read_only: Some(true),
-        })
+        .begin(
+            TxOptions::default()
+                .with_isolation(None)
+                .with_read_only(Some(true)),
+        )
         .await
         .unwrap();
     assert_eq!(

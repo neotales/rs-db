@@ -69,7 +69,7 @@ impl Lease {
             None | Some(IsolationLevel::ReadCommitted) => "READ COMMITTED",
             Some(IsolationLevel::RepeatableRead) => "REPEATABLE READ",
             Some(IsolationLevel::Serializable) => "SERIALIZABLE",
-            Some(IsolationLevel::ReadUncommitted) => return Err(error(ErrorKind::Unsupported)),
+            Some(_) => return Err(error(ErrorKind::Unsupported)),
         };
         let access = if options.read_only.unwrap_or(false) {
             "READ ONLY"

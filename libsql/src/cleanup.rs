@@ -2,8 +2,8 @@
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -191,10 +191,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_panic());
-        assert!(!tokio::time::timeout(Duration::from_millis(100), waiter)
-            .await
-            .expect("retained destructor panic stranded an existing waiter")
-            .unwrap());
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(100), waiter)
+                .await
+                .expect("retained destructor panic stranded an existing waiter")
+                .unwrap()
+        );
         assert!(
             !tokio::time::timeout(Duration::from_millis(100), owner.wait())
                 .await
@@ -237,9 +239,11 @@ mod tests {
             dropped: dropped.clone(),
         });
         send.send(()).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(1), owner.wait())
-            .await
-            .unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), owner.wait())
+                .await
+                .unwrap()
+        );
         assert!(dropped.load(Ordering::Acquire));
     }
 

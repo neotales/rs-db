@@ -176,13 +176,11 @@ fn observed_pool<P: DbSqlitePool + 'static>(
     let observed = std::sync::Arc::clone(&events);
     let pool = SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     (pool, events)
 }
@@ -223,13 +221,11 @@ async fn direct_provider_runs_up_repeat_down_and_flatten() {
     let observed = std::sync::Arc::clone(&events);
     let policy_pool = SqlitePolicyPool::new(
         provider.clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let migrations = definitions(vec![m(1, "one", "one")]);
     backend
@@ -566,13 +562,11 @@ async fn migration_policy_observes_write_failure_without_sql_capture() {
     let observed = std::sync::Arc::clone(&events);
     let policy_pool = SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(std::sync::Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let backend = SqliteBackend::new("migration_log", 1_000).unwrap();
     let slow = Migration::new(
@@ -612,21 +606,18 @@ async fn migration_policy_observes_cancellation_as_unknown_after_dispatch() {
     let held = provider.acquire_sqlite_async().await.unwrap();
     let policy_pool = SqlitePolicyPool::new(
         provider.clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: true,
-            sql_hook: Some(std::sync::Arc::new(move |statement| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(true)
+            .with_sql_hook(Some(std::sync::Arc::new(move |statement| {
                 if statement == sql {
                     script_started.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                // Use the hook as a stage marker without retaining even fixture SQL.
                 None
-            })),
-            observer: Some(std::sync::Arc::new(move |event| {
+            })))
+            .with_observer(Some(std::sync::Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let backend = SqliteBackend::new("migration_log", 1_000).unwrap();
     let slow = Migration::new(1, "slow", sql, None).unwrap();
@@ -1038,19 +1029,16 @@ async fn cancellation_interrupt_reproduction() {
     let script_started = std::sync::Arc::clone(&script_polled);
     let observed = SqlitePolicyPool::new(
         provider.clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: true,
-            // An observer enables the hook; the hook always suppresses SQL capture.
-            observer: Some(std::sync::Arc::new(|_| {})),
-            sql_hook: Some(std::sync::Arc::new(move |statement| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(true)
+            .with_observer(Some(std::sync::Arc::new(|_| {})))
+            .with_sql_hook(Some(std::sync::Arc::new(move |statement| {
                 if statement == sql {
                     script_started.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 None
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let ms = definitions(vec![Migration::new(1, "slow", sql, None).unwrap()]);
     let mut operation = Box::pin(backend.up_with_pool(&observed, "slow", &ms, "fp", &[]));

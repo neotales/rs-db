@@ -5,6 +5,7 @@ use thiserror::Error;
 use crate::Type;
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum KlickhouseError {
     #[error("no rows received when expecting at least one row")]
     MissingRow,

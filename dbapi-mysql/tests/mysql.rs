@@ -758,10 +758,11 @@ async fn transactions_commit_rollback_and_apply_isolation(provider: &MySqlPoolPr
     // statements. Under the default REPEATABLE READ the second read would still be 1.
     let mut reader = provider.acquire_async().await.unwrap();
     let mut transaction = reader
-        .begin_async(TxOptions {
-            isolation: Some(neotales_dbapi::IsolationLevel::ReadCommitted),
-            read_only: Some(true),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(Some(neotales_dbapi::IsolationLevel::ReadCommitted))
+                .with_read_only(Some(true)),
+        )
         .await
         .unwrap();
     let first = transaction
@@ -1191,10 +1192,11 @@ async fn read_only_transaction_rejects_writes(provider: &MySqlPoolProvider) {
     )
     .await;
     let mut transaction = session
-        .begin_async(TxOptions {
-            isolation: None,
-            read_only: Some(true),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(None)
+                .with_read_only(Some(true)),
+        )
         .await
         .unwrap();
     let error = transaction
@@ -1213,25 +1215,22 @@ async fn read_only_transaction_rejects_writes(provider: &MySqlPoolProvider) {
 async fn capabilities_and_policy_events_are_truthful(provider: &MySqlPoolProvider) {
     assert_eq!(
         provider.capabilities(),
-        Capabilities {
-            transactions: true,
-            isolation_level: true,
-            read_only_transactions: true,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(true)
+            .with_read_only_transactions(true)
+            .with_trusted_scripts(true)
     );
 
     let events = Arc::new(Mutex::new(Vec::<DbEvent>::new()));
     let captured = Arc::clone(&events);
     let pool = PolicyPool::new(
         provider.clone(),
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(Arc::new(move |event| {
                 captured.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     pool.fetch_all_async(
         "SELECT 1 AS value",

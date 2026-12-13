@@ -274,7 +274,7 @@ async fn experimental_and_public_pool_over_tls() {
         ).await.unwrap();
         let public_pid = rows[0].get::<i64>("pid").unwrap();
         assert!(rows[0].get::<bool>("ssl").unwrap());
-        let mut tx = session.begin_async(TxOptions { isolation: None, read_only: Some(true) }).await.unwrap();
+        let mut tx = session.begin_async(TxOptions::default().with_isolation(None).with_read_only(Some(true))).await.unwrap();
         let rows = tx.fetch_all_async("SELECT $1 AS v /* public_tls_sql_canary */", QueryOptions::new().bind_all(&[
             Parameter::new(DbType::Text, Value::Text("public_tls_bind_canary".into())).unwrap(),
         ]).limit(RowLimit::new(1, 100).unwrap())).await.unwrap();

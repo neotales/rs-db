@@ -82,6 +82,7 @@ enum Boundary {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Class {
+    Unknown,
     Configuration,
     InvalidDefinitions,
     Migration,
@@ -242,6 +243,9 @@ impl Operation {
             );
             return;
         }
+        // Also compiled inside the owning crate's unit-test harness, where the fallback
+        // is unreachable; external integration tests require it for future variants.
+        #[allow(unreachable_patterns)]
         let (class, boundary, kind) = match error {
             Error::Configuration => (Class::Configuration, Boundary::Validation, None),
             Error::InvalidDefinitions => (Class::InvalidDefinitions, Boundary::Validation, None),
@@ -272,6 +276,7 @@ impl Operation {
             Error::Database(source) => {
                 (Class::Database, Boundary::Unlocalized, Some(source.kind()))
             }
+            _ => (Class::Unknown, Boundary::Unlocalized, None),
         };
         self.context.record(
             self.sequence,

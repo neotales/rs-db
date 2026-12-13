@@ -42,10 +42,7 @@ struct MockPool {
 
 impl Pool for MockPool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            ..Capabilities::default()
-        }
+        Capabilities::default().with_transactions(true)
     }
 
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
@@ -876,11 +873,9 @@ fn retry_pool_with_fetch(
         move |delay| Box::pin(tokio::time::sleep(delay)),
         || 0,
     );
-    let policy = PoolPolicy {
-        retry: RetryPolicy::new(3, Delay::Fixed(retry_delay), false).expect("valid policy"),
-        retry_runtime: Some(runtime),
-        ..PoolPolicy::default()
-    };
+    let policy = (PoolPolicy::default())
+        .with_retry(RetryPolicy::new(3, Delay::Fixed(retry_delay), false).expect("valid policy"))
+        .with_retry_runtime(Some(runtime));
     let pool = BlockingPool::new(PolicyPool::new(
         RetryPool {
             state: Arc::clone(&state),

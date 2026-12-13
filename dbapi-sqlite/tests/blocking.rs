@@ -241,10 +241,7 @@ fn blocking_session_and_transaction_preserve_inherited_and_overridden_limits() {
         .unwrap();
     let policy = PolicyPool::new(
         provider,
-        PoolPolicy {
-            default_limit: RowLimit::new(1, 1024).unwrap(),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_default_limit(RowLimit::new(1, 1024).unwrap()),
     );
     let pool = BlockingPool::new(policy);
     let sql = "SELECT 1 UNION ALL SELECT 2";

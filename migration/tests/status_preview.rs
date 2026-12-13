@@ -163,7 +163,8 @@ fn detailed_schema_failures_have_safe_location_and_direction() {
             version: 7,
             op_index: 1,
             direction: SchemaDirection::Up,
-            cause: ErrorKind::Unsupported
+            cause: ErrorKind::Unsupported,
+            ..
         })
     ));
     let down = SchemaMigration::new(8, "private", |b| b.raw("PRIVATE SQL"))
@@ -174,7 +175,8 @@ fn detailed_schema_failures_have_safe_location_and_direction() {
             version: 8,
             op_index: 0,
             direction: SchemaDirection::Down,
-            cause: ErrorKind::Unsupported
+            cause: ErrorKind::Unsupported,
+            ..
         })
     ));
     assert!(!format!("{down:?}").contains("PRIVATE SQL"));

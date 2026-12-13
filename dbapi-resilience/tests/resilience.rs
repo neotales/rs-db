@@ -158,12 +158,11 @@ struct MockTx {
 
 impl Pool for MockPool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: false,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(false)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(false)
     }
 
     fn dialect(&self) -> Option<Dialect> {
@@ -1010,9 +1009,7 @@ fn custom_driver_string_and_sqlstate_rules_work() {
         .with_numeric_code(9001);
     assert_eq!(
         rules.classify(transient_custom, RetryContext::IdempotentWrite),
-        FailureDisposition::Retryable {
-            trips_breaker: true
-        }
+        FailureDisposition::retryable(true)
     );
 
     let permanent_custom = DbError::new(ErrorKind::Connection)
@@ -1020,9 +1017,7 @@ fn custom_driver_string_and_sqlstate_rules_work() {
         .with_numeric_code(9002);
     assert_eq!(
         rules.classify(permanent_custom, RetryContext::Acquire),
-        FailureDisposition::Permanent {
-            trips_breaker: false
-        }
+        FailureDisposition::permanent(false)
     );
 
     let sqlstate_custom = DbError::new(ErrorKind::Server)
@@ -1030,9 +1025,7 @@ fn custom_driver_string_and_sqlstate_rules_work() {
         .with_sqlstate(SqlState::from_ascii("57P01").unwrap());
     assert_eq!(
         rules.classify(sqlstate_custom, RetryContext::Read),
-        FailureDisposition::Retryable {
-            trips_breaker: true
-        }
+        FailureDisposition::retryable(true)
     );
 
     // NonIdempotentWrite never retries Connection drops even when Read would.
@@ -1041,15 +1034,11 @@ fn custom_driver_string_and_sqlstate_rules_work() {
         .with_numeric_code(40143);
     assert_eq!(
         rules.classify(net_drop, RetryContext::NonIdempotentWrite),
-        FailureDisposition::Permanent {
-            trips_breaker: true
-        }
+        FailureDisposition::permanent(true)
     );
     assert_eq!(
         rules.classify(net_drop, RetryContext::IdempotentWrite),
-        FailureDisposition::Retryable {
-            trips_breaker: true
-        }
+        FailureDisposition::retryable(true)
     );
 }
 

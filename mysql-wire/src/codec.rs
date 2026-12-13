@@ -50,6 +50,7 @@ pub(crate) const CHARSET_BINARY: u16 = 63;
 
 /// Controls which server column types are accepted by row decoders.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DecodePolicy {
     /// Strict `neotales-dbapi-mysql` compatibility: rejects `DECIMAL`, temporal columns, `SET`,
     /// `GEOMETRY`, and native MySQL `JSON` columns with `ErrorKind::Decode`.
@@ -232,6 +233,7 @@ pub(crate) fn encode_execute_params(
                 buf.put_u8(MYSQL_TYPE_DOUBLE);
                 buf.put_u8(0);
             }
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
 
@@ -273,6 +275,7 @@ fn encode_param_values(buf: &mut BytesMut, params: &[Parameter]) -> Result<(), D
             Value::Timestamp(micros) | Value::TimestampTz(micros) => {
                 encode_binary_datetime(buf, *micros)?;
             }
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
     Ok(())

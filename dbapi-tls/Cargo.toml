@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+keywords = ["database", "sql", "tls", "asynchronous"]
+
+categories = ["network-programming"]
+
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

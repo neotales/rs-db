@@ -57,6 +57,7 @@ pub use transaction::Transaction;
 
 /// Result-decoding policy for PostgreSQL column OIDs without a dedicated `dbapi` wire mapping.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DecodePolicy {
     /// Reject columns whose PostgreSQL type is not natively supported with
     /// [`neotales_dbapi::ErrorKind::WrongType`].
@@ -339,7 +340,7 @@ impl Pool {
             }
             TlsMode::PlaintextLoopbackOnly => Transport::LoopbackPlaintextForTests,
             TlsMode::Plaintext => Transport::Plaintext,
-            TlsMode::InsecureEncrypted => return Err(Error::InvalidPolicy),
+            _ => return Err(Error::InvalidPolicy),
         };
         Self::build(config, transport, max, profile)
     }

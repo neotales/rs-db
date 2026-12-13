@@ -213,14 +213,12 @@ async fn policy_session_and_transaction_inherit_and_override_limits_and_telemetr
     let observed = events.clone();
     let pool = PolicyPool::new(
         provider,
-        PoolPolicy {
-            default_limit: RowLimit::new(1, 1024).unwrap(),
-            telemetry_enabled: true,
-            observer: Some(Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_default_limit(RowLimit::new(1, 1024).unwrap())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let sql = "SELECT 1 UNION ALL SELECT 2";
     let mut session = pool.acquire_async().await.unwrap();

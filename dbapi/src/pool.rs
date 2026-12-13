@@ -20,6 +20,7 @@ const DEFAULT_RESET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validated configuration for [`AsyncPool`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct PoolConfig {
     /// Maximum concurrent physical connections (`1..=1024`).
     pub max_connections: usize,
@@ -33,6 +34,45 @@ pub struct PoolConfig {
     pub reset_timeout: Duration,
     /// Whether to run `ping()` on idle connections before handing them out.
     pub test_before_acquire: bool,
+}
+
+impl PoolConfig {
+    /// Sets `max_connections`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+    /// Sets `connect_timeout`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+    /// Sets `idle_ttl`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+    /// Sets `max_lifetime`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_max_lifetime(mut self, max_lifetime: Option<Duration>) -> Self {
+        self.max_lifetime = max_lifetime;
+        self
+    }
+    /// Sets `reset_timeout`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_reset_timeout(mut self, reset_timeout: Duration) -> Self {
+        self.reset_timeout = reset_timeout;
+        self
+    }
+    /// Sets `test_before_acquire`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_test_before_acquire(mut self, test_before_acquire: bool) -> Self {
+        self.test_before_acquire = test_before_acquire;
+        self
+    }
 }
 
 impl Default for PoolConfig {

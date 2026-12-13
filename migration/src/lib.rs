@@ -329,10 +329,32 @@ impl HistoryState {
     }
 }
 #[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Planned {
     pub version: u64,
     pub sql: String,
 }
+
+impl Planned {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(version: u64, sql: String) -> Self {
+        Self { version, sql }
+    }
+    /// Sets `version`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_version(mut self, version: u64) -> Self {
+        self.version = version;
+        self
+    }
+    /// Sets `sql`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_sql(mut self, sql: String) -> Self {
+        self.sql = sql;
+        self
+    }
+}
+
 impl std::fmt::Debug for Migration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Migration")
@@ -456,17 +478,41 @@ impl FlattenManifest {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum FlattenDecision {
     FreshBaseline,
     ReplaceExactHistory,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct FlattenAssessment {
     pub decision: FlattenDecision,
     pub state: HistoryState,
 }
+
+impl FlattenAssessment {
+    /// Creates a value with the required fields and safe defaults.
+    #[must_use]
+    pub fn new(decision: FlattenDecision, state: HistoryState) -> Self {
+        Self { decision, state }
+    }
+    /// Sets `decision`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_decision(mut self, decision: FlattenDecision) -> Self {
+        self.decision = decision;
+        self
+    }
+    /// Sets `state`; all other fields retain their current values.
+    #[must_use]
+    pub fn with_state(mut self, state: HistoryState) -> Self {
+        self.state = state;
+        self
+    }
+}
+
 /// Fixed SQL lexical dialect; each dialect controls quoting and comment/string syntax.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Dialect {
     PostgreSql,
     Sqlite,
@@ -745,6 +791,7 @@ pub async fn run_bounded<T: Send, E: Send, F: Future<Output = Result<T, E>> + Se
     Ok(indexed.into_iter().map(|x| x.1).collect())
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     InvalidDefinition,
     Duplicate,

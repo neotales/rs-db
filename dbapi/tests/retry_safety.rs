@@ -136,11 +136,9 @@ impl State {
     fn pool(self: &Arc<Self>, attempts: u32) -> PolicyPool {
         PolicyPool::new(
             FakePool(self.clone()),
-            PoolPolicy {
-                retry: RetryPolicy::new(attempts, Delay::Fixed(Duration::ZERO), true).unwrap(),
-                retry_runtime: Some(self.runtime()),
-                ..PoolPolicy::default()
-            },
+            (PoolPolicy::default())
+                .with_retry(RetryPolicy::new(attempts, Delay::Fixed(Duration::ZERO), true).unwrap())
+                .with_retry_runtime(Some(self.runtime())),
         )
     }
 
@@ -542,20 +540,18 @@ fn nested_policy_keeps_unknown_outcomes_and_capture_off_without_inner_retries() 
             let log = events.clone();
             let hook_calls = Arc::new(AtomicUsize::new(0));
             let calls = hook_calls.clone();
-            let policy = PoolPolicy {
-                telemetry_enabled: true,
-                sql_capture_enabled: true,
-                sql_hook: Some(Arc::new(move |_| {
+            let policy = (PoolPolicy::default())
+                .with_telemetry_enabled(true)
+                .with_sql_capture_enabled(true)
+                .with_sql_hook(Some(Arc::new(move |_| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Some("hook must not run".to_owned())
-                })),
-                observer: Some(Arc::new(move |event| {
+                })))
+                .with_observer(Some(Arc::new(move |event| {
                     log.lock().unwrap().push(event.clone());
-                })),
-                retry: RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap(),
-                retry_runtime: Some(state.runtime()),
-                ..PoolPolicy::default()
-            };
+                })))
+                .with_retry(RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap())
+                .with_retry_runtime(Some(state.runtime()));
             let inner = PolicyPool::new(FakePool(state.clone()), policy.clone());
             let outer = PolicyPool::new(inner, policy);
             let mut work = operation(&outer, fetch, options().sql_capture(QuerySetting::Off));
@@ -611,18 +607,16 @@ fn sql_hook_expiry_after_acquisition_is_checked_before_dispatch() {
         let hook_state = state.clone();
         let pool = PolicyPool::new(
             FakePool(state.clone()),
-            PoolPolicy {
-                telemetry_enabled: true,
-                sql_capture_enabled: true,
-                sql_hook: Some(Arc::new(move |_| {
+            (PoolPolicy::default())
+                .with_telemetry_enabled(true)
+                .with_sql_capture_enabled(true)
+                .with_sql_hook(Some(Arc::new(move |_| {
                     hook_state.deadline.open();
                     None
-                })),
-                observer: Some(Arc::new(|_| {})),
-                retry: RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap(),
-                retry_runtime: Some(state.runtime()),
-                ..PoolPolicy::default()
-            },
+                })))
+                .with_observer(Some(Arc::new(|_| {})))
+                .with_retry(RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap())
+                .with_retry_runtime(Some(state.runtime())),
         );
         let mut work = operation(&pool, fetch, options());
         assert_eq!(
@@ -645,15 +639,15 @@ fn nested_pool(
         let log = events.clone();
         pool = Arc::new(PolicyPool::from_shared(
             pool,
-            PoolPolicy {
-                telemetry_enabled: true,
-                sql_capture_enabled: true,
-                sql_hook: if layer == 0 { hook.take() } else { None },
-                observer: Some(Arc::new(move |event| {
+            (PoolPolicy::default())
+                .with_telemetry_enabled(true)
+                .with_sql_capture_enabled(true)
+                .with_sql_hook(if layer == 0 { hook.take() } else { None })
+                .with_observer(Some(Arc::new(move |event| {
                     log.lock().unwrap().push(event.clone());
-                })),
-                retry: RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap(),
-                retry_runtime: Some(if layer + 1 == layers {
+                })))
+                .with_retry(RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), true).unwrap())
+                .with_retry_runtime(Some(if layer + 1 == layers {
                     state.runtime()
                 } else {
                     RetryRuntime::new(
@@ -662,9 +656,7 @@ fn nested_pool(
                         |_| panic!("inner policy must not retry a session operation"),
                         || 0,
                     )
-                }),
-                ..PoolPolicy::default()
-            },
+                })),
         ));
     }
     pool

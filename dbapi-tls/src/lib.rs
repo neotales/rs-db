@@ -27,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Trust anchor source for verified TLS connections.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TrustRoots {
     /// Mozilla's curated `WebPKI` root certificates (`webpki-roots`).
     Webpki,
@@ -38,6 +39,7 @@ pub enum TrustRoots {
 
 /// Transport security mode shared by network providers.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TlsMode {
     /// Require TLS >= 1.2 with strict chain and hostname/IP verification.
     VerifyFull(TrustRoots),

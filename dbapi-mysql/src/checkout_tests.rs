@@ -137,16 +137,16 @@ async fn rejects_and_discards_unsafe_charset(image: &str, tag: &str, prefix: &st
             });
         }
     });
-    let wire_cfg = WireConfig {
-        host: "127.0.0.1".into(),
+    let wire_cfg = WireConfig::new(
+        "127.0.0.1".into(),
         port,
-        user: "root".into(),
-        password: Some(password.clone().into()),
-        database: "neotales_test".into(),
-        tls: TlsMode::PlaintextLoopbackOnly,
-        connect_timeout: Duration::from_secs(5),
-        decode_policy: DecodePolicy::StrictDbapi,
-    };
+        "root".into(),
+        "neotales_test".into(),
+        TlsMode::PlaintextLoopbackOnly,
+    )
+    .with_password(Some(password.clone().into()))
+    .with_connect_timeout(Duration::from_secs(5))
+    .with_decode_policy(DecodePolicy::StrictDbapi);
     wait_for_readiness(&wire_cfg, started).await;
     let config = MySqlConfig::plaintext_loopback("127.0.0.1", port, "root", "neotales_test")
         .unwrap()

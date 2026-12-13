@@ -242,6 +242,7 @@ impl IndexColumn {
 
 /// Policy for partial indexes on engines without predicate support.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PartialIndexFallback {
     /// Reject the index.
     #[default]
@@ -270,6 +271,7 @@ pub(crate) fn conventional_index_name(
 
 /// Kind of table index or key constraint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum IndexKind {
     /// Primary key constraint.
     Primary,
@@ -330,6 +332,7 @@ pub enum Deferral {
 
 /// Foreign key `ON DELETE` / `ON UPDATE` referential action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReferentialAction {
     /// Propagate delete/update (`CASCADE`).
     Cascade,
@@ -2524,6 +2527,7 @@ impl EnsureExtension {
 
 /// Unified schema DDL operation AST variant.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum SchemaOp {
     /// Create a new table.
     CreateTable(Box<CreateTable>),

@@ -340,20 +340,22 @@ async fn sqld_remote_contract() {
 
     // Unsupported transaction options fail before dispatch.
     let Err(isolation_error) = session
-        .begin_async(TxOptions {
-            isolation: Some(neotales_dbapi::IsolationLevel::Serializable),
-            read_only: None,
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(Some(neotales_dbapi::IsolationLevel::Serializable))
+                .with_read_only(None),
+        )
         .await
     else {
         panic!("isolation request must fail before dispatch");
     };
     assert_eq!(isolation_error.kind(), ErrorKind::Unsupported);
     let Err(read_only_error) = session
-        .begin_async(TxOptions {
-            isolation: None,
-            read_only: Some(true),
-        })
+        .begin_async(
+            TxOptions::default()
+                .with_isolation(None)
+                .with_read_only(Some(true)),
+        )
         .await
     else {
         panic!("read-only request must fail before dispatch");
@@ -416,15 +418,13 @@ async fn sqld_remote_contract() {
         Arc::new(move |event| events.lock().unwrap().push(event.clone()))
     };
     let sql_hook: neotales_dbapi::SqlCaptureHook = Arc::new(|sql| Some(sql.to_owned()));
-    let policy = PoolPolicy {
-        telemetry_enabled: true,
-        sql_capture_enabled: true,
-        sql_hook: Some(sql_hook),
-        observer: Some(observer),
-        retry: RetryPolicy::Disabled,
-        retry_runtime: None,
-        ..PoolPolicy::default()
-    };
+    let policy = (PoolPolicy::default())
+        .with_telemetry_enabled(true)
+        .with_sql_capture_enabled(true)
+        .with_sql_hook(Some(sql_hook))
+        .with_observer(Some(observer))
+        .with_retry(RetryPolicy::Disabled)
+        .with_retry_runtime(None);
     let pool = PolicyPool::new(provider.clone(), policy);
     pool.fetch_all_async(
         "SELECT 7 AS value",
@@ -463,15 +463,13 @@ async fn sqld_remote_contract() {
             inner: provider.clone(),
             failures: AtomicUsize::new(1),
         },
-        PoolPolicy {
-            telemetry_enabled: false,
-            sql_capture_enabled: false,
-            sql_hook: None,
-            observer: None,
-            retry: RetryPolicy::new(2, Delay::Fixed(Duration::from_millis(1)), false).unwrap(),
-            retry_runtime: Some(retry_runtime),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_telemetry_enabled(false)
+            .with_sql_capture_enabled(false)
+            .with_sql_hook(None)
+            .with_observer(None)
+            .with_retry(RetryPolicy::new(2, Delay::Fixed(Duration::from_millis(1)), false).unwrap())
+            .with_retry_runtime(Some(retry_runtime)),
     );
     flaky
         .execute_async(

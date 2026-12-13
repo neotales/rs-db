@@ -2,6 +2,7 @@
 
 /// A script cannot be safely split using the supported `GO` syntax.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BatchError {
     /// A quoted string, quoted identifier, or block comment was not closed.
     Unterminated,

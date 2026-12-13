@@ -24,6 +24,7 @@ pub struct SqliteBackend {
 
 /// Sanitized backend failure; never includes SQL or database values.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid backend configuration")]
     Configuration,

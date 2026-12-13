@@ -474,10 +474,10 @@ impl TryFrom<&libsql_replication::rpc::proxy::Value> for Value {
 mod serde_ {
     use std::marker::PhantomData;
 
-    use serde::de::value::SeqDeserializer;
-    use serde::de::{self, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
     use serde::Deserialize;
     use serde::Deserializer;
+    use serde::de::value::SeqDeserializer;
+    use serde::de::{self, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
 
     use super::*;
 

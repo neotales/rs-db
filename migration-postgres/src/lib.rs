@@ -15,6 +15,7 @@ use std::time::Duration;
 
 /// Failure from PostgreSQL module-history management. Driver text is never retained.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An identifier, identity, fingerprint, or deadline is invalid.
     #[error("invalid backend configuration")]
@@ -53,6 +54,7 @@ pub enum Error {
 
 /// Stable ledger-verification reasons. No identity, fingerprint, SQL, or row data is retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HistoryReason {
     /// The requested binding differs from the registered module binding.
     #[error("binding fingerprint does not match the registered module")]
@@ -361,10 +363,11 @@ impl PostgresBackend {
         operation.validate()?;
         let mut session = pool.acquire_async().await.map_err(Error::Acquire)?;
         let mut transaction = session
-            .begin_async(TxOptions {
-                isolation: Some(IsolationLevel::ReadCommitted),
-                read_only: Some(false),
-            })
+            .begin_async(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadCommitted))
+                    .with_read_only(Some(false)),
+            )
             .await
             .map_err(Error::Begin)?;
         let result = self
@@ -435,10 +438,11 @@ impl PostgresBackend {
         }
         let mut session = pool.acquire_async().await.map_err(Error::Acquire)?;
         let mut transaction = session
-            .begin_async(TxOptions {
-                isolation: Some(IsolationLevel::ReadCommitted),
-                read_only: Some(true),
-            })
+            .begin_async(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::ReadCommitted))
+                    .with_read_only(Some(true)),
+            )
             .await
             .map_err(Error::Begin)?;
         let result = self.inspect_locked(&mut *transaction, module).await;

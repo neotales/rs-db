@@ -1,7 +1,7 @@
 //! Deserialization utilities.
 
 use crate::{Row, Value};
-use serde::de::{value::Error as DeError, Error, IntoDeserializer, MapAccess, Visitor};
+use serde::de::{Error, IntoDeserializer, MapAccess, Visitor, value::Error as DeError};
 use serde::{Deserialize, Deserializer};
 
 struct RowDeserializer<'de> {

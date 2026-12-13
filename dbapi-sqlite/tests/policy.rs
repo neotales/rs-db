@@ -66,13 +66,11 @@ async fn telemetry_captures_only_opted_in_sql_and_never_values_or_rows() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: true,
-            observer: Some(events_sink(Arc::clone(&events))),
-            retry: RetryPolicy::Disabled,
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events))))
+            .with_retry(RetryPolicy::Disabled),
     );
     let sentinel = "bound-value-must-not-appear";
     let rows = db
@@ -104,12 +102,10 @@ async fn sql_capture_off_never_emits_sql_or_values() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: false,
-            observer: Some(events_sink(Arc::clone(&events))),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(false)
+            .with_observer(Some(events_sink(Arc::clone(&events)))),
     );
     let sentinel = "secret-comment-and-value";
     db.fetch_all_async(
@@ -136,12 +132,10 @@ async fn disabled_retry_runs_once_and_missing_retry_runtime_fails_closed() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider(&path, 10).await,
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(events_sink(Arc::clone(&events))),
-            retry: RetryPolicy::Disabled,
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events))))
+            .with_retry(RetryPolicy::Disabled),
     );
     inspect.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -159,10 +153,7 @@ async fn disabled_retry_runs_once_and_missing_retry_runtime_fails_closed() {
 
     let needs_runtime = PolicyPool::new(
         provider(&path, 10).await,
-        PoolPolicy {
-            retry: retry_policy(2),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_retry(retry_policy(2)),
     );
     let error = needs_runtime
         .execute_async(
@@ -187,13 +178,11 @@ async fn unknown_write_outcomes_are_never_retried() {
     let waits = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            observer: Some(events_sink(Arc::clone(&events))),
-            retry: retry_policy(5),
-            retry_runtime: Some(retry_runtime(Arc::clone(&waits))),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events))))
+            .with_retry(retry_policy(5))
+            .with_retry_runtime(Some(retry_runtime(Arc::clone(&waits)))),
     );
 
     inspector(&path)
@@ -224,11 +213,9 @@ async fn session_and_transaction_operations_never_retry() {
     let waits = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider(&path, 5).await,
-        PoolPolicy {
-            retry: retry_policy(5),
-            retry_runtime: Some(retry_runtime(Arc::clone(&waits))),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_retry(retry_policy(5))
+            .with_retry_runtime(Some(retry_runtime(Arc::clone(&waits)))),
     );
     inspect.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -273,13 +260,11 @@ async fn sqlite_policy_session_and_immediate_begin_do_not_retry_busy_but_pool_do
     let sleeps = Arc::new(Mutex::new(Vec::new()));
     let pool = Arc::new(SqlitePolicyPool::new(
         provider(&path, 2).await,
-        PoolPolicy {
-            retry: retry_policy(20),
-            retry_runtime: Some(retry_runtime(Arc::clone(&sleeps))),
-            telemetry_enabled: true,
-            observer: Some(events_sink(Arc::clone(&events))),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_retry(retry_policy(20))
+            .with_retry_runtime(Some(retry_runtime(Arc::clone(&sleeps))))
+            .with_telemetry_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events)))),
     ));
 
     inspect.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -419,18 +404,16 @@ async fn busy_is_retried_only_with_explicit_replay_safety_and_a_runtime() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider(&path, 2).await,
-        PoolPolicy {
-            retry: retry_policy(30),
-            retry_runtime: Some(RetryRuntime::new(
+        (PoolPolicy::default())
+            .with_retry(retry_policy(30))
+            .with_retry_runtime(Some(RetryRuntime::new(
                 Arc::new(Cancellation::new()),
                 || Box::pin(tokio::time::sleep(Duration::from_secs(5))),
                 |_| Box::pin(tokio::time::sleep(Duration::from_millis(5))),
                 || 0,
-            )),
-            telemetry_enabled: true,
-            observer: Some(events_sink(Arc::clone(&events))),
-            ..PoolPolicy::default()
-        },
+            )))
+            .with_telemetry_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events)))),
     );
     let task = tokio::spawn(async move {
         db.execute_async(
@@ -485,11 +468,9 @@ async fn replay_safe_is_required_even_when_the_pool_retry_default_is_enabled() {
     let waits = Arc::new(Mutex::new(Vec::new()));
     let db = PolicyPool::new(
         provider(&path, 5).await,
-        PoolPolicy {
-            retry: retry_policy(5),
-            retry_runtime: Some(retry_runtime(Arc::clone(&waits))),
-            ..PoolPolicy::default()
-        },
+        (PoolPolicy::default())
+            .with_retry(retry_policy(5))
+            .with_retry_runtime(Some(retry_runtime(Arc::clone(&waits)))),
     );
     let error = db
         .execute_async("INSERT INTO data(value) VALUES (1)", QueryOptions::new())

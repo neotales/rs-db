@@ -9,6 +9,7 @@ use crate::{DbError, Dialect, ErrorKind};
 
 /// Storage interpretation for length checks.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Storage {
     /// Binary byte count.
     Binary,
@@ -18,6 +19,7 @@ pub enum Storage {
 
 /// Inclusive length constraint.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Length {
     /// Exactly this length.
     Exact(u32),

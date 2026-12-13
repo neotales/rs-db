@@ -91,13 +91,12 @@ async fn loopback_proxy(target: SocketAddr) -> u16 {
 }
 
 async fn connect(port: u16, password: &str) -> (ClickHousePoolProvider, Client) {
-    let options = ClientOptions {
-        username: "default".to_owned(),
-        password: password.to_owned(),
-        default_database: "default".to_owned(),
-        tcp_nodelay: true,
-        settings: klickhouse::IndexMap::default(),
-    };
+    let options = ClientOptions::default()
+        .with_username("default".to_owned())
+        .with_password(password.to_owned())
+        .with_default_database("default".to_owned())
+        .with_tcp_nodelay(true)
+        .with_settings(klickhouse::IndexMap::default());
     for _ in 0..30 {
         let cfg = ClickHouseConfig::plaintext_loopback("127.0.0.1", port, "default", "default")
             .expect("loopback config")

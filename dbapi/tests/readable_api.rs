@@ -223,6 +223,7 @@ fn indexed_sql_compiles_once_to_native_parameters_for_all_dialects() {
             Dialect::MySql | Dialect::MariaDb => "SELECT ?, ?, ?",
             Dialect::Mssql => "SELECT @P2, @P1, @P2",
             Dialect::ClickHouse => "SELECT {p2:String}, {p1:Int64}, {p2:String}",
+            _ => panic!("unexpected test dialect"),
         };
         assert_eq!(built.sql(), expected);
         let parameters = if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {

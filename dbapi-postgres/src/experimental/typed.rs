@@ -78,8 +78,8 @@ pub(super) fn driver_error(cause: &pg::Error, dispatched: bool) -> DbError {
     classify_sqlstate(raw_code, dispatched)
 }
 
-fn parameter_type(parameter: &Parameter) -> Type {
-    match parameter.db_type() {
+fn parameter_type(parameter: &Parameter) -> Result<Type, DbError> {
+    Ok(match parameter.db_type() {
         DbType::Bool => Type::BOOL,
         DbType::I64 => Type::INT8,
         DbType::F64 => Type::FLOAT8,
@@ -92,7 +92,8 @@ fn parameter_type(parameter: &Parameter) -> Type {
         DbType::Decimal => Type::NUMERIC,
         DbType::Json => Type::JSONB,
         DbType::Untyped => Type::UNKNOWN,
-    }
+        _ => return Err(error(ErrorKind::Unsupported)),
+    })
 }
 
 #[derive(Debug)]
@@ -207,37 +208,40 @@ impl ToSql for PgJsonBinary<'_> {
     to_sql_checked!();
 }
 
-fn bind(parameters: &[Parameter]) -> Vec<Box<dyn ToSql + Sync + Send + '_>> {
+fn bind(parameters: &[Parameter]) -> Result<Vec<Box<dyn ToSql + Sync + Send + '_>>, DbError> {
     parameters
         .iter()
-        .map(|parameter| -> Box<dyn ToSql + Sync + Send> {
-            match parameter.value() {
-                Value::Bool(value) => Box::new(*value),
-                Value::I64(value) => Box::new(*value),
-                Value::F64(value) => Box::new(*value),
-                Value::Text(value) => Box::new(value.as_str()),
-                Value::Bytes(value) => Box::new(value.as_slice()),
-                Value::Uuid(value) => Box::new(PgUuid(*value)),
-                Value::Date(value) => Box::new(PgDate(*value)),
-                Value::Timestamp(value) | Value::TimestampTz(value) => {
-                    Box::new(PgTimestamp(*value))
-                }
-                Value::Decimal(value) => Box::new(PgNumericText(value.as_str())),
-                Value::Json(value) => Box::new(PgJsonBinary(value.as_str())),
-                Value::Null(DbType::Bool) => Box::new(Option::<bool>::None),
-                Value::Null(DbType::I64) => Box::new(Option::<i64>::None),
-                Value::Null(DbType::F64) => Box::new(Option::<f64>::None),
-                Value::Null(DbType::Text | DbType::Untyped) => Box::new(Option::<&str>::None),
-                Value::Null(DbType::Bytes) => Box::new(Option::<&[u8]>::None),
-                Value::Null(DbType::Uuid) => Box::new(Option::<PgUuid>::None),
-                Value::Null(DbType::Date) => Box::new(Option::<PgDate>::None),
-                Value::Null(DbType::Timestamp | DbType::TimestampTz) => {
-                    Box::new(Option::<PgTimestamp>::None)
-                }
-                Value::Null(DbType::Decimal) => Box::new(Option::<PgNumericText<'_>>::None),
-                Value::Null(DbType::Json) => Box::new(Option::<PgJsonBinary<'_>>::None),
-            }
-        })
+        .map(
+            |parameter| -> Result<Box<dyn ToSql + Sync + Send>, DbError> {
+                Ok(match parameter.value() {
+                    Value::Bool(value) => Box::new(*value),
+                    Value::I64(value) => Box::new(*value),
+                    Value::F64(value) => Box::new(*value),
+                    Value::Text(value) => Box::new(value.as_str()),
+                    Value::Bytes(value) => Box::new(value.as_slice()),
+                    Value::Uuid(value) => Box::new(PgUuid(*value)),
+                    Value::Date(value) => Box::new(PgDate(*value)),
+                    Value::Timestamp(value) | Value::TimestampTz(value) => {
+                        Box::new(PgTimestamp(*value))
+                    }
+                    Value::Decimal(value) => Box::new(PgNumericText(value.as_str())),
+                    Value::Json(value) => Box::new(PgJsonBinary(value.as_str())),
+                    Value::Null(DbType::Bool) => Box::new(Option::<bool>::None),
+                    Value::Null(DbType::I64) => Box::new(Option::<i64>::None),
+                    Value::Null(DbType::F64) => Box::new(Option::<f64>::None),
+                    Value::Null(DbType::Text | DbType::Untyped) => Box::new(Option::<&str>::None),
+                    Value::Null(DbType::Bytes) => Box::new(Option::<&[u8]>::None),
+                    Value::Null(DbType::Uuid) => Box::new(Option::<PgUuid>::None),
+                    Value::Null(DbType::Date) => Box::new(Option::<PgDate>::None),
+                    Value::Null(DbType::Timestamp | DbType::TimestampTz) => {
+                        Box::new(Option::<PgTimestamp>::None)
+                    }
+                    Value::Null(DbType::Decimal) => Box::new(Option::<PgNumericText<'_>>::None),
+                    Value::Null(DbType::Json) => Box::new(Option::<PgJsonBinary<'_>>::None),
+                    _ => return Err(error(ErrorKind::Unsupported)),
+                })
+            },
+        )
         .collect()
 }
 
@@ -347,7 +351,10 @@ async fn prepare_inner(
     if parameters.len() > usize::from(u16::MAX) || !has_statement(sql) {
         return Err(error(ErrorKind::InvalidArgument));
     }
-    let types: Vec<_> = parameters.iter().map(parameter_type).collect();
+    let types: Vec<_> = parameters
+        .iter()
+        .map(parameter_type)
+        .collect::<Result<_, _>>()?;
     let statement = client
         .prepare_typed(sql, &types)
         .await
@@ -495,7 +502,7 @@ impl Lease {
         let mut dispatched = false;
         let operation = async {
             let statement = prepare(client, sql, parameters, transaction).await?;
-            let values = bind(parameters);
+            let values = bind(parameters)?;
             let values = values
                 .iter()
                 .map(|value| value.as_ref() as &(dyn ToSql + Sync));
@@ -603,7 +610,7 @@ impl Lease {
                 .iter()
                 .map(|column| Arc::<str>::from(column.name()))
                 .collect();
-            let values = bind(parameters);
+            let values = bind(parameters)?;
             let values = values
                 .iter()
                 .map(|value| value.as_ref() as &(dyn ToSql + Sync));
@@ -1218,7 +1225,11 @@ mod tests {
             Parameter::json(r#"{"ok":true}"#).unwrap(),
             Parameter::null(DbType::Uuid),
         ];
-        let types: Vec<_> = params.iter().map(parameter_type).collect();
+        let types: Vec<_> = params
+            .iter()
+            .map(parameter_type)
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(
             types,
             vec![
@@ -1231,7 +1242,7 @@ mod tests {
                 Type::UUID,
             ]
         );
-        let bound = bind(&params);
+        let bound = bind(&params).unwrap();
         assert_eq!(bound.len(), 7);
 
         assert_eq!(

@@ -98,13 +98,12 @@ fn client_options(config: &ClickHouseConfig) -> ClientOptions {
     // INSERT SETTINGS clauses are rejected by the no-count path. Explicitly override
     // user/server defaults so EndOfStream cannot merely acknowledge async enqueue.
     settings.insert("async_insert".to_owned(), "0".to_owned());
-    ClientOptions {
-        username: config.configured_user().to_owned(),
-        password: config.configured_password().unwrap_or_default().to_owned(),
-        default_database: config.configured_database().to_owned(),
-        tcp_nodelay: true,
-        settings,
-    }
+    ClientOptions::default()
+        .with_username(config.configured_user().to_owned())
+        .with_password(config.configured_password().unwrap_or_default().to_owned())
+        .with_default_database(config.configured_database().to_owned())
+        .with_tcp_nodelay(true)
+        .with_settings(settings)
 }
 
 async fn connect_plaintext(

@@ -97,12 +97,8 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         if let Some(observer) = &self.observer {
-            let event = DbEvent {
-                operation: Operation::Execute,
-                duration: self.started.elapsed(),
-                outcome: self.outcome,
-                sql: self.sql.take(),
-            };
+            let event = DbEvent::new(Operation::Execute, self.started.elapsed(), self.outcome)
+                .with_sql(self.sql.take());
             let _ = contain(|| observer(&event));
         }
     }

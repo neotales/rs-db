@@ -439,9 +439,9 @@ where
     }
 
     fn next_sql_id(&mut self) -> SqlId {
-        let mut gen = self.sql_id_generator.borrow_mut();
-        *gen = gen.wrapping_add(1);
-        *gen
+        let mut generator = self.sql_id_generator.borrow_mut();
+        *generator = generator.wrapping_add(1);
+        *generator
     }
 }
 

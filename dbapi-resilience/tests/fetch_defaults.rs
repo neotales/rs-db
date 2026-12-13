@@ -13,10 +13,7 @@ impl Pool for BoundedPool {
         neotales_dbapi::Capabilities::default()
     }
     fn defaults(&self) -> PoolDefaults {
-        PoolDefaults {
-            limit: self.0,
-            ..Default::default()
-        }
+        PoolDefaults::default().with_limit(self.0)
     }
 }
 #[test]

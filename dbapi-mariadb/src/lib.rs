@@ -10,6 +10,7 @@ use std::{fmt, path::PathBuf, time::Duration};
 
 /// TLS policy for a [`MariaDbConfig`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MariaDbTls {
     /// Encrypt the connection, verify the server certificate, and verify the server host name.
     VerifyIdentity,

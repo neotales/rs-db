@@ -130,8 +130,30 @@ pub enum SchemaDirection {
 }
 
 /// Detailed, redacted compilation failure. Legacy compilation methods retain their error type.
+///
+/// Construct expandable payloads with [`Self::compile`], and match them using `..`.
+///
+/// ```compile_fail,E0639
+/// use neotales_migration::{SchemaDirection, SchemaMigrationError};
+/// use neotales_dbapi::ErrorKind;
+/// let _ = SchemaMigrationError::Compile {
+///     version: 1, op_index: 0, direction: SchemaDirection::Up, cause: ErrorKind::Unsupported,
+/// };
+/// ```
+///
+/// ```compile_fail,E0638
+/// use neotales_migration::SchemaMigrationError;
+/// fn inspect(error: SchemaMigrationError) {
+///     match error {
+///         SchemaMigrationError::Compile { version, op_index, direction, cause } => {},
+///         _ => {},
+///     }
+/// }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SchemaMigrationError {
+    #[non_exhaustive]
     Compile {
         version: u64,
         op_index: usize,
@@ -139,6 +161,23 @@ pub enum SchemaMigrationError {
         cause: ErrorKind,
     },
     Definition(Error),
+}
+impl SchemaMigrationError {
+    /// Creates a sanitized compilation failure at an original operation index.
+    #[must_use]
+    pub const fn compile(
+        version: u64,
+        op_index: usize,
+        direction: SchemaDirection,
+        cause: ErrorKind,
+    ) -> Self {
+        Self::Compile {
+            version,
+            op_index,
+            direction,
+            cause,
+        }
+    }
 }
 impl std::fmt::Display for SchemaMigrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

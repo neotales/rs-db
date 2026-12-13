@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+keywords = ["database", "sql", "libsql", "migration"]
+
+categories = ["database", "asynchronous"]
+
 [dependencies]
 neotales-migration = { path = "../migration", version = "=0.0.0-alpha.5" }
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5" }

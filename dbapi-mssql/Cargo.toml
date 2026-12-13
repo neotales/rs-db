@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+keywords = ["database", "sql", "mssql", "asynchronous"]
+
+categories = ["database", "asynchronous"]
+
 [dependencies]
 neotales-dbapi = { path = "../dbapi", version = "=0.0.0-alpha.5", features = ["pool"] }
 futures-util.workspace = true

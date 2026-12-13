@@ -411,6 +411,7 @@ fn to_js_value(parameter: &Parameter) -> Result<JsValue, DbError> {
         Value::TimestampTz(micros) => wire::format_unix_timestamptz(*micros)
             .map(|s| JsValue::from_str(&s))
             .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument)),
+        _ => Err(DbError::new(ErrorKind::Unsupported)),
     }
 }
 

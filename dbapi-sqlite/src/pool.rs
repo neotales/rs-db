@@ -1247,6 +1247,7 @@ fn bind_parameters(statement: &mut Statement<'_>, parameters: &[Value]) -> Resul
                     .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
                 statement.raw_bind_parameter(index, text)
             }
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
         };
         result.map_err(|error| map_sqlite_error(&error))?;
     }

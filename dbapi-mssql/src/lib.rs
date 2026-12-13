@@ -85,6 +85,7 @@ fn build_tiberius_query<'q>(
                     tiberius::time::DateTimeOffset::new(unix_micros_to_datetime2(*micros)?, 0),
                 )));
             }
+            _ => return Err(DbError::new(ErrorKind::Unsupported)),
         }
     }
     Ok(query)
@@ -104,6 +105,7 @@ fn unix_micros_to_datetime2(micros: i64) -> Result<tiberius::time::DateTime2, Db
 
 /// TLS policy for [`MssqlConfig`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MssqlTls {
     /// Require encryption and verify the server certificate chain and host name against `WebPKI`
     /// roots.
@@ -580,12 +582,11 @@ impl Pool for MssqlPoolProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: true,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(true)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(true)
     }
 
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
@@ -872,6 +873,7 @@ impl MssqlSession {
             Some(IsolationLevel::RepeatableRead) => "REPEATABLE READ",
             Some(IsolationLevel::ReadCommitted) | None => "READ COMMITTED",
             Some(IsolationLevel::ReadUncommitted) => "READ UNCOMMITTED",
+            Some(_) => return Err(DbError::new(ErrorKind::Unsupported)),
         };
         let iso_sql = format!("SET TRANSACTION ISOLATION LEVEL {level}");
         {

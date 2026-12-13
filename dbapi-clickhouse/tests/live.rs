@@ -146,13 +146,12 @@ async fn connect(port: u16, password: &str, request_timeout: Duration) -> ClickH
 }
 
 async fn raw_client(address: SocketAddr, password: &str) -> Client {
-    let options = ClientOptions {
-        username: "default".to_owned(),
-        password: password.to_owned(),
-        default_database: "default".to_owned(),
-        tcp_nodelay: true,
-        settings: klickhouse::IndexMap::default(),
-    };
+    let options = ClientOptions::default()
+        .with_username("default".to_owned())
+        .with_password(password.to_owned())
+        .with_default_database("default".to_owned())
+        .with_tcp_nodelay(true)
+        .with_settings(klickhouse::IndexMap::default());
     Client::connect(address, options)
         .await
         .expect("raw fixture connection")
@@ -1020,13 +1019,12 @@ async fn synchronous_insert_overrides_server_defaults(port: u16, target: SocketA
         .unwrap();
     let default_client = Client::connect(
         target,
-        ClientOptions {
-            username: "neotales_async_test".into(),
-            password: password.clone(),
-            default_database: "default".into(),
-            tcp_nodelay: true,
-            settings: klickhouse::IndexMap::default(),
-        },
+        ClientOptions::default()
+            .with_username("neotales_async_test".into())
+            .with_password(password.clone())
+            .with_default_database("default".into())
+            .with_tcp_nodelay(true)
+            .with_settings(klickhouse::IndexMap::default()),
     )
     .await
     .unwrap();

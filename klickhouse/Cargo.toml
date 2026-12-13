@@ -14,7 +14,7 @@ edition = "2024"
 rust-version = "1.100"
 name = "neotales-klickhouse"
 version = "0.0.0-alpha.5"
-authors = ["Protryon <max.bruce12@gmail.com>"]
+authors.workspace = true
 build = "build.rs"
 autolib = false
 autobins = false
@@ -31,6 +31,8 @@ keywords = [
 ]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neotales/rs-db"
+
+categories = ["database", "asynchronous"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -67,6 +69,10 @@ tls = [
 [lib]
 name = "klickhouse"
 path = "src/lib.rs"
+
+[[test]]
+name = "api_freeze"
+path = "tests/api_freeze.rs"
 
 [dependencies.async-trait]
 version = "0.1"

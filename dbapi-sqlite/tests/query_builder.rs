@@ -265,13 +265,11 @@ async fn ergonomic_prelude_runners_transactions_decode_and_policy_forwarding() {
 
     let events = Arc::new(AtomicUsize::new(0));
     let events_hook = Arc::clone(&events);
-    let pool_policy = PoolPolicy {
-        telemetry_enabled: true,
-        observer: Some(Arc::new(move |_| {
+    let pool_policy = (PoolPolicy::default())
+        .with_telemetry_enabled(true)
+        .with_observer(Some(Arc::new(move |_| {
             events_hook.fetch_add(1, Ordering::Relaxed);
-        })),
-        ..Default::default()
-    };
+        })));
     let policy = PolicyPool::new(raw_pool, pool_policy);
     assert_eq!(policy.dialect(), Some(Dialect::Sqlite));
 

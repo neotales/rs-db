@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+keywords = ["database", "sql", "libsql", "asynchronous"]
+
+categories = ["database", "asynchronous"]
+
 [features]
 cloud-vetting = []
 

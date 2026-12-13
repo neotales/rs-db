@@ -3,6 +3,7 @@ use crate::{DbError, Session, Transaction, TxOptions};
 use std::fmt;
 
 /// A failure at a distinct transaction stage. Work and cleanup causes are retained together.
+#[non_exhaustive]
 pub enum TransactionError<E> {
     /// Pool acquisition failed.
     Acquire(DbError),

@@ -435,14 +435,12 @@ async fn sqlite_policy_pool_preserves_immediate_transactions_and_sanitized_event
     let provider = provider(&directory.path().join("sqlite-policy.sqlite")).await;
     let events = Arc::new(Mutex::new(Vec::<DbEvent>::new()));
     let observed = Arc::clone(&events);
-    let policy = PoolPolicy {
-        telemetry_enabled: true,
-        retry: RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), false).unwrap(),
-        observer: Some(Arc::new(move |event| {
+    let policy = (PoolPolicy::default())
+        .with_telemetry_enabled(true)
+        .with_retry(RetryPolicy::new(3, Delay::Fixed(Duration::ZERO), false).unwrap())
+        .with_observer(Some(Arc::new(move |event| {
             observed.lock().unwrap().push(event.clone());
-        })),
-        ..PoolPolicy::default()
-    };
+        })));
     let pool = Arc::new(SqlitePolicyPool::new(provider.clone(), policy));
 
     let mut session = pool.acquire_sqlite_async().await.unwrap();
@@ -526,12 +524,9 @@ async fn sqlite_policy_defaults_leave_telemetry_and_capture_off() {
     let observed = Arc::clone(&events);
     let pool = SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            observer: Some(Arc::new(move |event| {
-                observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+        PoolPolicy::default().with_observer(Some(Arc::new(move |event| {
+            observed.lock().unwrap().push(event.clone());
+        }))),
     );
     let rows = pool
         .fetch_all_async("SELECT 1 AS value", QueryOptions::new())
@@ -580,14 +575,12 @@ async fn assert_sql_capture(provider: SqlitePoolProvider) {
     let observed = Arc::clone(&captured_events);
     let capture_pool = SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: true,
-            observer: Some(Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(true)
+            .with_observer(Some(Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
     let mut session = capture_pool.acquire_sqlite_async().await.unwrap();
     let _ = session

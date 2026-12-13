@@ -37,6 +37,7 @@ pub struct LibsqlBackend {
 
 /// Sanitized backend failure; never includes SQL or database values.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The ledger table name is invalid.
     #[error("invalid backend configuration")]

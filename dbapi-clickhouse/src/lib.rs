@@ -181,12 +181,11 @@ impl Pool for ClickHousePoolProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: false,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: false,
-        }
+        Capabilities::default()
+            .with_transactions(false)
+            .with_isolation_level(false)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(false)
     }
 
     fn defaults(&self) -> PoolDefaults {
@@ -563,21 +562,19 @@ mod tests {
     #[test]
     fn a_zero_timeout_is_invalid_before_dispatch() {
         assert_eq!(
-            budget(ExecuteOptions {
-                timeout_ms: Some(0)
-            })
-            .unwrap_err()
-            .kind(),
+            budget(ExecuteOptions::default().with_timeout_ms(Some(0)))
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidArgument
         );
         assert_eq!(
-            budget(ExecuteOptions {
-                timeout_ms: Some(5)
-            })
-            .unwrap(),
+            budget(ExecuteOptions::default().with_timeout_ms(Some(5))).unwrap(),
             Some(Duration::from_millis(5))
         );
-        assert_eq!(budget(ExecuteOptions { timeout_ms: None }).unwrap(), None);
+        assert_eq!(
+            budget(ExecuteOptions::default().with_timeout_ms(None)).unwrap(),
+            None
+        );
     }
 
     #[test]

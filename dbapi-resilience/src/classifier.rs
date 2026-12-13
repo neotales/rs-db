@@ -3,9 +3,18 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use neotales_dbapi::{DbError, DriverCode, ErrorKind, SqlState};
 
 /// Outcome of classifying a database error under a [`RetryContext`].
+///
+/// Use [`Self::retryable`] or [`Self::permanent`] rather than constructing payloads.
+///
+/// ```compile_fail,E0639
+/// use neotales_dbapi_resilience::FailureDisposition;
+/// let _ = FailureDisposition::Retryable { trips_breaker: false };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum FailureDisposition {
     /// Safe to retry according to the configured [`crate::RetryPolicy`].
+    #[non_exhaustive]
     Retryable {
         /// Whether consecutive failures count toward opening a [`crate::DbCircuitBreaker`].
         ///
@@ -14,6 +23,7 @@ pub enum FailureDisposition {
         trips_breaker: bool,
     },
     /// Must fail immediately without retrying.
+    #[non_exhaustive]
     Permanent {
         /// Whether this permanent failure still counts toward opening a [`crate::DbCircuitBreaker`].
         ///
@@ -23,6 +33,18 @@ pub enum FailureDisposition {
 }
 
 impl FailureDisposition {
+    /// Creates a retryable classification with an explicit breaker disposition.
+    #[must_use]
+    pub const fn retryable(trips_breaker: bool) -> Self {
+        Self::Retryable { trips_breaker }
+    }
+
+    /// Creates a permanent classification that never grants another attempt.
+    #[must_use]
+    pub const fn permanent(trips_breaker: bool) -> Self {
+        Self::Permanent { trips_breaker }
+    }
+
     /// Returns `true` when the failure is eligible for another attempt.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
@@ -48,6 +70,7 @@ impl FailureDisposition {
 
 /// Operation stage in which a [`DbError`] occurred, governing replay safety.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RetryContext {
     /// Opening or checking out a pooled connection before SQL dispatch.
     Acquire,
@@ -426,6 +449,7 @@ impl DriverRuleSet {
                         return Some(*decision);
                     }
                 }
+                _ => return Some(RuleDecision::permanent(false)),
             }
         }
         if let Some(sqlstate) = error.sqlstate() {
@@ -458,8 +482,24 @@ impl DriverRuleSet {
             ErrorKind::WriteOutcomeUnknown | ErrorKind::CommitOutcomeUnknown => {
                 RuleDecision::permanent(true)
             }
+            _ => RuleDecision::permanent(false),
+        }
+    }
+}
+
+impl ErrorClassifier for DriverRuleSet {
+    fn classify(&self, error: DbError, context: RetryContext) -> FailureDisposition {
+        // A driver code or custom classifier must not turn a future error category
+        // (whose replay semantics we do not understand) into permission to retry.
+        match error.kind() {
             ErrorKind::InvalidArgument
             | ErrorKind::Constraint
+            | ErrorKind::Busy
+            | ErrorKind::Unavailable
+            | ErrorKind::Connection
+            | ErrorKind::Timeout
+            | ErrorKind::WriteOutcomeUnknown
+            | ErrorKind::CommitOutcomeUnknown
             | ErrorKind::Cancelled
             | ErrorKind::Unsupported
             | ErrorKind::Authentication
@@ -472,13 +512,9 @@ impl DriverRuleSet {
             | ErrorKind::Ambiguous
             | ErrorKind::Null
             | ErrorKind::Overflow
-            | ErrorKind::WrongType => RuleDecision::permanent(false),
+            | ErrorKind::WrongType => {}
+            _ => return FailureDisposition::permanent(false),
         }
-    }
-}
-
-impl ErrorClassifier for DriverRuleSet {
-    fn classify(&self, error: DbError, context: RetryContext) -> FailureDisposition {
         // Explicit safety invariant: unknown write/commit outcomes must never be replayed
         // automatically by a declarative rule set.
         if error.is_outcome_unknown() {

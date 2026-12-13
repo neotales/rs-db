@@ -587,6 +587,7 @@ impl IntoOrderBy for Expr {
 
 /// Join type in a `SELECT` query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum JoinKind {
     /// `INNER JOIN`.
     Inner,
@@ -624,6 +625,7 @@ pub struct Cte {
 
 /// Row locking clause for `SELECT`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum LockMode {
     /// `FOR UPDATE`.
     ForUpdate,
@@ -637,6 +639,7 @@ pub enum LockMode {
 
 /// Set operation combining two `SELECT` statements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SetOp {
     /// `UNION`.
     Union,
@@ -650,6 +653,7 @@ pub enum SetOp {
 
 /// Upsert action on conflict.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ConflictAction {
     /// Ignore conflicting rows.
     DoNothing,
@@ -675,6 +679,7 @@ pub struct OnConflict {
 
 /// Binary SQL operators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BinOp {
     /// Null-safe equality.
     IsNotDistinctFrom,
@@ -722,6 +727,7 @@ pub enum BinOp {
 
 /// Unary SQL operators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum UnaryOp {
     /// `NOT`.
     Not,
@@ -735,6 +741,7 @@ pub enum UnaryOp {
 
 /// One projected item in a `SELECT` or `RETURNING` clause.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SelectItem {
     /// Expression with an optional `AS alias`.
     Expr {
@@ -1244,6 +1251,7 @@ impl_into_expr_list_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5);
 
 /// Portable, closed set of cast destinations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CastType {
     /// Text representation.
     Text,
@@ -1253,6 +1261,7 @@ pub enum CastType {
 
 /// Typed SQL expression node.
 #[derive(Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Expr {
     /// Cast to a portable destination type.
     Cast {

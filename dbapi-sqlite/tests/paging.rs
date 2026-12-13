@@ -230,14 +230,12 @@ async fn paging_adds_no_telemetry_event_beyond_the_single_fetch() {
     let observed = Arc::clone(&events);
     let db = SqlitePolicyPool::new(
         provider,
-        PoolPolicy {
-            telemetry_enabled: true,
-            sql_capture_enabled: false,
-            observer: Some(Arc::new(move |event| {
+        (PoolPolicy::default())
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(false)
+            .with_observer(Some(Arc::new(move |event| {
                 observed.lock().unwrap().push(event.clone());
-            })),
-            ..PoolPolicy::default()
-        },
+            }))),
     );
 
     let mut session = db.acquire_async().await.unwrap();

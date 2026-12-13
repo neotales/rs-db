@@ -84,6 +84,7 @@ pub enum SoftDeleteScope {
 }
 
 /// Model failure. Formatting never includes submitted values or model metadata.
+#[non_exhaustive]
 pub enum ModelError {
     /// Database or validation failure.
     Db(DbError),

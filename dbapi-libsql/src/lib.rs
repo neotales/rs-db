@@ -458,12 +458,11 @@ impl Pool for LibsqlPoolProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(false)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(true)
     }
 
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
@@ -1020,6 +1019,7 @@ fn to_params(parameters: &[Parameter]) -> Result<Vec<LibsqlValue>, DbError> {
             Value::TimestampTz(micros) => wire::format_unix_timestamptz(*micros)
                 .map(LibsqlValue::Text)
                 .ok_or_else(invalid),
+            _ => Err(DbError::new(ErrorKind::Unsupported)),
         })
         .collect()
 }
@@ -1649,42 +1649,38 @@ mod tests {
     fn transaction_options_are_rejected_before_dispatch() {
         assert!(check_tx_options(TxOptions::default()).is_ok());
         assert!(
-            check_tx_options(TxOptions {
-                isolation: Some(IsolationLevel::Serializable),
-                read_only: None,
-            })
+            check_tx_options(
+                TxOptions::default()
+                    .with_isolation(Some(IsolationLevel::Serializable))
+                    .with_read_only(None)
+            )
             .is_err()
         );
         assert!(
-            check_tx_options(TxOptions {
-                isolation: None,
-                read_only: Some(true),
-            })
+            check_tx_options(
+                TxOptions::default()
+                    .with_isolation(None)
+                    .with_read_only(Some(true))
+            )
             .is_err()
         );
         assert!(
-            check_tx_options(TxOptions {
-                isolation: None,
-                read_only: Some(false),
-            })
+            check_tx_options(
+                TxOptions::default()
+                    .with_isolation(None)
+                    .with_read_only(Some(false))
+            )
             .is_ok()
         );
     }
 
     #[test]
     fn zero_timeout_is_rejected() {
+        assert!(budget(ExecuteOptions::default().with_timeout_ms(Some(0))).is_err());
         assert!(
-            budget(ExecuteOptions {
-                timeout_ms: Some(0),
-            })
-            .is_err()
-        );
-        assert!(
-            budget(ExecuteOptions {
-                timeout_ms: Some(1),
-            })
-            .unwrap()
-            .is_some()
+            budget(ExecuteOptions::default().with_timeout_ms(Some(1)))
+                .unwrap()
+                .is_some()
         );
     }
 

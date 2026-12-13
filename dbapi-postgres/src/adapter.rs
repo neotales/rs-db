@@ -46,10 +46,7 @@ pub struct PoolOptions {
 
 impl PoolOptions {
     fn defaults(self) -> PoolDefaults {
-        PoolDefaults {
-            timeout: Some(self.profile.ceiling()),
-            ..PoolDefaults::default()
-        }
+        PoolDefaults::default().with_timeout(Some(self.profile.ceiling()))
     }
 
     /// Sets a positive socket-owner capacity, caller-selected statement/cancel
@@ -302,12 +299,11 @@ impl PostgresPool {
 
 impl Pool for PostgresPool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: true,
-            read_only_transactions: true,
-            trusted_scripts: true,
-        }
+        Capabilities::default()
+            .with_transactions(true)
+            .with_isolation_level(true)
+            .with_read_only_transactions(true)
+            .with_trusted_scripts(true)
     }
 
     fn dialect(&self) -> Option<Dialect> {

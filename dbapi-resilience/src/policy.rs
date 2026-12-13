@@ -13,8 +13,10 @@ use crate::{
 
 /// Sanitized resilience lifecycle event emitted to optional observers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ResilienceEvent {
     /// One attempt failed; `will_retry` reflects the classifier decision and retry budget.
+    #[non_exhaustive]
     AttemptFailed {
         /// Operation stage where the failure occurred.
         context: RetryContext,
@@ -34,20 +36,61 @@ pub enum ResilienceEvent {
     /// The circuit breaker closed after a successful half-open probe.
     BreakerClosed,
     /// Call rejected without dispatch because the circuit breaker was open or probing.
+    #[non_exhaustive]
     BreakerRejected {
         /// Sanitized driver identifier of the pool, if known.
         driver: Option<&'static str>,
     },
     /// Call rejected without dispatch because the concurrency bulkhead was full.
+    #[non_exhaustive]
     BulkheadRejected {
         /// Sanitized driver identifier of the pool, if known.
         driver: Option<&'static str>,
     },
     /// Call rejected without dispatch because the rate limiter had no available tokens.
+    #[non_exhaustive]
     RateLimited {
         /// Sanitized driver identifier of the pool, if known.
         driver: Option<&'static str>,
     },
+}
+
+impl ResilienceEvent {
+    /// Creates a sanitized failed-attempt event without SQL or driver messages.
+    #[must_use]
+    pub const fn attempt_failed(
+        context: RetryContext,
+        kind: ErrorKind,
+        driver: Option<&'static str>,
+        code: Option<DriverCode>,
+        will_retry: bool,
+    ) -> Self {
+        Self::AttemptFailed {
+            context,
+            kind,
+            driver,
+            code,
+            will_retry,
+        }
+    }
+
+    /// Creates a circuit-breaker rejection event.
+    #[must_use]
+    pub const fn breaker_rejected(driver: Option<&'static str>) -> Self {
+        Self::BreakerRejected { driver }
+    }
+
+    /// Creates a concurrency-limit rejection event.
+    #[must_use]
+    pub const fn bulkhead_rejected(driver: Option<&'static str>) -> Self {
+        Self::BulkheadRejected { driver }
+    }
+
+    /// Creates a rate-limit rejection event.
+    #[must_use]
+    pub const fn rate_limited(driver: Option<&'static str>) -> Self {
+        Self::RateLimited { driver }
+    }
 }
 
 /// Complete resilience configuration for [`crate::ResilientPool`] and [`crate::ResilientPoolExt`].
@@ -274,14 +317,14 @@ impl DbResiliencePolicy {
     #[cfg(feature = "tokio")]
     #[must_use]
     pub fn to_dbapi_pool_policy(&self) -> PoolPolicy {
-        PoolPolicy {
-            retry: DbapiRetryPolicy::Enabled {
+        (PoolPolicy::default())
+            .with_retry(DbapiRetryPolicy::Enabled {
                 policy: self.retry,
                 retry_timeouts: false,
-            },
-            retry_runtime: Some(self.runtime.to_dbapi_retry_runtime(self.total_timeout)),
-            ..PoolPolicy::default()
-        }
+            })
+            .with_retry_runtime(Some(
+                self.runtime.to_dbapi_retry_runtime(self.total_timeout),
+            ))
     }
 
     pub(crate) fn emit(&self, event: ResilienceEvent) {

@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+keywords = ["database", "sql", "clickhouse", "migration"]
+
+categories = ["database", "asynchronous"]
+
 [features]
 experimental-native-migrations = []
 

@@ -318,13 +318,7 @@ async fn model_entry_inherits_policy_limits_for_reads_probes_and_returning() {
         .await
         .unwrap();
     let cap = RowLimit::new(1, 64).unwrap().with_max_columns(1).unwrap();
-    let pool = PolicyPool::new(
-        raw,
-        PoolPolicy {
-            default_limit: cap,
-            ..Default::default()
-        },
-    );
+    let pool = PolicyPool::new(raw, PoolPolicy::default().with_default_limit(cap));
     let mut executor = &pool;
     assert_eq!(Executor::fetch_defaults(&executor), cap);
     assert!(pool.model::<DefaultsOnly>().all().await.is_err());

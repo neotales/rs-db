@@ -30,6 +30,7 @@ impl fmt::Debug for AdvisoryLock {
 
 /// Work failure with independent cleanup outcomes, or release failure after success.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LockError {
     /// The primary operation failed. Cleanup never replaces that failure.
     Failed {
