@@ -68,3 +68,20 @@ fn typed_drops_and_mssql_view_batch_isolation_reach_migrations() {
         "drop view [old]\nGO\ncreate or alter view [v] as select 1\nGO\ndrop view [other]"
     );
 }
+
+#[test]
+fn d1_compiled_migration_renders_trusted_script_offline() {
+    let migration = Migration::from_schema_plan(
+        1,
+        "d1_trusted",
+        SchemaDialect::D1,
+        &SchemaPlan::new().with(DialectSql::new().d1(DialectBranch::script(
+            "create trigger t after insert on x begin select 1; end",
+        ))),
+    )
+    .unwrap();
+    assert_eq!(
+        migration.up(),
+        "create trigger t after insert on x begin select 1; end\n;"
+    );
+}

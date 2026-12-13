@@ -27,7 +27,7 @@ list_file=$(mktemp "$scratch_root/migration-live.XXXXXX")
 trap 'rm -f -- "$list_file"' EXIT
 for target in live schema_migrations; do
   case "$target" in
-    live) required='sqld_migration_contract lost_commit_response_requires_head_reconciliation cancelled_commit_requires_full_history_reconciliation existing_ledger_triggers_are_not_an_ownership_check' ;;
+    live) required='sqld_migration_contract lost_commit_response_requires_head_reconciliation cancelled_commit_requires_full_history_reconciliation existing_ledger_triggers_are_not_an_ownership_check compiled_driver_trigger_ledger_and_rollback' ;;
     schema_migrations) required='live_libsql_blueprint_migrations_up_down_and_flatten' ;;
   esac
   cargo test --locked -p neotales-migration-libsql --test "$target" -- --ignored --list >"$list_file"

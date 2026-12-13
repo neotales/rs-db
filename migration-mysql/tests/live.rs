@@ -11,6 +11,7 @@ use std::{
 
 use neotales_dbapi::{DbType, Parameter, Pool, QueryOptions, RowLimit, Value};
 use neotales_dbapi_mysql::{MySqlConfig, MySqlPoolProvider};
+use neotales_migration::schema::*;
 use neotales_migration::{FlattenManifest, Migration, Migrations};
 use neotales_migration_mysql::{DirtyDirection, DirtyState, Error, MySqlBackend, ReconcileOutcome};
 use testcontainers::{
@@ -134,6 +135,146 @@ async fn run_sql(provider: &MySqlPoolProvider, sql: &str) {
         .execute_trusted_script_async(sql, QueryOptions::new())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run tests/live.sh"]
+async fn b08_compiled_migrations() {
+    let password = disposable_password();
+    let container = start_mysql(&password, &[]).await;
+    assert_no_published_ports(&container);
+    let ip = container.get_bridge_ip_address().await.unwrap();
+    let port = loopback_proxy(SocketAddr::new(ip, 3306)).await;
+    let provider = connect(port, &password).await;
+    compiled_routines_and_dirty_recovery(&provider).await;
+    compiled_policy_refusal_precedes_dirty_marker(&provider).await;
+}
+
+async fn compiled_routines_and_dirty_recovery(provider: &MySqlPoolProvider) {
+    let dialect = SchemaDialect::MySql;
+    let definition = SchemaMigration::for_dialect(1, "compiled-routines", |driver, b| {
+        assert!(driver.is_mysql());
+        Ok(b.create("b08_orders", |t| { t.integer("id"); })
+            .create("b08_log", |t| { t.integer("id"); })
+            .dialect_sql(DialectSql::new().mysql(
+                "CREATE TRIGGER b08_trigger AFTER INSERT ON b08_orders FOR EACH ROW \
+                 BEGIN INSERT INTO b08_log VALUES (NEW.id); INSERT INTO b08_log VALUES (NEW.id + 1); END"
+            ))
+            .dialect_sql(DialectSql::new().mysql(
+                "CREATE FUNCTION b08_function() RETURNS INTEGER DETERMINISTIC RETURN 42"
+            )))
+    }).with_down_for_dialect(|driver, b| {
+        assert!(driver.is_mysql());
+        Ok(b.op(drop_trigger("b08_trigger")).op(drop_function("b08_function"))
+            .drop("b08_log").drop("b08_orders"))
+    });
+    let migrations = Migrations::new(vec![definition.compile(dialect).unwrap()]).unwrap();
+    let backend = backend_for("ledger_b08_compiled");
+    let state = backend
+        .up(provider, "app", &migrations, "fp-b08", &[])
+        .await
+        .unwrap();
+    assert_eq!(state.applied_count(), 1);
+    assert!(state.dirty().is_none());
+    run_sql(provider, "INSERT INTO b08_orders VALUES (10)").await;
+    assert_eq!(
+        scalar(
+            provider,
+            "SELECT COUNT(*) AS value FROM b08_log WHERE id IN (10, 11)"
+        )
+        .await,
+        2
+    );
+    assert_eq!(scalar(provider, "SELECT b08_function() AS value").await, 42);
+    let state = backend
+        .down(provider, "app", &migrations, "fp-b08", 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(state.applied_count(), 0);
+    assert!(state.dirty().is_none());
+    assert_eq!(scalar(provider, "SELECT COUNT(*) AS value FROM information_schema.tables WHERE table_schema='neotales_test' AND table_name IN ('b08_orders','b08_log')").await, 0);
+    assert_eq!(scalar(provider, "SELECT COUNT(*) AS value FROM information_schema.routines WHERE routine_schema='neotales_test' AND routine_name='b08_function'").await, 0);
+    assert_eq!(scalar(provider, "SELECT COUNT(*) AS value FROM information_schema.triggers WHERE trigger_schema='neotales_test' AND trigger_name='b08_trigger'").await, 0);
+
+    // Both operations are one compiled migration: the server fails after the DDL commits.
+    let failed = SchemaMigration::for_dialect(1, "compiled-failure", |driver, b| {
+        assert!(driver.is_mysql());
+        Ok(b.create("b08_partial", |t| {
+            t.integer("id");
+        })
+        .dialect_sql(DialectSql::new().mysql("INSERT INTO b08_missing VALUES (1)")))
+    })
+    .with_down_for_dialect(|_, b| Ok(b.drop("b08_partial")))
+    .compile(dialect)
+    .unwrap();
+    let failed = Migrations::new(vec![failed]).unwrap();
+    let backend = backend_for("ledger_b08_failure");
+    assert!(matches!(
+        backend
+            .up(provider, "app", &failed, "fp-b08-fail", &[])
+            .await
+            .unwrap_err(),
+        Error::Failed(..)
+    ));
+    let state = backend.state(provider, "app").await.unwrap().unwrap();
+    assert_eq!(state.applied_count(), 0);
+    assert_eq!(
+        state.dirty().map(DirtyState::direction),
+        Some(DirtyDirection::Up)
+    );
+    assert_eq!(state.dirty().map(DirtyState::version), Some(1));
+    assert_eq!(scalar(provider, "SELECT COUNT(*) AS value FROM information_schema.tables WHERE table_schema='neotales_test' AND table_name='b08_partial'").await, 1);
+    assert!(matches!(
+        backend
+            .up(provider, "app", &failed, "fp-b08-fail", &[])
+            .await
+            .unwrap_err(),
+        Error::Dirty(_)
+    ));
+    // The operator removes the committed partial effect before declaring it not applied.
+    run_sql(provider, "DROP TABLE b08_partial").await;
+    let state = backend
+        .reconcile(
+            provider,
+            "app",
+            &failed,
+            "fp-b08-fail",
+            ReconcileOutcome::NotApplied,
+        )
+        .await
+        .unwrap();
+    assert!(state.dirty().is_none());
+    assert_eq!(state.applied_count(), 0);
+}
+
+async fn compiled_policy_refusal_precedes_dirty_marker(provider: &MySqlPoolProvider) {
+    let migration = SchemaMigration::for_dialect(1, "policy", |driver, b| {
+        assert!(driver.is_mysql());
+        Ok(b.create("b08_refused", |t| {
+            t.integer("id");
+        })
+        .dialect_sql(DialectSql::new().mysql("USE neotales_test")))
+    })
+    .with_down_for_dialect(|_, b| Ok(b.drop("b08_refused")))
+    .compile(SchemaDialect::MySql)
+    .unwrap();
+    let migrations = Migrations::new(vec![migration]).unwrap();
+    let backend = backend_for("ledger_b08_refused");
+    backend
+        .initialize_module(provider, "app", "fp-b08-refused", &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .up(provider, "app", &migrations, "fp-b08-refused", &[])
+            .await
+            .unwrap_err(),
+        Error::Database(_)
+    ));
+    let state = backend.state(provider, "app").await.unwrap().unwrap();
+    assert_eq!(state.applied_count(), 0);
+    assert!(state.dirty().is_none());
+    assert_eq!(scalar(provider, "SELECT COUNT(*) AS value FROM information_schema.tables WHERE table_schema='neotales_test' AND table_name='b08_refused'").await, 0);
 }
 
 async fn run_params(provider: &MySqlPoolProvider, sql: &str, parameters: &[Parameter]) {

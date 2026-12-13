@@ -224,6 +224,40 @@ macro_rules! gates {
             }
 
             #[test]
+            fn d1_compiled_script_capability_refusal_precedes_checkout() {
+                block_on(async {
+                    let mut pool = Mock::new(Dialect::D1);
+                    pool.trusted = false;
+                    let plan = SchemaBuilder::new()
+                        .dialect_sql(DialectSql::new().d1(
+                            neotales_dbapi::schema::DialectBranch::script(
+                                "create trigger t after insert on x begin select 1; end",
+                            ),
+                        ))
+                        .build();
+                    assert!(
+                        plan.to_script(Dialect::D1)
+                            .unwrap()
+                            .contains("create trigger")
+                    );
+                    assert_eq!(
+                        execute_pool!($local, plan, pool).await.unwrap_err().kind(),
+                        ErrorKind::Unsupported
+                    );
+                    assert_eq!(
+                        pool.schema().apply(&plan).await.unwrap_err().kind(),
+                        ErrorKind::Unsupported
+                    );
+                    let state = pool.state.lock().unwrap();
+                    assert_eq!(
+                        (state.acquire, state.execute, state.fetch, state.begin),
+                        (0, 0, 0, 0)
+                    );
+                    assert!(state.preflight.is_empty());
+                });
+            }
+
+            #[test]
             fn mssql_portable_ddl_checks_capability_before_checkout() {
                 block_on(async {
                     let mut pool = Mock::new(Dialect::Mssql);

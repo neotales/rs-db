@@ -3,6 +3,8 @@ use neotales_dbapi::{
     DbType, Parameter, Pool, QueryOptions, Row, RowLimit, Transaction, TxOptions, Value,
 };
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile};
+use neotales_migration::schema::*;
+use neotales_migration::{Migration, Migrations};
 use neotales_migration_postgres::{Error, HistoryReason, PostgresBackend};
 use std::{
     sync::Arc,
@@ -72,6 +74,121 @@ async fn query(pool: &PostgresPool, sql: &str) -> Vec<Row> {
 async fn finish(pool: &PostgresPool) {
     pool.wait_for_cleanup().await.unwrap();
     pool.close();
+}
+
+#[tokio::test]
+#[ignore = "requires tests/live.sh disposable PostgreSQL 17"]
+// Keep replacement, restoration and rollback assertions on the same catalog state.
+#[allow(clippy::too_many_lines)]
+async fn compiled_driver_trigger_replacement_and_rollback() {
+    let pool = pool();
+    let namespace = schema("driver");
+    let backend = backend(&namespace);
+    script(&pool, &format!("CREATE SCHEMA \"{namespace}\"")).await;
+    let function = |value: i32| {
+        format!(
+            "CREATE OR REPLACE FUNCTION \"{namespace}\".audit_fn() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN INSERT INTO \"{namespace}\".audit_log VALUES (NEW.id, {value}); RETURN NEW; END; $body$"
+        )
+    };
+    let initial = Migration::from_schema_for_dialect_with_down(
+        1, "trigger", SchemaDialect::Postgres,
+        |driver, b| {
+            assert!(driver.is_postgres());
+            Ok(b.dialect_sql(DialectSql::new().postgres(DialectBranch::statements([
+                format!("CREATE TABLE \"{namespace}\".orders (id integer)"),
+                format!("CREATE TABLE \"{namespace}\".audit_log (id integer, marker integer)"),
+                function(1),
+                format!("CREATE TRIGGER audit AFTER INSERT ON \"{namespace}\".orders FOR EACH ROW EXECUTE FUNCTION \"{namespace}\".audit_fn()"),
+            ]))))
+        },
+        |_, b| Ok(b
+            .op(drop_trigger("audit").on(format!("{namespace}.orders")))
+            .op(drop_function(format!("{namespace}.audit_fn")).no_args())
+            .drop(format!("{namespace}.audit_log"))
+            .drop(format!("{namespace}.orders"))),
+    ).unwrap();
+    let replacement = Migration::from_schema_for_dialect_with_down(
+        2,
+        "replace",
+        SchemaDialect::Postgres,
+        |_, b| Ok(b.dialect_sql(DialectSql::new().postgres(function(2)))),
+        |_, b| Ok(b.dialect_sql(DialectSql::new().postgres(function(1)))),
+    )
+    .unwrap();
+    let migrations = Migrations::new(vec![initial.clone(), replacement.clone()]).unwrap();
+    let objects = [(&*namespace, "orders"), (&*namespace, "audit_log")];
+    let state = backend
+        .up(pool.as_ref(), "app", &migrations, "fp", &objects)
+        .await
+        .unwrap();
+    assert_eq!(state.applied_count(), 2);
+    assert_eq!(state.head(), Some((2, replacement.checksum())));
+    script(
+        &pool,
+        &format!("INSERT INTO \"{namespace}\".orders VALUES (1)"),
+    )
+    .await;
+    assert_eq!(
+        query(
+            &pool,
+            &format!("SELECT marker::bigint AS n FROM \"{namespace}\".audit_log WHERE id=1")
+        )
+        .await[0]
+            .get::<i64>("n")
+            .unwrap(),
+        2
+    );
+    let state = backend
+        .down(pool.as_ref(), "app", &migrations, "fp", 1, &objects)
+        .await
+        .unwrap();
+    assert_eq!(state.head(), Some((1, initial.checksum())));
+    script(
+        &pool,
+        &format!("INSERT INTO \"{namespace}\".orders VALUES (2)"),
+    )
+    .await;
+    assert_eq!(
+        query(
+            &pool,
+            &format!("SELECT marker::bigint AS n FROM \"{namespace}\".audit_log WHERE id=2")
+        )
+        .await[0]
+            .get::<i64>("n")
+            .unwrap(),
+        1
+    );
+    backend
+        .down(pool.as_ref(), "app", &migrations, "fp", 1, &objects)
+        .await
+        .unwrap();
+    assert_eq!(query(&pool, &format!("SELECT count(*) AS n FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='{namespace}' AND p.proname='audit_fn'")).await[0].get::<i64>("n").unwrap(), 0);
+
+    // A later compiled unit fails after the function and trigger were dispatched.
+    let bad =
+        Migration::from_schema_for_dialect(3, "late_failure", SchemaDialect::Postgres, |_, b| {
+            Ok(b.dialect_sql(
+                DialectSql::new().postgres("INSERT INTO missing_driver_table VALUES (1)"),
+            ))
+        })
+        .unwrap();
+    let failing = Migrations::new(vec![initial, replacement, bad]).unwrap();
+    assert!(
+        backend
+            .up(pool.as_ref(), "app", &failing, "fp", &objects)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        backend
+            .initialize_module(pool.as_ref(), "app", "fp", &objects)
+            .await
+            .unwrap()
+            .applied_count(),
+        0
+    );
+    assert_eq!(query(&pool, &format!("SELECT count(*) AS n FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='{namespace}' AND c.relname IN ('orders','audit_log')")).await[0].get::<i64>("n").unwrap(), 0);
+    finish(&pool).await;
 }
 
 async fn try_lock(transaction: &mut (dyn Transaction<'_> + '_), key: i64) -> bool {
@@ -597,8 +714,9 @@ async fn cancellation_after_lock_acquisition_eventually_releases_lock_and_rolls_
         .unwrap();
     let mut blocker = pool.acquire_async().await.unwrap();
     let mut transaction = blocker.begin_async(TxOptions::default()).await.unwrap();
+    // This is fixture synchronization, not trusted migration DDL.
     transaction
-        .execute_trusted_script_async(
+        .execute_async(
             &format!("LOCK TABLE \"{schema}\".history IN ACCESS EXCLUSIVE MODE"),
             QueryOptions::new(),
         )

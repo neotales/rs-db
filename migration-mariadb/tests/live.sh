@@ -14,4 +14,10 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-cargo test -p neotales-migration-mariadb --all-targets -- --ignored
+tests=$(cargo test -p neotales-migration-mariadb --test live -- --list)
+grep -Fxq 'b08_compiled_migrations: test' <<<"$tests"
+grep -Fxq 'migration_mariadb_contract: test' <<<"$tests"
+list_file=$(mktemp "${TMPDIR:-/tmp}/mariadb-live.XXXXXX")
+trap 'rm -f -- "$list_file"' EXIT
+cargo test -p neotales-migration-mariadb --all-targets -- --ignored --test-threads=1 2>&1 | tee "$list_file"
+grep -Fxq 'test b08_compiled_migrations ... ok' "$list_file"

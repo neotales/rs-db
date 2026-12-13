@@ -9,9 +9,12 @@ use std::{
 };
 
 use futures_util::TryStreamExt as _;
+use neotales_dbapi::query::prelude::col;
+use neotales_dbapi::schema::ViewBody;
 use neotales_dbapi::{ErrorKind, Pool, QueryOptions, Row, RowLimit};
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
-use neotales_migration::{Migration, Migrations};
+use neotales_migration::schema::{DialectBranch, DialectSql};
+use neotales_migration::{Migration, Migrations, SchemaDialect, SchemaMigration, SchemaMigrations};
 use neotales_migration_mssql::{Error, HistoryReason, SqlServerBackend};
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
@@ -191,8 +194,194 @@ async fn mssql_migration_contract() {
     modified_ledger_default_is_rejected(&provider).await;
     barrier_and_unregistered_down_are_preflighted(&provider).await;
     unowned_partial_and_binding_mismatch(&provider).await;
-
     provider.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run tests/live.sh"]
+async fn compiled_driver_batches_and_ledger() {
+    let password = disposable_password();
+    let container = start_mssql(&password).await;
+    assert_no_published_ports(&container);
+    let ip: IpAddr = container.get_bridge_ip_address().await.unwrap();
+    let port = loopback_proxy(SocketAddr::new(ip, 1433)).await;
+    let provider = connect(port, &password).await;
+    Box::pin(set_nocount_login_default(port, &password)).await;
+    provider.close().await;
+    let provider = connect(port, &password).await;
+    compiled_driver_batches_and_ledger_proof(&provider).await;
+    provider.close().await;
+}
+
+// Compare refusal and rollback against the same application and ledger state.
+#[allow(clippy::too_many_lines)]
+async fn compiled_driver_batches_and_ledger_proof(provider: &MssqlPoolProvider) {
+    let ledger = table("compiled");
+    let source = format!("{ledger}_source");
+    let view = format!("{ledger}_view");
+    let tail = format!("{ledger}_tail");
+    let procedure = format!("{ledger}_proc");
+    let check = format!("{ledger}_check");
+    let sequence = format!("{ledger}_seq");
+    let backend = backend(&ledger);
+    let definition = {
+        let (source, view, tail, procedure, check) =
+            (source.clone(), view.clone(), tail.clone(), procedure.clone(), check.clone());
+        SchemaMigration::for_dialect(1, "compiled_batches", move |driver, b| {
+            let sql = driver.select(driver.switch().mssql(format!(
+                "CREATE PROCEDURE dbo.{procedure} AS BEGIN SELECT N'first' AS value; SELECT N'GO' AS value; END"
+            )))?;
+            Ok(b.create(&source, |t| {
+                t.integer("id");
+                t.check(&check, col("id").gt(0));
+            })
+            .create_view(&view, ViewBody::trusted_sql(format!("SELECT id FROM dbo.{source}")))
+            .create(&tail, |t| { t.integer("id"); })
+            .dialect_sql(DialectSql::new().mssql(sql))
+            .dialect_sql(DialectSql::new().mssql(format!(
+                "INSERT INTO dbo.{source} VALUES (1); SELECT N'line one\nGO\nline two' AS value; SELECT 42 AS value"
+            ))))
+        })
+    }.with_down_for_dialect({
+        let (source, view, tail, procedure) =
+            (source.clone(), view.clone(), tail.clone(), procedure.clone());
+        move |_, b| Ok(b.dialect_sql(DialectSql::new().mssql(format!(
+            "DROP PROCEDURE dbo.{procedure}; DROP VIEW dbo.{view}; DROP TABLE dbo.{tail}; DROP TABLE dbo.{source}"
+        ))))
+    });
+    let initial = SchemaMigrations::new()
+        .push(definition.clone())
+        .compile(SchemaDialect::Mssql)
+        .unwrap();
+    let state = backend
+        .up(provider, "compiled", &initial, "fp-v1", &[])
+        .await
+        .unwrap();
+    assert_eq!(state.applied_count(), 1);
+    assert!(exists(provider, &format!("dbo.{view}")).await);
+    assert!(exists(provider, &format!("dbo.{tail}")).await);
+    assert!(exists(provider, &format!("dbo.{procedure}")).await);
+    assert_eq!(
+        query(provider, &format!("SELECT COUNT(*) AS n FROM dbo.{view}")).await[0]
+            .get::<i64>("n")
+            .unwrap(),
+        1
+    );
+
+    script(
+        provider,
+        &format!("CREATE SEQUENCE dbo.{sequence} AS bigint START WITH 1"),
+    )
+    .await;
+    // SQL Server reports START WITH as current_value even before first use.
+    // Consume it so a later nontransactional sequence advance is observable.
+    script(provider, &format!("SELECT NEXT VALUE FOR dbo.{sequence}")).await;
+    let check_definition = || async {
+        query(provider, &format!(
+            "SELECT definition FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.{source}') AND name = N'{check}'"
+        )).await[0].get::<String>("definition").unwrap()
+    };
+    let sequence_value = || async {
+        query(provider, &format!(
+            "SELECT CAST(current_value AS bigint) AS value FROM sys.sequences WHERE name = N'{sequence}'"
+        )).await[0].get::<Option<i64>>("value").unwrap()
+    };
+    let original_check = check_definition().await;
+    let before = sequence_value().await;
+    let failing = {
+        let (source, check, sequence) = (source.clone(), check.clone(), sequence.clone());
+        SchemaMigration::for_dialect(2, "replacement_failure", move |_, b| {
+            Ok(
+                b.table(&source, |t| t.replace_check(&check, col("id").gt(-1)))
+                    .dialect_sql(DialectSql::new().mssql(DialectBranch::script(format!(
+                        "SELECT NEXT VALUE FOR dbo.{sequence}\nGO\nSELECT FROM"
+                    )))),
+            )
+        })
+        .with_down_for_dialect(|_, b| Ok(b.dialect_sql(DialectSql::new().mssql("SELECT 1"))))
+    };
+    let failed = SchemaMigrations::new()
+        .push(definition.clone())
+        .push(failing)
+        .compile(SchemaDialect::Mssql)
+        .unwrap();
+    assert!(matches!(
+        backend
+            .up(provider, "compiled", &failed, "fp-v1", &[])
+            .await,
+        Err(Error::Database(_))
+    ));
+    assert_eq!(
+        backend
+            .initialize_module(provider, "compiled", "fp-v1", &[])
+            .await
+            .unwrap(),
+        state
+    );
+    assert_ne!(
+        sequence_value().await,
+        before,
+        "server reached the final failing batch"
+    );
+    assert_eq!(
+        check_definition().await,
+        original_check,
+        "replacement rolled back"
+    );
+    // The old check still accepts 2 after the failed replacement transaction.
+    script(provider, &format!("INSERT INTO dbo.{source} VALUES (2)")).await;
+    assert_eq!(
+        query(provider, &format!("SELECT COUNT(*) AS n FROM dbo.{source}")).await[0]
+            .get::<i64>("n")
+            .unwrap(),
+        2
+    );
+
+    let refused = SchemaMigration::for_dialect(2, "refused", {
+        let sequence = sequence.clone();
+        move |_, b| {
+            Ok(
+                b.dialect_sql(DialectSql::new().mssql(DialectBranch::script(format!(
+                    "SELECT NEXT VALUE FOR dbo.{sequence}\nGO\nSET NOEXEC ON"
+                )))),
+            )
+        }
+    })
+    .with_down_for_dialect(|_, b| Ok(b.dialect_sql(DialectSql::new().mssql("SELECT 1"))));
+    let refused = SchemaMigrations::new()
+        .push(definition)
+        .push(refused)
+        .compile(SchemaDialect::Mssql)
+        .unwrap();
+    let before_refusal = sequence_value().await;
+    match backend
+        .up(provider, "compiled", &refused, "fp-v1", &[])
+        .await
+    {
+        Err(Error::Database(error)) => assert_eq!(error.kind(), ErrorKind::Unsupported),
+        other => panic!("unsafe script must be refused before execution: {other:?}"),
+    }
+    assert_eq!(
+        sequence_value().await,
+        before_refusal,
+        "provider refused before first batch"
+    );
+    assert_eq!(
+        backend
+            .initialize_module(provider, "compiled", "fp-v1", &[])
+            .await
+            .unwrap(),
+        state
+    );
+    let down = backend
+        .down(provider, "compiled", &initial, "fp-v1", 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(down.applied_count(), 0);
+    for object in [&source, &view, &tail, &procedure] {
+        assert!(!exists(provider, &format!("dbo.{object}")).await);
+    }
+    script(provider, &format!("DROP SEQUENCE dbo.{sequence}")).await;
 }
 
 async fn set_nocount_login_default(port: u16, password: &str) {

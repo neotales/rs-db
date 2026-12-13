@@ -2149,6 +2149,7 @@ version = "0.0.0-alpha.5"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
+ "rusqlite",
  "sha2",
  "tokio",
 ]
@@ -2170,9 +2171,11 @@ dependencies = [
 name = "neotales-migration-libsql"
 version = "0.0.0-alpha.5"
 dependencies = [
+ "base64 0.23.1",
  "neotales-dbapi",
  "neotales-dbapi-libsql",
  "neotales-migration",
+ "ring",
  "thiserror",
  "tokio",
 ]

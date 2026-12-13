@@ -27,9 +27,14 @@ if ! cargo test -p neotales-migration-mssql --test live -- --ignored --list >"$l
   echo "cargo test --list failed for the migration live target" >&2
   exit 1
 fi
-if ! grep -qx 'mssql_migration_contract: test' "$list_file"; then
-  echo "the exact ignored migration live test was not found; refusing to report a pass" >&2
-  exit 1
-fi
+required='mssql_migration_contract compiled_driver_batches_and_ledger'
+for name in $required; do
+  grep -Fxq "$name: test" "$list_file" ||
+    { echo "Missing required live test: $name" >&2; exit 1; }
+done
 
-cargo test -p neotales-migration-mssql --all-targets -- --ignored --test-threads=1
+cargo test -p neotales-migration-mssql --all-targets -- --ignored --test-threads=1 2>&1 | tee "$list_file"
+for name in $required; do
+  grep -Fxq "test $name ... ok" "$list_file" ||
+    { echo "Required live test did not pass: $name" >&2; exit 1; }
+done

@@ -20,6 +20,8 @@ neotales-dbapi-libsql = { path = "../dbapi-libsql", version = "=0.0.0-alpha.5" }
 thiserror.workspace = true
 
 [dev-dependencies]
+base64 = "0.23"
+ring = "0.17"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [lints]

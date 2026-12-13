@@ -11,13 +11,16 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use neotales_dbapi::{QueryOptions, RowLimit, Session};
 use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider};
+use neotales_migration::schema::*;
 use neotales_migration::{FlattenManifest, Migration, Migrations};
 use neotales_migration_libsql::{Error, LibsqlBackend};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 const IMAGE: &str = "ghcr.io/tursodatabase/libsql-server@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67";
@@ -30,21 +33,26 @@ impl Drop for Container {
 }
 
 fn start_sqld() -> Container {
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--pull",
-            "never",
-            "--detach",
-            "--rm",
-            "--network",
-            "bridge",
-            "--env",
-            "SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080",
-            IMAGE,
-        ])
-        .output()
-        .expect("docker run");
+    start_sqld_with_key(None)
+}
+
+fn start_sqld_with_key(public_key: Option<&str>) -> Container {
+    let mut command = Command::new("docker");
+    command.args([
+        "run",
+        "--pull",
+        "never",
+        "--detach",
+        "--rm",
+        "--network",
+        "bridge",
+        "--env",
+        "SQLD_HTTP_LISTEN_ADDR=0.0.0.0:8080",
+    ]);
+    if let Some(key) = public_key {
+        command.args(["--env", &format!("SQLD_AUTH_JWT_KEY={key}")]);
+    }
+    let output = command.arg(IMAGE).output().expect("docker run");
     assert!(
         output.status.success(),
         "docker run failed: {}",
@@ -207,10 +215,14 @@ fn bridge_address(container: &Container) -> SocketAddr {
 }
 
 async fn connect(port: u16) -> LibsqlPoolProvider {
+    connect_with_token(port, "").await
+}
+
+async fn connect_with_token(port: u16, token: &str) -> LibsqlPoolProvider {
     let mut last = neotales_dbapi::ErrorKind::Connection;
     for _ in 0..30 {
         match LibsqlPoolProvider::connect(
-            LibsqlConfig::plaintext_loopback(format!("http://127.0.0.1:{port}"), "")
+            LibsqlConfig::plaintext_loopback(format!("http://127.0.0.1:{port}"), token)
                 .expect("loopback configuration")
                 .max_connections(4)
                 .acquire_timeout(Duration::from_secs(5)),
@@ -225,6 +237,14 @@ async fn connect(port: u16) -> LibsqlPoolProvider {
         }
     }
     panic!("disposable sqld did not accept connections: {last:?}");
+}
+
+fn fixture_jwt(key: &Ed25519KeyPair, expires: u64) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expires},"a":"rw"}}"#));
+    let message = format!("{header}.{claims}");
+    let signature = URL_SAFE_NO_PAD.encode(key.sign(message.as_bytes()).as_ref());
+    format!("{message}.{signature}")
 }
 
 fn m(version: u64, name: &str, table: &str) -> Migration {
@@ -270,6 +290,149 @@ async fn table_count(provider: &LibsqlPoolProvider, names: &str) -> i64 {
         ),
     )
     .await
+}
+
+async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = URL_SAFE_NO_PAD.encode(key.public_key().as_ref());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let valid = fixture_jwt(&key, now + 3600);
+    let expired = fixture_jwt(&key, now.saturating_sub(3600));
+    let container = start_sqld_with_key(Some(&public_key));
+    let port = loopback_proxy(bridge_address(&container)).await;
+    let provider = connect_with_token(port, &valid).await;
+    // The ready server must reject both absent and expired JWTs before the ledger test.
+    for token in ["", expired.as_str()] {
+        let config = LibsqlConfig::plaintext_loopback(format!("http://127.0.0.1:{port}"), token)
+            .unwrap()
+            .acquire_timeout(Duration::from_secs(5));
+        assert!(
+            LibsqlPoolProvider::connect(config).await.is_err(),
+            "sqld accepted an invalid credential"
+        );
+    }
+    (container, provider)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run tests/live.sh"]
+// Keep the ordered ledger lifecycle and its assertions in one fixture.
+#[allow(clippy::too_many_lines)]
+async fn compiled_driver_trigger_ledger_and_rollback() {
+    let (_container, provider) = authenticated_sqld().await;
+    let backend = LibsqlBackend::new("driver_log").unwrap();
+    let migration = Migration::from_schema_for_dialect_with_down(
+        1, "audit", SchemaDialect::LibSql,
+        |driver, b| {
+            assert!(driver.is_libsql());
+            Ok(b.create("driver_orders", |t| { t.integer("id"); t.integer("hits").default(0); })
+                .create("driver_audit", |t| { t.integer("id"); })
+                .dialect_sql(DialectSql::new().libsql("CREATE TRIGGER driver_trigger AFTER INSERT ON driver_orders BEGIN INSERT INTO driver_audit VALUES (new.id); UPDATE driver_orders SET hits = hits + 1 WHERE id = new.id; END;")))
+        },
+        |_, b| Ok(b.op(drop_trigger("driver_trigger")).drop("driver_audit").drop("driver_orders")),
+    ).unwrap();
+    let objects = ["driver_orders", "driver_audit", "driver_trigger"];
+    let migrations = definitions(vec![migration.clone()]);
+    backend
+        .up(&provider, "driver", &migrations, "fp", &objects)
+        .await
+        .unwrap();
+    let history = backend
+        .inspect(&provider, "driver", &migrations, "fp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.applied.len(), 1);
+    assert_eq!(
+        value_i64(
+            &provider,
+            "SELECT count(*) AS value FROM driver_log WHERE module='driver'"
+        )
+        .await,
+        1
+    );
+    script(&provider, "INSERT INTO driver_orders(id) VALUES (7)").await;
+    assert_eq!(
+        value_i64(
+            &provider,
+            "SELECT hits AS value FROM driver_orders WHERE id=7"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        value_i64(
+            &provider,
+            "SELECT count(*) AS value FROM driver_audit WHERE id=7"
+        )
+        .await,
+        1
+    );
+    assert!(
+        backend
+            .down(&provider, "driver", &migrations, "fp", 2, &objects)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        backend
+            .inspect(&provider, "driver", &migrations, "fp")
+            .await
+            .unwrap()
+            .unwrap(),
+        history
+    );
+    assert_eq!(
+        value_i64(
+            &provider,
+            "SELECT count(*) AS value FROM driver_audit WHERE id=7"
+        )
+        .await,
+        1
+    );
+    backend
+        .down(&provider, "driver", &migrations, "fp", 1, &objects)
+        .await
+        .unwrap();
+    assert_eq!(value_i64(&provider, "SELECT count(*) AS value FROM sqlite_master WHERE name IN ('driver_orders','driver_audit','driver_trigger')").await, 0);
+    assert_eq!(
+        backend
+            .inspect(&provider, "driver", &migrations, "fp")
+            .await
+            .unwrap()
+            .unwrap()
+            .applied
+            .len(),
+        0
+    );
+
+    let bad = Migration::from_schema_for_dialect(2, "bad", SchemaDialect::LibSql, |_, b| {
+        Ok(b.dialect_sql(DialectSql::new().libsql("INSERT INTO missing_driver_table VALUES (1)")))
+    })
+    .unwrap();
+    let failing = definitions(vec![migration, bad]);
+    assert!(
+        backend
+            .up(&provider, "driver", &failing, "fp", &objects)
+            .await
+            .is_err()
+    );
+    assert_eq!(value_i64(&provider, "SELECT count(*) AS value FROM sqlite_master WHERE name IN ('driver_orders','driver_audit','driver_trigger')").await, 0);
+    assert_eq!(
+        backend
+            .inspect(&provider, "driver", &failing, "fp")
+            .await
+            .unwrap()
+            .unwrap()
+            .applied
+            .len(),
+        0
+    );
 }
 
 #[tokio::test]

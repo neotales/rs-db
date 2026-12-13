@@ -250,6 +250,17 @@ fn view_drop_alias_validation_and_materialized_matrix() {
 }
 
 #[test]
+fn clickhouse_rejects_unsupported_view_shapes_on_create() {
+    for op in [
+        SchemaOp::from(create_view("v", ViewBody::trusted_sql("select 1")).materialized()),
+        SchemaOp::from(create_view("v", Select::new().select_expr(1)).columns(["one"])),
+    ] {
+        let error = op.to_sql(Dialect::ClickHouse).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+}
+
+#[test]
 fn mssql_view_batch_script() {
     let script = SchemaPlan::new()
         .with(CreateTable::new("t", |b| {

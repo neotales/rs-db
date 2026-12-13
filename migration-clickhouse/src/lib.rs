@@ -1134,6 +1134,10 @@ fn validate_common(module: &str, fingerprint: &str, managed_objects: &[&str]) ->
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "../tests/support/b08_backend_negative.rs"]
+mod b08_backend_negative;
+
 fn validate_migrations(migrations: &Migrations) -> Result<(), Error> {
     for migration in migrations.as_slice() {
         if migration.version() == 0

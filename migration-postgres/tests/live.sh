@@ -107,6 +107,14 @@ if ! grep -c ': test$' "$list_file" >/dev/null; then
   echo "no ignored migration live tests found; refusing to report a pass" >&2
   exit 1
 fi
+grep -Fxq 'compiled_driver_trigger_replacement_and_rollback: test' "$list_file" || {
+  echo "missing compiled driver trigger fixture" >&2
+  exit 1
+}
 
 NEOTALES_MIGRATION_POSTGRES_LIVE=disposable-17 \
-  cargo test -p neotales-migration-postgres --test live -- --ignored --test-threads=1
+  cargo test -p neotales-migration-postgres --test live -- --ignored --test-threads=1 2>&1 | tee "$list_file"
+grep -Fxq 'test compiled_driver_trigger_replacement_and_rollback ... ok' "$list_file" || {
+  echo "compiled driver trigger fixture did not pass" >&2
+  exit 1
+}
