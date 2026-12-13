@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-mysql.svg)](https://crates.io/crates/neotales-dbapi-mysql) [![docs.rs](https://docs.rs/neotales-dbapi-mysql/badge.svg)](https://docs.rs/neotales-dbapi-mysql/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-mysql
@@ -71,21 +71,9 @@ async fn setup_schema(pool: &MySqlPoolProvider) -> Result<bool, DbError> {
 }
 ```
 
-**Discard concrete sessions that hold advisory locks.** `acquire_mysql_session` exposes `discard()` so an unreleased `GET_LOCK` closes its connection instead of returning to the pool.
+If you acquire an advisory lock, release it before returning the session.
+`acquire_mysql_session` exposes `discard()` for connections whose lock state is uncertain.
 
-```rust,no_run
-use neotales_dbapi::{DbError, QueryOptions, Session};
-use neotales_dbapi_mysql::MySqlPoolProvider;
+## Licence
 
-async fn with_lock_guard(pool: &MySqlPoolProvider) -> Result<(), DbError> {
-    let mut session = pool.acquire_mysql_session().await?;
-    if session.execute_async("SELECT GET_LOCK('job', 1)", QueryOptions::new()).await.is_err() {
-        session.discard();
-    }
-    Ok(())
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

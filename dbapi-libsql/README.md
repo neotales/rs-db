@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-libsql.svg)](https://crates.io/crates/neotales-dbapi-libsql) [![docs.rs](https://docs.rs/neotales-dbapi-libsql/badge.svg)](https://docs.rs/neotales-dbapi-libsql/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-libsql
@@ -69,24 +69,9 @@ async fn setup_schema(pool: &LibsqlPoolProvider) -> Result<bool, DbError> {
 }
 ```
 
-**Run interactive remote transactions.** Interrupted commits report an unknown outcome rather than falsely claiming rollback or retrying automatically.
+Interrupted commits report an unknown outcome. Do not automatically retry them.
+See the [transaction guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) for interactive transactions.
 
-```rust,no_run
-use neotales_dbapi::{DbError, Pool, QueryOptions, TxOptions, with_transaction};
-use neotales_dbapi_libsql::LibsqlPoolProvider;
+## Licence
 
-async fn update_user(pool: &LibsqlPoolProvider) -> Result<u64, DbError> {
-    let mut session = pool.acquire_async().await?;
-    with_transaction(&mut *session, TxOptions::default(), |tx| {
-        Box::pin(async move {
-            tx.execute_async("UPDATE users SET active = 1 WHERE id = ?", QueryOptions::new().bind_i64(7))
-                .await
-        })
-    })
-    .await
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

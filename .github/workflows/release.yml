@@ -98,11 +98,11 @@ jobs:
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           --all-targets
 
+      - name: Prepare wasm doctest target
+        run: rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+
       - name: Doc tests
         run: eng/test-doctests.sh all
-
-      - name: Fork doc tests
-        run: cargo test -p neotales-libsql --doc
 
       # A crate whose internal dependency is not on crates.io yet cannot be
       # packaged for upload. That exact resolution error is expected before the

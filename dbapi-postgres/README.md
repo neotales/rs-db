@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-postgres.svg)](https://crates.io/crates/neotales-dbapi-postgres) [![docs.rs](https://docs.rs/neotales-dbapi-postgres/badge.svg)](https://docs.rs/neotales-dbapi-postgres/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-postgres
@@ -67,27 +67,9 @@ async fn setup_schema(pool: &PostgresPool) -> Result<bool, DbError> {
 }
 ```
 
-**Run transactions with explicit uncertain-commit errors.** An unconfirmed `COMMIT` returns `CommitOutcomeUnknown` instead of claiming rollback or retrying automatically.
+An unconfirmed `COMMIT` returns `CommitOutcomeUnknown`. Do not automatically retry it.
+See the [transaction guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) for transaction helpers.
 
-```rust,no_run
-use neotales_dbapi::{DbError, Pool, QueryOptions, TxOptions, with_transaction};
-use neotales_dbapi_postgres::PostgresPool;
+## Licence
 
-async fn transfer(pool: &PostgresPool) -> Result<u64, DbError> {
-    let mut session = pool.acquire_async().await?;
-    with_transaction(&mut *session, TxOptions::default(), |tx| {
-        Box::pin(async move {
-            tx.execute_async(
-                "UPDATE accounts SET balance = balance - 10 WHERE id = $1",
-                QueryOptions::new().bind_i64(1),
-            )
-            .await
-        })
-    })
-    .await
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

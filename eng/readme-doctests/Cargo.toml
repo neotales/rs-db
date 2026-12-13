@@ -1,0 +1,12 @@
+[package]
+name = "rs-db-readme-doctests"
+description = "Detached consumer that executes the workspace README examples"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[dependencies]
+neotales-dbapi = { path = "../../dbapi" }

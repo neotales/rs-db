@@ -138,12 +138,6 @@ jobs:
       - name: Doc tests
         run: eng/test-doctests.sh all
 
-      - name: Fork doc tests
-        # The libSQL fork carries one upstream `ignore` example. It is the only
-        # ignored doctest in the repository, and it stays out of the strict
-        # first-party gate above.
-        run: cargo test -p neotales-libsql --doc
-
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -225,7 +219,9 @@ jobs:
       # `--all-targets` does not include doctests, and a doctest that uses a
       # newer API breaks the declared minimum just as a unit test does.
       - name: Doctests on the minimum supported Rust version
-        run: eng/test-doctests.sh all
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          eng/test-doctests.sh all
 
   dbapi-postgres-live:
     name: dbapi postgres (plaintext live)

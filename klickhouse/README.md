@@ -1,99 +1,45 @@
 # neotales-klickhouse
 
-Fork of `klickhouse` 0.16.0, used as the native ClickHouse transport for `neotales-dbapi-clickhouse`.
+Forks `klickhouse` 0.16.0 to supply the native ClickHouse transport for `neotales-dbapi-clickhouse`.
 
-By [x0craft](https://github.com/x0craft).
-
-Upstream by Protryon and the klickhouse contributors. This fork is maintained by [x0craft](https://github.com/x0craft) for Neotales.
+By [x0craft](https://github.com/x0craft). Upstream by Protryon and the klickhouse contributors.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-klickhouse.svg)](https://crates.io/crates/neotales-klickhouse) [![docs.rs](https://docs.rs/neotales-klickhouse/badge.svg)](https://docs.rs/neotales-klickhouse/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
-
-This is a prerelease fork with a distinct package and library name. Pin it exactly:
+## Install
 
 ```sh
-cargo add neotales-klickhouse@=0.0.0-alpha.0
+cargo add neotales-klickhouse
 ```
 
-## What you can do 🔧
+The package is `neotales-klickhouse`; the Rust import is `klickhouse`.
 
-**Use it through the supported provider.** Applications normally depend on
-`neotales-dbapi-clickhouse`, which owns the DBAPI traits, TLS policy, version gate, and sanitized
-errors. This crate is its native transport.
+## What you can do 🔌
+
+**Query the native transport in a local fixture.** This example needs a ClickHouse server on numeric loopback with the default account.
 
 ```rust,no_run
-use neotales_dbapi::{Pool, QueryOptions, RowLimit};
-use neotales_dbapi_clickhouse::{ClickHouseConfig, ClickHousePoolProvider};
+use klickhouse::{Client, ClientOptions, UnitValue};
 
-async fn query() -> Result<(), neotales_dbapi::DbError> {
-    let provider = ClickHousePoolProvider::connect(
-        ClickHouseConfig::new("clickhouse.example", 9440, "app", "app")
-            .password("from-your-secret-store")
-            .ca_file("/etc/ssl/private-ca.pem"),
-    )
-    .await?;
-    let rows = provider
-        .fetch_all_async(
-            "SELECT number FROM numbers(3)",
-            QueryOptions::new().row_limit(RowLimit::new(10, 4096)?),
-        )
-        .await?;
-    assert_eq!(rows.len(), 3);
+async fn query() -> klickhouse::Result<()> {
+    let client = Client::connect("127.0.0.1:9000", ClientOptions::default()).await?;
+    let answer: UnitValue<u64> = client.query_one("SELECT toUInt64(42)").await?;
+    assert_eq!(answer.0, 42);
     Ok(())
 }
 ```
 
-**Use the upstream API directly only if you own the transport contract.** The fork's local delta
-is described in `NEOTALES-PROTOTYPE.md`: explicit `EndOfStream`, stricter block-stream closure,
-propagated read errors, query-bound insert blocks, connection poisoning after an abandoned insert,
-and the validated parameter path used by the provider. The upstream project's
-[basic example](https://github.com/Protryon/klickhouse/blob/master/klickhouse/examples/basic.rs)
-still shows the raw client shape.
+For application traffic, use [neotales-dbapi-clickhouse](https://docs.rs/neotales-dbapi-clickhouse/).
+It owns verified TLS, bounded rows, server-version checks, and sanitized errors.
+The raw client does not enforce those provider policies.
 
-The fork keeps the upstream `MIT OR Apache-2.0` licence. Upstream is not responsible for the local
-changes.
+The [fork delta](https://github.com/neotales/rs-db/blob/dev/klickhouse/NEOTALES-PROTOTYPE.md)
+records explicit `EndOfStream`, insert ownership, and connection poisoning rules.
+Upstream is not responsible for local changes.
 
-## Example Usage
-## Example Usage
+## Licence
 
-See [example usage](https://github.com/Protryon/klickhouse/blob/master/klickhouse/examples/basic.rs).
-
-## Unsupported Features
-
-- Clickhouse `Enum8` and `Enum16` types -- use `LowCardinality` instead.
-
-## Running the tests
-
-A Clickhouse server is required to run the integration tests. One can be started easily in a Docker container:
-
-```sh
-docker run  --rm --name clickhouse -p 19000:9000 --ulimit nofile=262144:262144 clickhouse
-export KLICKHOUSE_TEST_ADDR=127.0.0.1:19000
-# export KLICKHOUSE_TEST_USER=default
-# export KLICKHOUSE_TEST_PASSWORD=default
-# export KLICKHOUSE_TEST_DATABASE=default
-cargo nextest run
-```
-
-(running the tests simultaneously with `cargo test` is currently not suported, due to loggers initializations.)
-
-## Feature flags
-
-- `derive`: Enable [klickhouse_derive], providing a derive macro for the [Row] trait. Default.
-- `compression`: `lz4` compression for client/server communication. Default.
-- `serde`: Derivation of [serde::Serialize] and [serde::Deserialize] on various objects, and JSON support. Default.
-- `tls`: TLS support via [tokio-rustls](https://crates.io/crates/tokio-rustls).
-- `refinery`: Migrations via [refinery](https://crates.io/crates/refinery).
-- `geo-types`: Conversion of geo types to/from the [geo-types](https://crates.io/crates/geo-types) crate.
-- `bb8`: Enables a `ConnectionManager` managed by bb8
-
-## Credit
-
-`klickhouse_derive` was made by copy/paste/simplify of `serde_derive` to get maximal functionality and performance at lowest time-cost. In a prototype, `serde` was directly used, but this was abandoned due to lock-in of `serde`'s data model.
-
-## Licence 📜
-MIT OR Apache-2.0, retained from upstream. See [LICENSE-MIT](LICENSE-MIT) and
-[LICENSE-APACHE](LICENSE-APACHE).
+[MIT](https://github.com/neotales/rs-db/blob/dev/klickhouse/LICENSE-MIT) /
+[Apache-2.0](https://github.com/neotales/rs-db/blob/dev/klickhouse/LICENSE-APACHE), retained from upstream.

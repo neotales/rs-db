@@ -3,13 +3,19 @@ use std::sync::Arc;
 use crate::connection::Conn;
 use crate::{Connection, Result};
 
-/// A guard for safely loading SQLite extensions.
+/// A guard for loading SQLite extensions on implementations that support them.
+///
+/// The remote-only fork returns an error when enabling extension loading.
 ///
 /// # Example
 ///
-/// ```ignore
-/// let _guard = LoadExtensionGuard::new(conn)?;
-/// conn.load_extension("uuid", None)?;
+/// ```no_run
+/// use libsql::{Connection, LoadExtensionGuard};
+///
+/// fn try_enable(connection: &Connection) -> Result<(), libsql::Error> {
+///     let _guard = LoadExtensionGuard::new(connection)?;
+///     Ok(())
+/// }
 /// ```
 pub struct LoadExtensionGuard {
     pub(crate) conn: Arc<dyn Conn + Send + Sync>,

@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! SQLite implementation of the driver-neutral [`neotales_dbapi`] contract, built directly on
 //! `rusqlite`.
 //!

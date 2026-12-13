@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! Driver-free SQL migration planning and caller-invoked seeding with borrowed executors.
 #![allow(
     clippy::missing_errors_doc,

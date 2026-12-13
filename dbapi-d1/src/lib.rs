@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! Experimental Cloudflare D1 adapter over [`neotales_dbapi::local`].
 //!
 //! **Experimental.** All `local::Pool` database operations fail closed before dispatch because

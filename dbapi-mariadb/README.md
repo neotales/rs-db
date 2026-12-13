@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-mariadb.svg)](https://crates.io/crates/neotales-dbapi-mariadb) [![docs.rs](https://docs.rs/neotales-dbapi-mariadb/badge.svg)](https://docs.rs/neotales-dbapi-mariadb/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-mariadb
@@ -65,21 +65,9 @@ async fn setup_schema(pool: &MariaDbPoolProvider) -> Result<bool, DbError> {
 }
 ```
 
-**Discard concrete sessions that hold advisory locks.** `acquire_mariadb_session` exposes `discard()` so an unreleased `GET_LOCK` closes its connection cleanly.
+If you acquire an advisory lock, release it before returning the session.
+`acquire_mariadb_session` exposes `discard()` for connections whose lock state is uncertain.
 
-```rust,no_run
-use neotales_dbapi::{DbError, QueryOptions, Session};
-use neotales_dbapi_mariadb::MariaDbPoolProvider;
+## Licence
 
-async fn with_lock_guard(pool: &MariaDbPoolProvider) -> Result<(), DbError> {
-    let mut session = pool.acquire_mariadb_session().await?;
-    if session.execute_async("SELECT GET_LOCK('job', 1)", QueryOptions::new()).await.is_err() {
-        session.discard();
-    }
-    Ok(())
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

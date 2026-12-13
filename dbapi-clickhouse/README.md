@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-clickhouse.svg)](https://crates.io/crates/neotales-dbapi-clickhouse) [![docs.rs](https://docs.rs/neotales-dbapi-clickhouse/badge.svg)](https://docs.rs/neotales-dbapi-clickhouse/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-clickhouse
@@ -68,6 +68,6 @@ async fn setup_and_inspect(pool: &ClickHousePoolProvider) -> Result<bool, DbErro
 }
 ```
 
-## Licence 📜
+## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

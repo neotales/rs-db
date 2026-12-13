@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! Quiet PostgreSQL implementation of the local `neotales-dbapi` traits.
 //!
 //! `PostgresPool` uses the reviewed quiet fork, not `SQLx`. TLS is required and

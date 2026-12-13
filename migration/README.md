@@ -1,14 +1,14 @@
 # neotales-migration
 
-Driver-free Rust migration planning with checksum verification, rollback preflighting, and baseline flattening.
+Compiles SQL migration definitions and validates checksummed history without a database driver.
 
 By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-migration.svg)](https://crates.io/crates/neotales-migration) [![docs.rs](https://docs.rs/neotales-migration/badge.svg)](https://docs.rs/neotales-migration/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-migration neotales-migration-sqlite
@@ -16,41 +16,50 @@ cargo add neotales-migration neotales-migration-sqlite
 
 ## What you can do 🔧
 
-**Compile blueprint migrations without a connection.** The planner validates the
-ordered definitions before returning SQL.
+**Compile a reversible table migration offline.**
 
 ```rust
-use neotales_migration::Dialect;
-use neotales_migration::schema::SchemaMigrations;
+use neotales_migration::{SchemaDialect, SchemaMigration};
 
-let suite = SchemaMigrations::new()
-    .migration(1, "create_accounts", |b| {
-        b.create("accounts", |t| {
-            t.id();
-            t.string("email").unique();
-        })
-    });
-let definitions = suite.compile(Dialect::PostgreSql)?;
-// None means inspection succeeded and found no ledger.
-let status = definitions.status(None, "app-v1")?;
-assert_eq!(status.pending()[0].version(), 1);
-assert_eq!(status.dry_run_up()?.len(), 1);
+let definition = SchemaMigration::new(1, "create_accounts", |b| {
+    b.create("accounts", |t| {
+        t.id();
+        t.string("email").unique();
+    })
+});
+let migration = definition.compile(SchemaDialect::Sqlite)?;
+assert!(migration.up_sql().contains("accounts"));
+assert!(migration.is_reversible());
 # Ok::<(), neotales_migration::Error>(())
 ```
 
-**Validate history before upgrades or rollbacks.** `Migrations::status` checks
-checksums and the binding fingerprint. Backends revalidate under their lock
-before execution; a dry run is only a snapshot. `FlattenManifest` replaces an
-exact legacy prefix with a checksum-pinned baseline.
+**Choose SQL using the exact migration driver.** `MigrationDriver` runs at compilation, not during database execution.
 
-**Run seeders explicitly.** `Seeders` borrows an `Executor`, runs serially, and
-stops at the first error. Supply a transaction for atomicity and make repeated
-calls idempotent yourself.
+```rust
+use neotales_migration::{MigrationDriver, SchemaDialect, SchemaMigration};
+use neotales_migration::schema::DialectSql;
 
-See the [schema and migration guide](../docs/schema-builder.md) for compilation
-options, existing-ledger compatibility, and baseline examples, and the
-[query guide](../docs/query-builder.md) for executors and transactions.
+let definition = SchemaMigration::for_dialect(2, "create_tags", |driver: MigrationDriver, b| {
+    let sql = driver.select(driver.switch()
+        .sqlite_family("CREATE TABLE tags (id INTEGER PRIMARY KEY)")
+        .postgres("CREATE TABLE tags (id BIGINT PRIMARY KEY)"))?;
+    Ok(b.dialect_sql(DialectSql::new().default(sql)))
+})
+.with_down_for_dialect(|_, b| {
+    Ok(b.dialect_sql(DialectSql::new().default("DROP TABLE tags")))
+});
+let migration = definition.compile(SchemaDialect::Postgres)?;
+assert!(migration.up_sql().contains("BIGINT"));
+assert!(migration.down_sql().unwrap().contains("DROP TABLE tags"));
+# Ok::<(), neotales_migration::Error>(())
+```
 
-## Licence 📜
+An unconfigured driver fails compilation. `DialectSql` accepts trusted SQL only.
+Backends validate history again under their lock before execution; a dry run is a snapshot, not permission to execute stale plans.
 
-[MIT](LICENSE.md)
+See the [schema and migration guide](https://github.com/neotales/rs-db/blob/dev/docs/schema-builder.md)
+for history checks, rollback limits, and baseline flattening.
+
+## Licence
+
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

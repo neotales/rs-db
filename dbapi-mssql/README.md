@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-mssql.svg)](https://crates.io/crates/neotales-dbapi-mssql) [![docs.rs](https://docs.rs/neotales-dbapi-mssql/badge.svg)](https://docs.rs/neotales-dbapi-mssql/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-mssql
@@ -16,13 +16,8 @@ cargo add neotales-dbapi neotales-dbapi-mssql
 
 ## What you can do 🔧
 
-**Know which TLS provider your graph includes.** Isolated `neotales-libsql` uses
-`ring`, including its dev dependencies. `neotales-dbapi-mssql` still pulls
-`aws-lc-rs` through `tiberius` and its default `tokio-rustls` features. A Cargo
-graph combining both providers contains `aws-lc-rs`. Removing that dependency
-requires an upstream ring-capable Tiberius release.
-
-**Connect with verified TLS and query bounded rows.** `MssqlConfig::new` verifies the certificate chain and hostname against system roots; use `MssqlTls::PinnedCertificate` for a self-signed certificate.
+**Connect with verified TLS and query bounded rows.** `MssqlConfig::new` verifies the certificate chain and hostname against system roots.
+Use `MssqlTls::PinnedCertificate` for a self-signed certificate.
 
 ```rust,no_run
 use neotales_dbapi::{DbError, Pool, QueryOptions, RowLimit};
@@ -71,22 +66,10 @@ async fn setup_schema(pool: &MssqlPoolProvider) -> Result<bool, DbError> {
 }
 ```
 
-**Run transactions and trusted scripts explicitly.** `execute_async` permits
-`INSERT ... VALUES`, restricted `UPDATE`, restricted single-row `MERGE`, and
-simple DDL. Use `execute_trusted_script_async` for other supported batches.
+`execute_async` accepts restricted statement shapes. Use `execute_trusted_script_async` for other supported batches.
+This provider includes `aws-lc-rs` through Tiberius's TLS dependencies.
+See the [query guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) for trusted scripts and transaction rules.
 
-```rust,no_run
-use neotales_dbapi::prelude::*;
-use neotales_dbapi_mssql::MssqlPoolProvider;
+## Licence
 
-async fn apply_batch(pool: &MssqlPoolProvider) -> Result<(), DbError> {
-    pool.transaction(TxOptions::default(), async |tx| {
-        tx.execute_trusted_script_async("DELETE FROM archived_events", QueryOptions::new()).await
-    })
-    .await
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

@@ -81,7 +81,7 @@
 //! The continuation, bounds, and assertion types compile on every target, so a caller can keep its
 //! keyset logic in a shared module and test it without a binding:
 //!
-//! ```no_run
+//! ```no_run,standalone_crate
 //! use neotales_dbapi::{
 //!     DbError, DbType, Parameter, Value,
 //!     paging::{PageSize, multi::PageBudget},

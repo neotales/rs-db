@@ -1,106 +1,45 @@
 # neotales-migration-mariadb
 
-MariaDB 11.4 migration backend for `neotales-migration` with explicit dirty-marker recovery.
+Applies MariaDB 11.4 migrations with dirty markers for interrupted DDL.
 
 By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-migration-mariadb.svg)](https://crates.io/crates/neotales-migration-mariadb) [![docs.rs](https://docs.rs/neotales-migration-mariadb/badge.svg)](https://docs.rs/neotales-migration-mariadb/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
-cargo add neotales-migration neotales-migration-mariadb
+cargo add neotales-migration neotales-migration-mariadb neotales-dbapi-mariadb
 ```
 
 ## What you can do 🔧
 
-**Apply Rust blueprint migrations for MariaDB 11.4 under a `GET_LOCK` session lock.** Compile `SchemaMigrations` with `SchemaDialect::MariaDb` to generate native `uuid` columns and MariaDB rollback syntax.
+**Compile MariaDB UUID columns and apply under `GET_LOCK`.** MariaDB uses a distinct dialect from MySQL.
 
 ```rust,no_run
 use std::time::Duration;
 use neotales_dbapi_mariadb::MariaDbPoolProvider;
-use neotales_migration::schema::{SchemaDialect, SchemaMigrations};
+use neotales_migration::{SchemaDialect, schema::SchemaMigrations};
 use neotales_migration_mariadb::MariaDbBackend;
 
-async fn migrate_blueprints(
-    pool: &MariaDbPoolProvider,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let suite = SchemaMigrations::new()
-        .migration(1, "create_posts", |b| {
-            b.create("posts", |t| {
-                t.id();
-                t.string("title");
-                t.timestamps();
-            })
-        })
-        .migration(2, "add_posts_slug", |b| {
-            b.table("posts", |t| {
-                t.string("slug").nullable();
-                t.index(["slug"]);
-            })
-        });
-
-    let migrations = suite.compile(SchemaDialect::MariaDb)?;
+async fn migrate(pool: &MariaDbPoolProvider) -> Result<(), Box<dyn std::error::Error>> {
+    let migrations = SchemaMigrations::new().migration(1, "create_accounts", |b| {
+        b.create("accounts", |t| { t.id(); t.uuid("external_id").unique(); })
+    }).compile(SchemaDialect::MariaDb)?;
+    assert!(migrations.as_slice()[0].up_sql().contains("uuid"));
     let backend = MariaDbBackend::new("app", "schema_history", Duration::from_secs(5))?;
-    backend.up(pool, "blog", &migrations, "fp-v1", &["posts"]).await?;
+    backend.up(pool, "accounts", &migrations, "fp-v1", &["accounts"]).await?;
     Ok(())
 }
 ```
 
-**Roll back or reconcile dirty markers explicitly.** MariaDB commits most DDL implicitly, so an interrupted migration records a dirty marker until you inspect the schema and call `reconcile`.
+MariaDB commits most DDL implicitly. An interrupted migration leaves a dirty marker that blocks automated runs.
+Inspect the actual schema before calling `reconcile`; a marker does not prove whether DDL ran.
+Before dispatch, `up` checks projected history against a 65,536-row and 16 MiB encoded-byte ceiling.
+See the [migration guide](https://github.com/neotales/rs-db/blob/dev/docs/schema-builder.md) for recovery and rollback.
 
-Before acquiring a session, `up` checks projected history against the 65,536-row /
-16 MiB encoded readback ceiling. A matching dirty up with a sole checksum-pinned baseline
-row can recover an interrupted barrier write: confirmed application persists and
-revalidates the barrier before clearing the dirty marker.
+## Licence
 
-```rust,no_run
-use neotales_dbapi_mariadb::MariaDbPoolProvider;
-use neotales_migration::Migrations;
-use neotales_migration_mariadb::{Error, MariaDbBackend, ReconcileOutcome};
-
-async fn rollback_or_recover(
-    pool: &MariaDbPoolProvider,
-    backend: &MariaDbBackend,
-    migrations: &Migrations,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match backend.down(pool, "blog", migrations, "fp-v1", 1, &["posts"]).await {
-        Ok(_) => Ok(()),
-        Err(Error::Dirty(_)) => {
-            backend
-                .reconcile(pool, "blog", migrations, "fp-v1", ReconcileOutcome::NotApplied)
-                .await?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-```
-
-**Run raw MariaDB SQL when you need custom storage or index options.**
-
-```rust,no_run
-use neotales_dbapi_mariadb::MariaDbPoolProvider;
-use neotales_migration::{Migration, Migrations};
-use neotales_migration_mariadb::MariaDbBackend;
-
-async fn apply_raw(
-    pool: &MariaDbPoolProvider,
-    backend: &MariaDbBackend,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let migrations = Migrations::new(vec![Migration::new(
-        1,
-        "create_users",
-        "CREATE TABLE users (id BIGINT PRIMARY KEY)",
-        Some("DROP TABLE users".to_owned()),
-    )?])?;
-    backend.up(pool, "users", &migrations, "fp-v1", &["users"]).await?;
-    Ok(())
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

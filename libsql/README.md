@@ -1,63 +1,45 @@
 # neotales-libsql
 
-Remote-only fork of libSQL 0.10.0, used by `neotales-dbapi-libsql`.
+Provides a remote-only libSQL 0.10.0 fork for Hrana HTTP connections.
 
-By [x0craft](https://github.com/x0craft).
-
-Upstream by the libSQL authors. This remote-only fork is maintained by [x0craft](https://github.com/x0craft) for Neotales.
+By [x0craft](https://github.com/x0craft). Upstream by the libSQL authors.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-libsql.svg)](https://crates.io/crates/neotales-libsql) [![docs.rs](https://docs.rs/neotales-libsql/badge.svg)](https://docs.rs/neotales-libsql/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
-
-This is a prerelease fork with a distinct package name. Pin it exactly:
+## Install
 
 ```sh
-cargo add neotales-libsql@=0.0.0-alpha.0
+cargo add neotales-libsql
 ```
 
-## What you can do 🔧
+The package is `neotales-libsql`; the Rust import is `libsql`. Default features enable `remote` and `tls`.
 
-**Speak Hrana over HTTPS.** The fork keeps only the remote Hrana HTTP client used by
-`neotales-dbapi-libsql`. The default features are `remote` and `tls`.
+## What you can do 🔌
+
+**Query a remote Hrana endpoint.** Supply your endpoint and token from your application's secret store.
 
 ```rust,no_run
-use neotales_dbapi::{Pool, QueryOptions, RowLimit};
-use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider};
+use libsql::Builder;
 
-async fn query() -> Result<(), neotales_dbapi::DbError> {
-    let provider = LibsqlPoolProvider::connect(
-        LibsqlConfig::remote("libsql://example.turso.io", "from-your-secret-store"),
-    )
-    .await?;
-    let rows = provider
-        .fetch_all_async(
-            "SELECT 1 AS answer",
-            QueryOptions::new().row_limit(RowLimit::new(1, 64)?),
-        )
-        .await?;
-    assert_eq!(rows.len(), 1);
+async fn query(url: String, token: String) -> Result<(), libsql::Error> {
+    let database = Builder::new_remote(url, token).build().await?;
+    let connection = database.connect()?;
+    let mut rows = connection.query("SELECT 42 AS answer", ()).await?;
+    let row = rows.next().await?.expect("SELECT returns one row");
+    assert_eq!(row.get::<i64>(0)?, 42);
     Ok(())
 }
 ```
 
-**Reject a token leak to another origin.** The fork rejects cross-origin Hrana `base_url` changes
-and does not follow HTTP redirects, so a bearer token and stream baton cannot be forwarded to
-another origin.
+**Keep bearer tokens on their origin.** This fork rejects cross-origin Hrana `base_url` changes and does not follow HTTP redirects.
 
-**Use a local SQLite file elsewhere.** This fork does not open a local file, run the in-process
-engine, create an embedded replica, or synchronize frames. Use `neotales-dbapi-sqlite` for that.
-Those modes have different durability and cancellation behaviour and are not claimed here.
+Use [neotales-dbapi-libsql](https://docs.rs/neotales-dbapi-libsql/) for the supported provider API.
+This fork cannot open local SQLite files, load extensions, or create embedded replicas.
+The [provenance record](https://github.com/neotales/rs-db/blob/dev/libsql/PROVENANCE.md)
+identifies the upstream release and local changes. Upstream is not responsible for those changes.
 
-The fork retains the upstream MIT licence. Upstream is not responsible for the local changes.
-Keep `Hrana`/`libSQL` types behind the provider API; the provider is the supported surface.
+## Licence
 
-## Provenance
-
-See [PROVENANCE.md](PROVENANCE.md) for the exact upstream release and the local delta, and
-[LICENSE.md](LICENSE.md) for the retained licence text.
-
-## Licence 📜
-MIT. See [LICENSE.md](LICENSE.md).
+[MIT](https://github.com/neotales/rs-db/blob/dev/libsql/LICENSE.md), retained from upstream.

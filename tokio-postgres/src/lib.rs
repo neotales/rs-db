@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! An asynchronous, pipelined, PostgreSQL client.
 //!
 //! # Example

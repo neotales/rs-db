@@ -6,9 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-dbapi-d1.svg)](https://crates.io/crates/neotales-dbapi-d1) [![docs.rs](https://docs.rs/neotales-dbapi-d1/badge.svg)](https://docs.rs/neotales-dbapi-d1/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-dbapi neotales-dbapi-d1
@@ -20,7 +20,7 @@ cargo add neotales-dbapi neotales-dbapi-d1
 
 **Compile Cloudflare D1 blueprint schemas offline.** `D1Pool::acquire_async` fails closed with `Unsupported` because D1 lacks DBAPI session isolation, so compile `Dialect::D1` scripts and apply them through Wrangler or `execute_uncertain_async`.
 
-```rust
+```rust,no_run,standalone_crate
 use neotales_dbapi::schema::SchemaBuilder;
 use neotales_dbapi::{DbError, Dialect};
 
@@ -34,11 +34,16 @@ fn d1_ddl() -> Result<String, DbError> {
         .build()
         .to_script(Dialect::D1)
 }
+
+assert!(d1_ddl()?.contains("events"));
+# Ok::<(), DbError>(())
 ```
 
 **Dispatch uncertain writes and atomic batches inside a Worker.** Dropping a future or receiving `WriteOutcomeUnknown` leaves the write outcome unknown, and integers outside JavaScript's safe range are rejected before dispatch.
 
-```rust,no_run
+```rust,no_run,standalone_crate
+# #[cfg(target_arch = "wasm32")]
+# mod worker_example {
 use neotales_dbapi::{DbError, DbType, Parameter, Value};
 use neotales_dbapi_d1::{D1BatchStatement, D1Pool};
 use worker::Env;
@@ -54,6 +59,7 @@ async fn record_events(env: &Env, body: &str) -> Result<Vec<u64>, DbError> {
     ];
     pool.batch_uncertain_async(batch).await
 }
+# }
 ```
 
 **Verify the Worker build without a live binding.**
@@ -63,6 +69,6 @@ rustup target add wasm32-unknown-unknown
 cargo check --target wasm32-unknown-unknown -p neotales-dbapi-d1
 ```
 
-## Licence 📜
+## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

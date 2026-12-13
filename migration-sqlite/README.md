@@ -1,126 +1,51 @@
 # neotales-migration-sqlite
 
-Transactional SQLite migration backend for `neotales-migration` over `neotales-dbapi` SQLite pools.
+Applies transactional SQLite migrations through `neotales-dbapi-sqlite`.
 
 By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-db)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-migration-sqlite.svg)](https://crates.io/crates/neotales-migration-sqlite) [![docs.rs](https://docs.rs/neotales-migration-sqlite/badge.svg)](https://docs.rs/neotales-migration-sqlite/) [![CI](https://github.com/neotales/rs-db/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-db/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-migration neotales-migration-sqlite neotales-dbapi-sqlite
+cargo add tokio --features macros,rt
 ```
 
 ## What you can do 🔧
 
-Ledger reads are capped at 65,536 rows and 16 MiB of portable encoded row bytes.
-Definition-aware operations also bound history by the supplied definitions, with a
-single-extra-row drift probe. Metadata reads have a 4 KiB ceiling; module identities
-and fingerprints are limited to 255 UTF-8 bytes. Repeating an unchanged `up` validates
-the ledger without rewriting history or metadata; a first empty run still registers it.
+**Apply a blueprint inside `BEGIN IMMEDIATE`.** This example creates an in-memory database and commits the table and ledger together.
 
-**Apply Rust blueprint migrations inside `BEGIN IMMEDIATE`.** Supply `.with_down_sql(...)` when rolling back `DROP COLUMN` statically because static SQLite compilation cannot inspect live indexes.
-
-```rust,no_run
-use std::time::Duration;
+```rust
+use neotales_dbapi::PoolQueryExt as _;
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
-use neotales_migration::Dialect;
-use neotales_migration::schema::{SchemaMigration, SchemaMigrations};
+use neotales_migration::{SchemaDialect, schema::SchemaMigrations};
 use neotales_migration_sqlite::SqliteBackend;
 
-async fn migrate() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = SqlitePoolProvider::connect(
-        SqliteConfig::new("app.sqlite")
-            .busy_timeout(Duration::from_millis(500))
-            .max_connections(4),
-    )
-    .await?;
-
-    let suite = SchemaMigrations::new()
-        .migration(1, "create_posts", |b| {
-            b.create("posts", |t| {
-                t.id();
-                t.string("title");
-            })
-        })
-        .push(
-            SchemaMigration::new(2, "add_posts_slug", |b| {
-                b.table("posts", |t| {
-                    t.string("slug").nullable();
-                    t.index(["slug"]);
-                })
-            })
-            .with_down_sql(
-                "DROP INDEX IF EXISTS \"posts_slug_index\"; ALTER TABLE \"posts\" DROP COLUMN \"slug\";",
-            ),
-        );
-
-    let migrations = suite.compile(Dialect::Sqlite)?;
+        SqliteConfig::new(":memory:").max_connections(1),
+    ).await?;
+    let migrations = SchemaMigrations::new().migration(1, "create_posts", |b| {
+        b.create("posts", |t| { t.id(); t.string("title"); })
+    }).compile(SchemaDialect::Sqlite)?;
+    assert_eq!(migrations.as_slice().len(), 1);
     let backend = SqliteBackend::new("migration_log", 500)?;
-    backend
-        .up_with_pool(&pool, "blog", &migrations, "fp-v1", &["posts"])
-        .await?;
+    backend.up_with_pool(&pool, "blog", &migrations, "fp-v1", &["posts"]).await?;
+    assert!(pool.schema().has_table("posts").await?);
     Ok(())
 }
 ```
 
-**Roll back or flatten legacy history onto a baseline.** Declare every managed object so an unregistered module rejects existing tables instead of adopting them.
+Static SQLite compilation cannot inspect indexes affected by column changes; supply explicit down SQL when automatic rollback is unavailable.
+Declare every managed object so an unregistered module rejects existing tables instead of adopting them.
+Ledger reads have a 65,536-row and 16 MiB encoded-byte ceiling.
+See the [migration guide](https://github.com/neotales/rs-db/blob/dev/docs/schema-builder.md) for rollback and baseline flattening.
 
-```rust,no_run
-use neotales_dbapi_sqlite::SqlitePoolProvider;
-use neotales_migration::{Dialect, FlattenManifest, Migrations};
-use neotales_migration::schema::SchemaMigration;
-use neotales_migration_sqlite::SqliteBackend;
+## Licence
 
-async fn rollback_and_flatten(
-    pool: &SqlitePoolProvider,
-    backend: &SqliteBackend,
-    old: &Migrations,
-) -> Result<(), Box<dyn std::error::Error>> {
-    backend.down_with_pool(pool, "blog", old, "fp-v1", 1, &["posts"]).await?;
-
-    let baseline = SchemaMigration::new(10, "baseline_blog", |b| {
-        b.create("posts", |t| {
-            t.id();
-            t.string("title");
-        })
-    })
-    .into_baseline()
-    .compile(Dialect::Sqlite)?;
-
-    let manifest = FlattenManifest::new(old.as_slice().to_vec(), baseline)?;
-    backend
-        .flatten_with_pool(pool, "blog", &manifest, "fp-v1".into(), &["posts"])
-        .await?;
-    Ok(())
-}
-```
-
-**Run raw SQL migrations when you need custom PRAGMAs or statements.**
-
-```rust,no_run
-use neotales_dbapi_sqlite::SqlitePoolProvider;
-use neotales_migration::{Migration, Migrations};
-use neotales_migration_sqlite::SqliteBackend;
-
-async fn apply_raw(
-    pool: &SqlitePoolProvider,
-    backend: &SqliteBackend,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let migrations = Migrations::new(vec![Migration::new(
-        1,
-        "create_audit",
-        "CREATE TABLE audit (id INTEGER PRIMARY KEY, event TEXT NOT NULL)",
-        Some("DROP TABLE audit".to_owned()),
-    )?])?;
-    backend.up_with_pool(pool, "audit", &migrations, "fp-v1", &["audit"]).await?;
-    Ok(())
-}
-```
-
-## Licence 📜
-
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-db/blob/dev/LICENSE.md)

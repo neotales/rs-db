@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! Driver-neutral async SQL execution, detached bounded row access, and dialect-aware query building.
 //!
 //! A provider owns connection acquisition, type conversion, transaction behavior, and cleanup. All
