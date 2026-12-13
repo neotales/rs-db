@@ -88,3 +88,21 @@ policies with `RetryPolicy::new(max_attempts, delay)` and handle its validation
 result. Do not mix alpha-era policy types with 0.1 types. Lockstep sibling
 dependencies will change together at release; cross-repository dependencies
 remain caret requirements rather than exact sibling pins.
+
+## Ownership of automatic down operations
+
+Automatic reversal only drops objects created by unguarded creates. Table, index,
+schema, and view creates using `if_not_exists`, and views using `or_replace`, now
+return no inferred inverse. These operations may have reused or replaced an existing
+object; dropping it on rollback would destroy caller-owned state. Supply an explicit
+down definition (including the original view body for replacements), or mark the
+migration irreversible. Named CHECK replacement and typed trigger/function drops also
+require explicit down definitions.
+
+These intentional changes alter migration checksums when regenerating guarded
+creates or MSSQL plans containing view creation (`GO` batch isolation). Keep
+already-applied migration definitions immutable; use new versions for changes.
+
+`CreateView::columns` is unsupported on ClickHouse: the pinned 24.8 fixture
+requires typed column definitions, not the portable name-only alias list.
+Use an explicit native branch when typed ClickHouse view properties are needed.

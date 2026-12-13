@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::IntoFuture;
 
 use crate::local::{self, DbFuture};
-use crate::query::{Select, TableRef};
+use crate::query::TableRef;
 use crate::{DbError, Dialect, ErrorKind, QueryOptions, Row, RowLimit, TxOptions, Value};
 
 use super::SchemaPlan;
@@ -234,33 +234,42 @@ where
         ))])
     }
 
-    /// Creates a view from a compiled [`Select`] query.
+    /// Creates a view from a compiled [`crate::query::Select`] query.
     pub fn create_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<super::ViewBody>,
     ) -> LocalSchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(CreateView::new(
             view, query,
         )))])
     }
 
-    /// Creates or replaces a view from a compiled [`Select`] query where supported.
+    /// Creates a view only when missing, where supported.
+    pub fn create_view_if_not_exists(
+        self,
+        view: impl IntoSchemaTable,
+        body: impl Into<super::ViewBody>,
+    ) -> LocalSchemaChange<'a, 'session> {
+        self.change(vec![CreateView::new(view, body).if_not_exists().into()])
+    }
+
+    /// Creates or replaces a view from a compiled [`crate::query::Select`] query where supported.
     pub fn create_or_replace_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<super::ViewBody>,
     ) -> LocalSchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(
             CreateView::new(view, query).or_replace(),
         ))])
     }
 
-    /// Creates a materialized view from a compiled [`Select`] query where supported.
+    /// Creates a materialized view from a compiled [`crate::query::Select`] query where supported.
     pub fn create_materialized_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<super::ViewBody>,
     ) -> LocalSchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(
             CreateView::new(view, query).materialized(),
@@ -688,7 +697,10 @@ async fn execute_planned_local_ops_on_session(
                 finish_local_tx(tx, res).await
             }
         }
-        Dialect::Mssql if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
+        Dialect::Mssql
+            if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+                || ops.iter().any(super::compile::replaces_check) =>
+        {
             let mut tx = session.begin_async(TxOptions::default()).await?;
             let res = run_local_steps_in_tx(&mut *tx, dialect, &steps).await;
             finish_local_tx(tx, res).await
@@ -1023,9 +1035,10 @@ async fn run_local_rebuild<'s>(
     let master = sqlite_qualified(schema, "sqlite_master");
     let (create_sql, dependents, copied) =
         load_local_rebuild_metadata(runner, rebuild, &master, schema, table).await?;
+    super::sqlite::validate_dependents(&dependents)?;
 
     let definition =
-        Definition::parse(&create_sql).ok_or_else(|| DbError::new(ErrorKind::Server))?;
+        Definition::parse(&create_sql).ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
     let temporary = format!("__temp__{table}");
     let temp_qualified = sqlite_qualified(schema, &temporary);
     let table_qualified = sqlite_qualified(schema, table);

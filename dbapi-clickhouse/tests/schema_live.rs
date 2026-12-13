@@ -251,6 +251,16 @@ async fn verify_views_truncate_rename_and_drop(pool: &ClickHousePoolProvider, cl
         })
         .from(TableRef::with_schema("analytics", "events").expect("analytics.events"));
     let create_view = CreateView::new("analytics.event_kinds", view_select);
+    // Verified against 24.8: name-only table properties fail with server syntax error 62.
+    assert_eq!(
+        create_view
+            .clone()
+            .columns(["event_id", "event_kind"])
+            .to_sql(Dialect::ClickHouse)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
     for stmt in create_view.to_sql(Dialect::ClickHouse).expect("view sql") {
         ch.execute_no_count(&stmt, QueryOptions::new())
             .await

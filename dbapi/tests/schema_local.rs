@@ -32,6 +32,7 @@ struct State {
     executed: Vec<String>,
     events: Vec<String>,
     scripted_rows: Vec<Vec<Row>>,
+    fail_on: Option<String>,
 }
 
 #[derive(Clone)]
@@ -187,6 +188,9 @@ impl local::Session for MockLocalSession {
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
             record_exec(&self.state, sql);
+            if self.state.borrow().fail_on.as_deref() == Some(sql) {
+                return Err(DbError::new(ErrorKind::Constraint));
+            }
             Ok(())
         })
     }
@@ -214,6 +218,9 @@ impl<'session> local::Transaction<'session> for MockLocalTx {
     fn execute_async<'a>(&'a mut self, sql: &'a str, _options: QueryOptions) -> DbFuture<'a, u64> {
         Box::pin(async move {
             record_exec(&self.state, sql);
+            if self.state.borrow().fail_on.as_deref() == Some(sql) {
+                return Err(DbError::new(ErrorKind::Constraint));
+            }
             Ok(0)
         })
     }
@@ -249,6 +256,9 @@ impl<'session> local::Transaction<'session> for MockLocalTx {
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
             record_exec(&self.state, sql);
+            if self.state.borrow().fail_on.as_deref() == Some(sql) {
+                return Err(DbError::new(ErrorKind::Constraint));
+            }
             Ok(())
         })
     }
@@ -266,6 +276,51 @@ impl<'session> local::Transaction<'session> for MockLocalTx {
             Ok(())
         })
     }
+}
+
+#[test]
+fn mssql_check_replacement_is_atomic_and_reuses_caller_transaction() {
+    use neotales_dbapi::schema::AlterTable;
+    block_on(async {
+        let pool = MockLocalPool::new(Dialect::Mssql);
+        pool.state.borrow_mut().fail_on =
+            Some("alter table [t] add constraint [rule] check (([x] > 1))".to_owned());
+        let mut session = local::Pool::acquire_async(&pool).await.unwrap();
+        let replacement = || AlterTable::replace_check("t", "rule", col("x").gt(1));
+        assert_eq!(
+            session.schema().op(replacement()).await.unwrap_err().kind(),
+            ErrorKind::Constraint
+        );
+        assert_eq!(
+            pool.events(),
+            [
+                "begin",
+                "exec:alter table [t] drop constraint [rule]",
+                "exec:alter table [t] add constraint [rule] check (([x] > 1))",
+                "rollback",
+            ]
+        );
+        pool.state.borrow_mut().events.clear();
+        let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+        assert_eq!(
+            tx.schema().op(replacement()).await.unwrap_err().kind(),
+            ErrorKind::Constraint
+        );
+        assert_eq!(pool.events().iter().filter(|e| *e == "begin").count(), 1);
+        assert!(
+            !pool
+                .events()
+                .iter()
+                .any(|e| e == "commit" || e == "rollback")
+        );
+        tx.rollback_async().await.unwrap();
+        assert_eq!(pool.events().last().unwrap(), "rollback");
+        pool.state.borrow_mut().events.clear();
+        pool.state.borrow_mut().fail_on = None;
+        session.schema().op(replacement()).await.unwrap();
+        assert_eq!(pool.events().first().unwrap(), "begin");
+        assert_eq!(pool.events().last().unwrap(), "commit");
+    });
 }
 
 fn row(pairs: &[(&str, Value)]) -> Row {

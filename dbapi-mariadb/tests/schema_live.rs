@@ -304,6 +304,7 @@ async fn mariadb_schema_builder_live_contract() {
     verify_create_and_introspect(&pool).await;
     verify_alter_and_drop(&pool).await;
     verify_views_and_truncate(&pool).await;
+    verify_check_replacement(&pool).await;
 
     let plan = SchemaBuilder::new()
         .create("plan_items", |t| {
@@ -331,4 +332,56 @@ async fn mariadb_schema_builder_live_contract() {
     );
 
     MariaDbPoolProvider::close(&pool).await;
+}
+
+async fn verify_check_replacement(pool: &MariaDbPoolProvider) {
+    pool.schema()
+        .create("check_items", |b| {
+            b.integer("value");
+            b.check("positive", col("value").gt(0));
+        })
+        .await
+        .unwrap();
+    pool.execute_async("insert into check_items values (5)", QueryOptions::new())
+        .await
+        .unwrap();
+    pool.schema()
+        .op(AlterTable::replace_check(
+            "check_items",
+            "positive",
+            col("value").gt(1),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        pool.schema()
+            .op(AlterTable::replace_check(
+                "check_items",
+                "positive",
+                col("value").gt(9)
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.execute_async("insert into check_items values (1)", QueryOptions::new())
+            .await
+            .is_err()
+    );
+    pool.execute_async("insert into check_items values (2)", QueryOptions::new())
+        .await
+        .unwrap();
+    pool.schema()
+        .create_view_if_not_exists(
+            "check_view",
+            ViewBody::trusted_sql("select value from check_items"),
+        )
+        .await
+        .unwrap();
+    pool.schema()
+        .create_view_if_not_exists("check_view", ViewBody::trusted_sql("select 99"))
+        .await
+        .unwrap();
+    pool.schema().drop_view("check_view").await.unwrap();
+    pool.schema().drop("check_items").await.unwrap();
 }

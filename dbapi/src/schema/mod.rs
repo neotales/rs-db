@@ -26,7 +26,6 @@
 use std::fmt;
 use std::future::IntoFuture;
 
-use crate::query::Select;
 use crate::query::fluent::QueryTarget;
 use crate::{
     DbError, DbFuture, Dialect, ErrorKind, Pool, QueryOptions, RowLimit, Session, Transaction,
@@ -43,13 +42,16 @@ pub mod local;
 mod mssql;
 mod sqlite;
 
+mod drops;
 pub use blueprint::{
     AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable, CreateView,
     Deferral, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
     ForeignColumns, ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind,
     IndexRef, IntoColumns, IntoIndexName, IntoSchemaTable, Lock, PartialIndexFallback,
-    ReferentialAction, RenameIndex, RenameTable, SchemaOp, Timestamps, TruncateTable,
+    ReferentialAction, RenameIndex, RenameTable, SchemaOp, Timestamps, TruncateTable, ViewBody,
+    create_view, drop_view,
 };
+pub use drops::{DropFunction, DropTrigger, PgArgType, drop_function, drop_trigger};
 pub use inspect::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, TypeKind, UserTypeInfo, ViewInfo,
 };
@@ -94,12 +96,13 @@ use sqlite::SqliteTask;
 pub mod prelude {
     pub use super::{
         AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable,
-        CreateView, DialectBranch, DialectSql, DropColumns, DropIndex, DropSchema, DropTable,
-        DropView, EnsureExtension, ForeignKeyDefinition, IndexColumn, IndexDefinition,
-        IndexDirection, IndexKind, Lock, PartialIndexFallback, ReferentialAction, RenameIndex,
-        RenameTable, Schema, SchemaBuilder, SchemaCompileOptions, SchemaOp, SchemaOpPreview,
-        SchemaOperationPreview, SchemaPlan, SchemaPlanPreview, TruncateTable, TrustedScriptPreview,
-        check,
+        CreateView, DialectBranch, DialectSql, DropColumns, DropFunction, DropIndex, DropSchema,
+        DropTable, DropTrigger, DropView, EnsureExtension, ForeignKeyDefinition, IndexColumn,
+        IndexDefinition, IndexDirection, IndexKind, Lock, PartialIndexFallback, PgArgType,
+        ReferentialAction, RenameIndex, RenameTable, Schema, SchemaBuilder, SchemaCompileOptions,
+        SchemaOp, SchemaOpPreview, SchemaOperationPreview, SchemaPlan, SchemaPlanPreview,
+        TruncateTable, TrustedScriptPreview, ViewBody, check, create_view, drop_function,
+        drop_trigger, drop_view,
     };
     pub use crate::query::{Expr, TableRef, prelude::col};
     pub use crate::{DialectSwitch, PoolQueryExt, SessionQueryExt, TransactionQueryExt};
@@ -210,6 +213,22 @@ impl std::fmt::Debug for SchemaOpPreview {
 }
 
 impl SchemaPlan {
+    /// Creates an empty plan.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+    /// Appends a standalone operation.
+    #[must_use]
+    pub fn with(mut self, op: impl Into<SchemaOp>) -> Self {
+        self.ops.push(op.into());
+        self
+    }
+    /// Creates a fluent schema builder.
+    #[must_use]
+    pub fn builder() -> SchemaBuilder {
+        SchemaBuilder::new()
+    }
     /// Classifies every operation without a connection; static APIs remain strict.
     ///
     /// Live application uses default compile options, not the options passed here.
@@ -338,11 +357,10 @@ impl SchemaPlan {
         dialect: Dialect,
         options: &SchemaCompileOptions,
     ) -> Result<String, DbError> {
-        if !self
-            .ops
-            .iter()
-            .any(|op| matches!(op, SchemaOp::DialectSql(_)))
-        {
+        if !self.ops.iter().any(|op| {
+            matches!(op, SchemaOp::DialectSql(_))
+                || (dialect == Dialect::Mssql && matches!(op, SchemaOp::CreateView(_)))
+        }) {
             return Ok(join_sql_script(
                 &self.to_sql_with_options(dialect, options)?,
             ));
@@ -351,15 +369,20 @@ impl SchemaPlan {
         for op in &self.ops {
             steps.extend(compile::plan_with_options(dialect, op, options)?);
         }
-        let isolated = steps.iter().any(|s| {
-            matches!(
-                s,
-                Step::Trusted {
-                    batch_isolated: true,
-                    ..
-                }
-            )
-        });
+        let isolated = (dialect == Dialect::Mssql
+            && self
+                .ops
+                .iter()
+                .any(|op| matches!(op, SchemaOp::CreateView(_))))
+            || steps.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::Trusted {
+                        batch_isolated: true,
+                        ..
+                    }
+                )
+            });
         if isolated {
             for step in &steps {
                 if let Step::Sql(sql) = step {
@@ -663,21 +686,39 @@ impl SchemaBuilder {
         self.op(RenameIndex::new(table, from, to))
     }
 
-    /// Appends a view backed by a typed [`Select`] query.
+    /// Appends a view backed by a typed [`crate::query::Select`] query.
     #[must_use]
-    pub fn create_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+    pub fn create_view(self, view: impl IntoSchemaTable, query: impl Into<ViewBody>) -> Self {
         self.op(CreateView::new(view, query))
+    }
+
+    /// Appends a conditional view create without taking ownership of a pre-existing view.
+    #[must_use]
+    pub fn create_view_if_not_exists(
+        self,
+        view: impl IntoSchemaTable,
+        body: impl Into<ViewBody>,
+    ) -> Self {
+        self.op(CreateView::new(view, body).if_not_exists())
     }
 
     /// Appends a `CREATE OR REPLACE VIEW` operation where supported.
     #[must_use]
-    pub fn create_or_replace_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+    pub fn create_or_replace_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: impl Into<ViewBody>,
+    ) -> Self {
         self.op(CreateView::new(view, query).or_replace())
     }
 
     /// Appends a `CREATE MATERIALIZED VIEW` operation where supported (PostgreSQL, `ClickHouse`).
     #[must_use]
-    pub fn create_materialized_view(self, view: impl IntoSchemaTable, query: Select) -> Self {
+    pub fn create_materialized_view(
+        self,
+        view: impl IntoSchemaTable,
+        query: impl Into<ViewBody>,
+    ) -> Self {
         self.op(CreateView::new(view, query).materialized())
     }
 
@@ -921,33 +962,42 @@ where
         ))])
     }
 
-    /// Creates a view backed by a typed [`Select`] AST.
+    /// Creates a view backed by a typed [`crate::query::Select`] AST.
     pub fn create_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<ViewBody>,
     ) -> SchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(CreateView::new(
             view, query,
         )))])
     }
 
-    /// Creates or replaces a view backed by a typed [`Select`] AST where supported.
+    /// Creates a view only when missing, where supported.
+    pub fn create_view_if_not_exists(
+        self,
+        view: impl IntoSchemaTable,
+        body: impl Into<ViewBody>,
+    ) -> SchemaChange<'a, 'session> {
+        self.change(vec![CreateView::new(view, body).if_not_exists().into()])
+    }
+
+    /// Creates or replaces a view backed by a typed [`crate::query::Select`] AST where supported.
     pub fn create_or_replace_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<ViewBody>,
     ) -> SchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(
             CreateView::new(view, query).or_replace(),
         ))])
     }
 
-    /// Creates a materialized view backed by a typed [`Select`] AST where supported.
+    /// Creates a materialized view backed by a typed [`crate::query::Select`] AST where supported.
     pub fn create_materialized_view(
         self,
         view: impl IntoSchemaTable,
-        query: Select,
+        query: impl Into<ViewBody>,
     ) -> SchemaChange<'a, 'session> {
         self.change(vec![SchemaOp::CreateView(Box::new(
             CreateView::new(view, query).materialized(),
@@ -1338,7 +1388,10 @@ async fn execute_planned_ops_on_session(
                 }
             }
         }
-        Dialect::Mssql if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
+        Dialect::Mssql
+            if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+                || ops.iter().any(compile::replaces_check) =>
+        {
             let mut tx = session.begin_async(TxOptions::default()).await?;
             match run_steps_in_tx(&mut *tx, dialect, &steps).await {
                 Ok(()) => tx.commit_async().await,

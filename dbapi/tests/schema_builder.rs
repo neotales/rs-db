@@ -374,7 +374,6 @@ fn wp1_physical_index_inverses() {
             .unique()
             .where_expr(col("live").eq(true)),
         CreateIndex::new("files", "path").unique().include(["live"]),
-        CreateIndex::new("files", "path").unique().if_not_exists(),
     ] {
         let inverse = SchemaOp::from(index)
             .reverse()
@@ -383,6 +382,11 @@ fn wp1_physical_index_inverses() {
             .unwrap();
         assert!(inverse[0].starts_with("drop index"));
     }
+    assert!(
+        SchemaOp::from(CreateIndex::new("files", "path").unique().if_not_exists())
+            .reverse()
+            .is_none()
+    );
     let true_constraint = SchemaOp::from(CreateIndex::new("files", "path").unique())
         .reverse()
         .unwrap();
@@ -1010,7 +1014,7 @@ fn schema_builder_plan_and_automatic_down_scripts() {
     );
 
     let plan = SchemaBuilder::new()
-        .create_schema_if_not_exists("app")
+        .create_schema("app")
         .create("app.users", |t| {
             t.id();
             t.string("email").unique();
@@ -1043,7 +1047,7 @@ fn schema_builder_plan_and_automatic_down_scripts() {
         .expect("up and down scripts");
     let down = down.expect("reversible down script");
 
-    assert!(up.contains("create schema if not exists \"app\";"));
+    assert!(up.contains("create schema \"app\";"));
     assert!(up.contains("create table \"app\".\"users\""));
 
     // Down script must reverse order: rename_table back, drop view, rename index back,

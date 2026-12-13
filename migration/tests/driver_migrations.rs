@@ -172,9 +172,10 @@ fn skipped_and_invalid_direction_are_not_ledger_definitions() {
 }
 
 #[test]
-fn pre_wave4_scripts_and_checksums_are_byte_identical() {
+fn wave5_intentionally_changes_guarded_down_and_mssql_view_batches() {
     use neotales_dbapi::query::{Select, SelectItem, TableRef, prelude::col};
-    // Captured by executing the compiler at b4e45fd, not regenerated expectations.
+    // The old checksum literals were captured at b4e45fd. Wave 5 deliberately
+    // changes guarded ownership and MSSQL view batch boundaries.
     let guarded = SchemaMigration::new(11, "guarded", |b| {
         b.create_if_not_exists("items", |t| {
             t.integer("id");
@@ -182,15 +183,16 @@ fn pre_wave4_scripts_and_checksums_are_byte_identical() {
     })
     .compile(SchemaDialect::Sqlite)
     .unwrap();
-    let frozen = Migration::new(
+    let expected = Migration::new(
         11,
         "guarded",
         "create table if not exists \"items\" (\"id\" integer not null);",
-        Some("drop table if exists \"items\";".to_owned()),
+        None,
     )
     .unwrap();
-    assert_eq!(guarded, frozen);
-    assert_eq!(
+    assert_eq!(guarded, expected);
+    assert!(guarded.down().is_none());
+    assert_ne!(
         guarded.checksum(),
         "73ad9dc8ff317b8203a1a610aaeacea16abb70041d328d5c901409c5940c1249"
     );
@@ -212,11 +214,11 @@ fn pre_wave4_scripts_and_checksums_are_byte_identical() {
     })
     .compile(SchemaDialect::Mssql)
     .unwrap();
-    let frozen = Migration::new(12, "neighbors",
-        "create table [source] ([id] int not null);\ncreate view [head] as SELECT [id] FROM [source];\ncreate table [tail] ([id] int not null);",
+    let expected = Migration::new(12, "neighbors",
+        "create table [source] ([id] int not null)\nGO\ncreate view [head] as SELECT [id] FROM [source]\nGO\ncreate table [tail] ([id] int not null)",
         Some("drop table if exists [tail];\ndrop view if exists [head];\ndrop table if exists [source];".to_owned())).unwrap();
-    assert_eq!(views, frozen);
-    assert_eq!(
+    assert_eq!(views, expected);
+    assert_ne!(
         views.checksum(),
         "869eca367a22590cf2b2f3c4c924d7e2856aa51f9536f2271cf9e199045da2fd"
     );

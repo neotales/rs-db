@@ -19,6 +19,10 @@ use super::blueprint::{
 };
 use super::sqlite::{Rebuild, SqliteTask};
 
+pub(crate) fn replaces_check(op: &SchemaOp) -> bool {
+    matches!(op, SchemaOp::AlterTable(alter) if alter.blueprint.commands.iter().any(|c| matches!(c, Command::ReplaceCheck { .. })))
+}
+
 #[derive(Clone)]
 pub(crate) enum Step {
     Sql(String),
@@ -210,6 +214,8 @@ impl Compiler {
             return Ok(());
         }
         match op {
+            SchemaOp::DropTrigger(drop) => self.compile_drop_trigger(drop),
+            SchemaOp::DropFunction(drop) => self.compile_drop_function(drop),
             SchemaOp::DialectSql(_) => unreachable!(),
             SchemaOp::CreateTable(create) => self.compile_create_table(create),
             SchemaOp::AlterTable(alter) => self.compile_alter_table(alter),
@@ -686,9 +692,22 @@ impl Compiler {
                         .push(self.compile_check_clause(name, condition)?);
                 }
                 Command::DropPrimary => rebuild.drop_primary = true,
+                Command::ReplaceCheck { name, condition } => {
+                    rebuild
+                        .constraints
+                        .push(self.compile_check_clause(name, condition)?);
+                    rebuild
+                        .dropped
+                        .push((name.clone(), super::sqlite::ConstraintKind::Check));
+                }
                 Command::DropForeign(name) | Command::DropCheck(name) => {
                     validate_name(name)?;
-                    rebuild.dropped.push(name.clone());
+                    let kind = if matches!(cmd, Command::DropCheck(_)) {
+                        super::sqlite::ConstraintKind::Check
+                    } else {
+                        super::sqlite::ConstraintKind::Foreign
+                    };
+                    rebuild.dropped.push((name.clone(), kind));
                 }
                 c if sqlite_command_rebuilds(c) => {}
                 c => in_place.push(c),
@@ -892,6 +911,9 @@ impl Compiler {
                 self.sql(sql);
             }
             Command::Check { name, condition } => {
+                if self.dialect == Dialect::ClickHouse {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
                 self.sql(format!(
                     "alter table {table_sql} add {}",
                     self.compile_check_clause(name, condition)?
@@ -925,6 +947,27 @@ impl Compiler {
             }
             Command::DropCheck(name) => {
                 self.compile_drop_check_command(&table_sql, name)?;
+            }
+            Command::ReplaceCheck { name, condition } => {
+                let clause = self.compile_check_clause(name, condition)?;
+                if self.dialect == Dialect::ClickHouse {
+                    return Err(DbError::new(ErrorKind::Unsupported));
+                }
+                let keyword = if self.dialect == Dialect::MySql {
+                    "check"
+                } else {
+                    "constraint"
+                };
+                let drop = format!(
+                    "alter table {table_sql} drop {keyword} {}",
+                    self.quote(name)
+                );
+                if self.dialect == Dialect::Mssql {
+                    self.sql(drop);
+                    self.sql(format!("alter table {table_sql} add {clause}"));
+                } else {
+                    self.sql(format!("{drop}, add {clause}"));
+                }
             }
             Command::RenameIndex { from, to } => {
                 self.emit_rename_index(&bp.table, from, to)?;
@@ -1040,7 +1083,8 @@ impl Compiler {
         validate_name(name)?;
         let q = self.quote(name);
         match self.dialect {
-            Dialect::MySql | Dialect::ClickHouse => {
+            Dialect::ClickHouse => Err(DbError::new(ErrorKind::Unsupported)),
+            Dialect::MySql => {
                 self.sql(format!("alter table {table_sql} drop check {q}"));
                 Ok(())
             }
@@ -1172,9 +1216,52 @@ impl Compiler {
         self.emit_rename_index(&rename.table, &rename.from, &rename.to)
     }
 
+    fn view_definition(&self, view: &CreateView) -> Result<(String, String), DbError> {
+        if view.or_replace && view.if_not_exists {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        let mut view_sql = self.table_sql(&view.view)?;
+        if let Some(columns) = &view.columns {
+            ensure_non_empty(columns)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for column in columns {
+                validate_name(column)?;
+                if !seen.insert(column.to_ascii_lowercase()) {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+            }
+            if let super::blueprint::ViewQuery::Select(query) = &view.query.0
+                && query.overrides.is_empty()
+                && !query.items.is_empty()
+                && query
+                    .items
+                    .iter()
+                    .all(|item| matches!(item, crate::query::SelectItem::Expr { expr, .. }
+                        if !matches!(expr, Expr::Raw { .. } | Expr::ByDialect { .. } | Expr::Wildcard)))
+                && query.items.len() != columns.len()
+            {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+            // The pinned ClickHouse 24.8 grammar requires types in table properties.
+            // Name-only aliases are not accepted; never silently omit the caller's list.
+            if self.dialect == Dialect::ClickHouse {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            write!(view_sql, " ({})", self.join_quoted_columns(columns)).expect("String write");
+        }
+        let select_sql = match &view.query.0 {
+            super::blueprint::ViewQuery::Select(query) => {
+                render_select_literals(self.sql_dialect, query)?
+            }
+            super::blueprint::ViewQuery::Trusted(sql) => {
+                crate::bind::compile_view_fragment(sql, self.dialect)?
+            }
+        };
+        Ok((view_sql, select_sql))
+    }
+
     fn compile_create_view(&mut self, view: &CreateView) -> Result<(), DbError> {
-        let view_sql = self.table_sql(&view.view)?;
-        let select_sql = render_select_literals(self.sql_dialect, &view.query)?;
+        let (view_sql, select_sql) = self.view_definition(view)?;
         match self.dialect {
             Dialect::Postgres => {
                 if view.materialized && view.or_replace {
@@ -1198,11 +1285,18 @@ impl Compiler {
                 ));
             }
             Dialect::MySql | Dialect::MariaDb => {
-                if view.materialized || view.if_not_exists {
+                if view.materialized || (view.if_not_exists && self.dialect == Dialect::MySql) {
                     return Err(DbError::new(ErrorKind::Unsupported));
                 }
                 let or_rep = if view.or_replace { "or replace " } else { "" };
-                self.sql(format!("create {or_rep}view {view_sql} as {select_sql}"));
+                let if_ne = if view.if_not_exists {
+                    "if not exists "
+                } else {
+                    ""
+                };
+                self.sql(format!(
+                    "create {or_rep}view {if_ne}{view_sql} as {select_sql}"
+                ));
             }
             Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
                 if view.materialized || view.or_replace {
@@ -1227,28 +1321,100 @@ impl Compiler {
                 self.sql(format!("{kw} {view_sql} as {select_sql}"));
             }
             Dialect::ClickHouse => {
-                let mat = if view.materialized {
-                    "materialized "
-                } else {
-                    ""
-                };
-                let or_rep = if view.or_replace && !view.materialized {
-                    "or replace "
-                } else if view.or_replace {
+                if view.materialized {
                     return Err(DbError::new(ErrorKind::Unsupported));
-                } else {
-                    ""
-                };
+                }
+                let or_rep = if view.or_replace { "or replace " } else { "" };
                 let if_ne = if view.if_not_exists {
                     "if not exists "
                 } else {
                     ""
                 };
                 self.sql(format!(
-                    "create {or_rep}{mat}view {if_ne}{view_sql} as {select_sql}"
+                    "create {or_rep}view {if_ne}{view_sql} as {select_sql}"
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn compile_drop_trigger(&mut self, drop: &super::DropTrigger) -> Result<(), DbError> {
+        validate_table_ref(&drop.name)?;
+        let guard = if drop.if_exists { "if exists " } else { "" };
+        if self.dialect == Dialect::ClickHouse {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        let sql = if self.dialect == Dialect::Postgres {
+            if drop.name.schema.is_some() {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+            let table = drop
+                .table
+                .as_ref()
+                .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+            format!(
+                "drop trigger {guard}{} on {}",
+                self.quote(drop.name.table.as_str()),
+                self.table_sql(table)?
+            )
+        } else {
+            if drop.table.is_some() {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            format!("drop trigger {guard}{}", self.table_sql(&drop.name)?)
+        };
+        self.sql(sql);
+        Ok(())
+    }
+
+    fn compile_drop_function(&mut self, drop: &super::DropFunction) -> Result<(), DbError> {
+        validate_table_ref(&drop.name)?;
+        let mut args = Vec::new();
+        if let Some(signature) = &drop.signature {
+            for arg in signature {
+                let components = arg.name.split('.').collect::<Vec<_>>();
+                for component in &components {
+                    validate_name(component)?;
+                    let mut chars = component.chars();
+                    if !chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                        || !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                }
+                let mut name = components
+                    .into_iter()
+                    .map(|c| self.quote(c))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if arg.array {
+                    name.push_str("[]");
+                }
+                args.push(name);
+            }
+        }
+        if self.is_sqlite_family()
+            || (self.dialect != Dialect::Postgres && (drop.signature.is_some() || drop.cascade))
+            || (self.dialect == Dialect::ClickHouse && drop.name.schema.is_some())
+        {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        if self.dialect == Dialect::Postgres && drop.signature.is_none() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        let name = if self.dialect == Dialect::ClickHouse {
+            self.quote(drop.name.table.as_str())
+        } else {
+            self.table_sql(&drop.name)?
+        };
+        let signature = if self.dialect == Dialect::Postgres {
+            format!("({})", args.join(", "))
+        } else {
+            String::new()
+        };
+        let guard = if drop.if_exists { "if exists " } else { "" };
+        let cascade = if drop.cascade { " cascade" } else { "" };
+        self.sql(format!("drop function {guard}{name}{signature}{cascade}"));
         Ok(())
     }
 
@@ -2358,6 +2524,29 @@ impl Compiler {
     }
 
     fn validate_blueprint(&self, bp: &Blueprint) -> Result<(), DbError> {
+        let mut checks = std::collections::BTreeMap::new();
+        for cmd in &bp.commands {
+            let (name, action) = match cmd {
+                Command::Check { name, condition } => {
+                    self.compile_check_clause(name, condition)?;
+                    (name, 1)
+                }
+                Command::DropCheck(name) => (name, 2),
+                Command::ReplaceCheck { name, condition } => {
+                    self.compile_check_clause(name, condition)?;
+                    (name, 3)
+                }
+                _ => continue,
+            };
+            validate_name(name)?;
+            let key = name.to_ascii_lowercase();
+            // The only repeated target permitted is an explicit drop followed by add.
+            if let Some(previous) = checks.insert(key, action)
+                && !(previous == 2 && action == 1)
+            {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
         for column in &bp.columns {
             validate_name(&column.name)?;
             if column.indexed_string && matches!(column.kind, ColumnType::String(0)) {
@@ -2483,6 +2672,7 @@ fn sqlite_command_rebuilds(cmd: &Command) -> bool {
             | Command::DropPrimary
             | Command::DropForeign(_)
             | Command::DropCheck(_)
+            | Command::ReplaceCheck { .. }
     ) || matches!(cmd, Command::Index(idx) if idx.kind == IndexKind::Primary)
 }
 

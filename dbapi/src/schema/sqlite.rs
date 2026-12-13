@@ -26,8 +26,24 @@ pub(crate) struct Rebuild {
     pub(crate) changed: Vec<(String, String)>,
     pub(crate) generated: Vec<String>,
     pub(crate) constraints: Vec<String>,
-    pub(crate) dropped: Vec<String>,
+    pub(crate) dropped: Vec<(String, ConstraintKind)>,
     pub(crate) drop_primary: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConstraintKind {
+    Check,
+    Foreign,
+}
+
+/// Catalog trigger bodies cannot be replayed through ordinary single-statement execution.
+pub(super) fn validate_dependents(dependents: &[String]) -> Result<(), DbError> {
+    for sql in dependents {
+        // Ordinary indexes have no separators either. Fail closed for catalog programs.
+        crate::bind::compile_raw_fragment(sql.trim_end_matches(';'), &[], Dialect::Sqlite, 0)
+            .map_err(|_| DbError::new(ErrorKind::Unsupported))?;
+    }
+    Ok(())
 }
 
 impl Rebuild {
@@ -330,9 +346,10 @@ async fn run_rebuild<'s>(
 
     let (create_sql, dependents, copied) =
         load_rebuild_metadata(runner, rebuild, &master, schema, table).await?;
+    validate_dependents(&dependents)?;
 
     let definition =
-        Definition::parse(&create_sql).ok_or_else(|| DbError::new(ErrorKind::Server))?;
+        Definition::parse(&create_sql).ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
     let temporary = format!("__temp__{table}");
     let temp_qualified = sqlite_qualified(schema, &temporary);
     let table_qualified = sqlite_qualified(schema, table);
@@ -619,14 +636,42 @@ impl<'s> Definition<'s> {
                 return Err(DbError::new(ErrorKind::Server));
             }
         }
-        for name in &rebuild.dropped {
-            let prev = constraints.len();
-            constraints.retain(|c| {
-                !constraint_name(c).is_some_and(|existing| existing.eq_ignore_ascii_case(name))
-            });
-            if constraints.len() == prev {
-                return Err(DbError::new(ErrorKind::Server));
+        for (name, kind) in &rebuild.dropped {
+            let expected = match kind {
+                ConstraintKind::Check => "check",
+                ConstraintKind::Foreign => "foreign",
+            };
+            // Inline constraints are deliberately outside the rebuild target grammar.
+            if self.columns.iter().any(|column| {
+                let tokens = words(column).collect::<Vec<_>>();
+                tokens.windows(3).any(|w| {
+                    w[0].eq_ignore_ascii_case("constraint")
+                        && w[1].eq_ignore_ascii_case(name)
+                        && w[2].eq_ignore_ascii_case(expected)
+                })
+            }) {
+                return Err(DbError::new(ErrorKind::Unsupported));
             }
+            let matching = constraints
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let mut tokens = words(c);
+                    let named = tokens
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("constraint"))
+                        && tokens.next().is_some_and(|s| s.eq_ignore_ascii_case(name));
+                    named
+                        && tokens
+                            .next()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            if matching.len() != 1 {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            constraints.remove(matching[0]);
         }
 
         let all_defs: Vec<&str> = columns
@@ -681,15 +726,6 @@ fn is_primary_key(constraint: &str) -> bool {
         first = w.next();
     }
     first.is_some_and(|word| word.eq_ignore_ascii_case("primary"))
-}
-
-fn constraint_name(constraint: &str) -> Option<String> {
-    let mut w = words(constraint);
-    if w.next()?.eq_ignore_ascii_case("constraint") {
-        w.next()
-    } else {
-        None
-    }
 }
 
 fn leading_name(def: &str) -> String {

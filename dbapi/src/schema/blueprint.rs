@@ -1174,14 +1174,31 @@ pub(crate) struct TableOptions {
 pub(crate) enum Command {
     Index(IndexDefinition),
     Foreign(ForeignKeyDefinition),
-    Check { name: String, condition: Expr },
+    Check {
+        name: String,
+        condition: Expr,
+    },
     DropColumns(DropColumns),
-    RenameColumn { from: String, to: String },
+    RenameColumn {
+        from: String,
+        to: String,
+    },
     DropPrimary,
-    DropIndex { kind: IndexKind, name: String },
+    DropIndex {
+        kind: IndexKind,
+        name: String,
+    },
     DropForeign(String),
     DropCheck(String),
-    RenameIndex { from: String, to: String },
+    /// Replaces one existing named CHECK without inferring its old expression.
+    ReplaceCheck {
+        name: String,
+        condition: Expr,
+    },
+    RenameIndex {
+        from: String,
+        to: String,
+    },
 }
 
 /// Fluent Laravel-style definition of columns, indexes, and constraints for `create` or `alter`.
@@ -1195,6 +1212,30 @@ pub struct Blueprint {
 }
 
 impl Blueprint {
+    /// Creates a standalone view (not a table command).
+    pub fn create_view(view: impl IntoSchemaTable, body: impl Into<ViewBody>) -> CreateView {
+        create_view(view, body)
+    }
+
+    /// Drops a standalone view (not a table command).
+    pub fn drop_view(view: impl IntoSchemaTable) -> DropView {
+        drop_view(view)
+    }
+
+    /// Adds a named CHECK, an alias for [`Self::check`].
+    pub fn add_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) -> &mut Self {
+        self.check(name, expr);
+        self
+    }
+
+    /// Replaces a named CHECK on an existing table.
+    pub fn replace_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) -> &mut Self {
+        self.commands.push(Command::ReplaceCheck {
+            name: name.into(),
+            condition: expr.into_expr(),
+        });
+        self
+    }
     /// Creates an empty [`Blueprint`] targeting `table` with default microsecond time precision (6).
     #[must_use]
     pub fn for_table(table: impl IntoSchemaTable) -> Self {
@@ -1936,6 +1977,34 @@ pub struct AlterTable {
 }
 
 impl AlterTable {
+    /// Adds a named CHECK to an existing table.
+    pub fn add_check(
+        table: impl IntoSchemaTable,
+        name: impl Into<String>,
+        expr: impl IntoExpr,
+    ) -> Self {
+        Self::new(table, |b| {
+            b.add_check(name, expr);
+        })
+    }
+
+    /// Drops a named CHECK from an existing table.
+    pub fn drop_check(table: impl IntoSchemaTable, name: impl Into<String>) -> Self {
+        Self::new(table, |b| {
+            b.drop_check(name);
+        })
+    }
+
+    /// Replaces a named CHECK on an existing table.
+    pub fn replace_check(
+        table: impl IntoSchemaTable,
+        name: impl Into<String>,
+        expr: impl IntoExpr,
+    ) -> Self {
+        Self::new(table, |b| {
+            b.replace_check(name, expr);
+        })
+    }
     /// Creates an `ALTER TABLE` statement builder for `table`.
     #[must_use]
     pub fn new(table: impl IntoSchemaTable, define: impl FnOnce(&mut Blueprint)) -> Self {
@@ -2299,27 +2368,75 @@ impl RenameIndex {
     }
 }
 
-/// Standalone `CREATE [OR REPLACE] [MATERIALIZED] VIEW` builder backed by a typed [`Select`].
+/// Opaque view query, either a typed SELECT or explicitly trusted SQL.
+#[derive(Clone)]
+pub struct ViewBody(pub(crate) ViewQuery);
+
+#[derive(Clone)]
+pub(crate) enum ViewQuery {
+    Select(Box<Select>),
+    Trusted(String),
+}
+
+impl std::fmt::Debug for ViewBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ViewBody([redacted sql])")
+    }
+}
+
+impl ViewBody {
+    /// Trusts a query fragment. Dialect lexical validation occurs during compilation.
+    pub fn trusted_sql(sql: impl Into<String>) -> Self {
+        Self(ViewQuery::Trusted(sql.into()))
+    }
+}
+
+impl From<Select> for ViewBody {
+    fn from(query: Select) -> Self {
+        Self(ViewQuery::Select(Box::new(query)))
+    }
+}
+
+/// Creates an ordinary view.
+pub fn create_view(view: impl IntoSchemaTable, body: impl Into<ViewBody>) -> CreateView {
+    CreateView::new(view, body)
+}
+
+/// Drops an ordinary view.
+pub fn drop_view(view: impl IntoSchemaTable) -> DropView {
+    DropView::new(view)
+}
+
+/// Standalone `CREATE [OR REPLACE] [MATERIALIZED] VIEW` builder.
 #[derive(Clone, Debug)]
 pub struct CreateView {
     pub(crate) view: TableRef,
-    pub(crate) query: Select,
+    pub(crate) query: ViewBody,
+    pub(crate) columns: Option<Vec<String>>,
     pub(crate) or_replace: bool,
     pub(crate) if_not_exists: bool,
     pub(crate) materialized: bool,
 }
 
 impl CreateView {
-    /// Creates a `CREATE VIEW` builder from a [`Select`] AST.
+    /// Creates a view from a [`Select`] AST or explicitly trusted [`ViewBody`].
     #[must_use]
-    pub fn new(view: impl IntoSchemaTable, query: Select) -> Self {
+    pub fn new(view: impl IntoSchemaTable, query: impl Into<ViewBody>) -> Self {
         Self {
             view: view.into_schema_table(),
-            query,
+            query: query.into(),
+            columns: None,
             or_replace: false,
             if_not_exists: false,
             materialized: false,
         }
+    }
+
+    /// Sets the view's explicit column aliases.
+    #[must_use]
+    pub fn columns(mut self, columns: impl IntoColumns) -> Self {
+        self.columns = Some(columns.into_columns());
+        self
     }
 
     /// Uses `CREATE OR REPLACE VIEW` (or `CREATE OR ALTER VIEW` on MSSQL).
@@ -2336,7 +2453,7 @@ impl CreateView {
         self
     }
 
-    /// Creates a `MATERIALIZED VIEW` on PostgreSQL or `ClickHouse`.
+    /// Creates a `MATERIALIZED VIEW` on PostgreSQL.
     #[must_use]
     pub const fn materialized(mut self) -> Self {
         self.materialized = true;
@@ -2529,6 +2646,10 @@ impl EnsureExtension {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum SchemaOp {
+    /// Drops a stored trigger.
+    DropTrigger(super::DropTrigger),
+    /// Drops a stored function.
+    DropFunction(super::DropFunction),
     /// Create a new table.
     CreateTable(Box<CreateTable>),
     /// Alter an existing table.
@@ -2582,7 +2703,11 @@ impl SchemaOp {
         match self {
             // An ordinary DROP can resolve to a permanent namesake, even without a default
             // schema. Temporary objects therefore require an explicit caller-owned teardown.
-            Self::CreateTable(create) if create.blueprint.options.temporary => None,
+            Self::CreateTable(create)
+                if create.blueprint.options.temporary || create.blueprint.options.if_not_exists =>
+            {
+                None
+            }
             Self::CreateTable(create) => Some(Self::DropTable(
                 DropTable::new(&create.blueprint.table).if_exists(),
             )),
@@ -2595,6 +2720,7 @@ impl SchemaOp {
                     .or_else(|| rename.source_namespace.clone());
                 Some(Self::RenameTable(inverse))
             }
+            Self::CreateIndex(create) if create.index.if_not_exists => None,
             Self::CreateIndex(create) => {
                 let mut drop = if let Some(name) = &create.index.name {
                     DropIndex::new(&create.table, name.as_str())
@@ -2619,18 +2745,21 @@ impl SchemaOp {
                 &rename.to,
                 &rename.from,
             ))),
+            Self::CreateView(view) if view.or_replace || view.if_not_exists => None,
             Self::CreateView(view) => {
                 let mut drop = DropView::new(&view.view).if_exists();
                 drop.materialized = view.materialized;
                 Some(Self::DropView(drop))
             }
-            Self::CreateSchema(schema) if schema.error.is_none() => Some(Self::DropSchema(
-                DropSchema::new(schema.name.as_str()).if_exists(),
-            )),
+            Self::CreateSchema(schema) if schema.error.is_none() && !schema.if_not_exists => Some(
+                Self::DropSchema(DropSchema::new(schema.name.as_str()).if_exists()),
+            ),
             Self::AlterTable(alter) => {
                 reverse_alter(&alter.blueprint).map(|rev| Self::AlterTable(Box::new(rev)))
             }
             Self::DropTable(_)
+            | Self::DropTrigger(_)
+            | Self::DropFunction(_)
             | Self::TruncateTable(_)
             | Self::DropIndex(_)
             | Self::DropView(_)
@@ -2770,7 +2899,8 @@ fn reverse_alter(blueprint: &Blueprint) -> Option<AlterTable> {
             | Command::DropPrimary
             | Command::DropIndex { .. }
             | Command::DropForeign(_)
-            | Command::DropCheck(_) => return None,
+            | Command::DropCheck(_)
+            | Command::ReplaceCheck { .. } => return None,
         }
     }
 

@@ -132,6 +132,27 @@ pub(crate) fn compile_raw_fragment(
     dialect: Dialect,
     start_index: usize,
 ) -> Result<(String, Vec<Parameter>), DbError> {
+    compile_fragment(sql, values, dialect, start_index, CompileMode::RawFragment)
+}
+
+/// Validates a parameter-free view body with the same target-dialect lexer as queries.
+pub(crate) fn compile_view_fragment(sql: &str, dialect: Dialect) -> Result<String, DbError> {
+    if dialect == Dialect::Mssql {
+        let batches = crate::sql_server_batches::split_batches(sql).map_err(|_| invalid())?;
+        if batches.len() != 1 || batches[0] != sql {
+            return Err(invalid());
+        }
+    }
+    compile_fragment(sql, &[], dialect, 0, CompileMode::ViewFragment).map(|(sql, _)| sql)
+}
+
+fn compile_fragment(
+    sql: &str,
+    values: &[Value],
+    dialect: Dialect,
+    start_index: usize,
+    mode: CompileMode,
+) -> Result<(String, Vec<Parameter>), DbError> {
     check_slots(dialect, start_index, values.len())?;
     if sql.is_empty() || sql.as_bytes().contains(&0) {
         return Err(invalid());
@@ -149,7 +170,7 @@ pub(crate) fn compile_raw_fragment(
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
-        mode: CompileMode::RawFragment,
+        mode,
         paren_depth: Some(0),
         start_index,
     };
@@ -240,6 +261,7 @@ enum StringEscape {
 enum CompileMode {
     Statement,
     RawFragment,
+    ViewFragment,
     SqlSegments,
 }
 
@@ -278,6 +300,26 @@ impl Compiler<'_> {
         let mut index = 0;
         while index < self.bytes.len() {
             let byte = self.bytes[index];
+            if self.mode == CompileMode::ViewFragment && !self.has_code {
+                let comment = (byte == b'-'
+                    && self.bytes.get(index + 1) == Some(&b'-')
+                    && self.mysql_dash_starts_comment(index))
+                    || (byte == b'/' && self.bytes.get(index + 1) == Some(&b'*'))
+                    || (byte == b'/'
+                        && self.bytes.get(index + 1) == Some(&b'/')
+                        && self.dialect == Dialect::ClickHouse)
+                    || (byte == b'#' && self.is_mysql_family());
+                if !byte.is_ascii_whitespace() && !comment {
+                    let end = self.bytes[index..]
+                        .iter()
+                        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                        .map_or(self.bytes.len(), |n| index + n);
+                    let word = &self.sql[index..end];
+                    if !word.eq_ignore_ascii_case("select") && !word.eq_ignore_ascii_case("with") {
+                        return Err(invalid());
+                    }
+                }
+            }
             match byte {
                 b'\'' => {
                     let escape = self.string_escape(index, b'\'');
@@ -713,6 +755,9 @@ impl Compiler<'_> {
                 self.consume_indexed_digits(index + 2)
             }
             Some(byte) if is_ident_start(byte) => {
+                if self.mode == CompileMode::ViewFragment {
+                    return Err(invalid());
+                }
                 let name_start = index + 1;
                 let mut name_end = name_start;
                 while name_end < self.bytes.len() && is_ident_byte(self.bytes[name_end]) {
