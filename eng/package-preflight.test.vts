@@ -8,22 +8,12 @@ import { parseToml } from "./lib/toml.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
-// The workflow deliberately uses a literal shell array. Reject syntax changes rather than
-// silently extracting only a subset of a new publish command.
-function releasePackages(workflow: string): string[] {
-  const arrays = [...workflow.matchAll(/^\s*packages=\(\s*\n([\s\S]*?)^\s*\)/gm)];
-  assert.strictEquals(arrays.length, 1, "expected one release packages array");
-  const names = arrays[0]![1]!.trim().split(/\s+/);
-  assert.ok(names.every((name) => /^neotales-[a-z0-9-]+$/.test(name)));
-  return names;
-}
-
+// Publish membership and order live only in PACKAGES; the workflow must consume
+// the validated metadata plan, never maintain another literal package list.
 function assertReleaseParity(workflow: string): void {
-  const packages = releasePackages(workflow);
-  assert.strictEquals(packages.length, PACKAGES.length);
-  for (let index = 0; index < PACKAGES.length; index++) {
-    assert.strictEquals(packages[index], PACKAGES[index], `publish package at index ${index}`);
-  }
+  assert.strictEquals(workflow.split('vjs .github/scripts/publish-plan.vts > "$scratch/plan"').length, 2);
+  assert.ok(!/packages=\(/.test(workflow), "duplicated package list");
+  assert.ok(!/case\s+["']?\$package/.test(workflow), "duplicated package path mapping");
 }
 
 const VERSIONS: Record<string, string> = {
@@ -202,12 +192,12 @@ test("publish DAG: actual workspace release list", () => {
 test("release workflow: exact publish list parity", () => {
   assertReleaseParity(readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8"));
 });
-test("release workflow: mismatched order, membership and missing array fail", () => {
-  const workflow = (names: readonly string[]) => `packages=(\n${names.join("\n")}\n)\n`;
-  assertReleaseParity(workflow(PACKAGES));
-  assert.throws(() => assertReleaseParity(workflow([...PACKAGES].reverse())));
-  assert.throws(() => assertReleaseParity(workflow(PACKAGES.slice(1))));
-  assert.throws(() => assertReleaseParity(workflow([...PACKAGES, "neotales-extra"])));
+test("release workflow: duplicated lists, path mappings and missing plan fail", () => {
+  const workflow = 'vjs .github/scripts/publish-plan.vts > "$scratch/plan"';
+  assertReleaseParity(workflow);
+  assert.throws(() => assertReleaseParity(`${workflow}\npackages=(neotales-dbapi)`));
+  assert.throws(() => assertReleaseParity(`${workflow}\ncase "$package" in`));
+  assert.throws(() => assertReleaseParity(`${workflow}\n${workflow}`));
   assert.throws(() => assertReleaseParity(""));
 });
 

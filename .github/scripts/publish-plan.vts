@@ -1,0 +1,47 @@
+// Emit the validated publish order as TSV: package name, manifest directory.
+import process from "node:process";
+import { classify, workspaceMetadata, workspaceVersions, validatePublishOrder, PACKAGES } from "../../eng/lib/package-preflight.vts";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseToml } from "../../eng/lib/toml.vts";
+
+try {
+  const root = resolve(".");
+  if (process.env.RELEASE_CLASSIFY_FILE) {
+    const output = readFileSync(process.env.RELEASE_CLASSIFY_FILE, "utf8");
+    const pkg = process.env.RELEASE_PACKAGE ?? "";
+    const status = Number(process.env.RELEASE_STATUS);
+    // cargo package emits resolution errors directly, without publish's
+    // outer "failed to prepare" context. Preserve the classifier's checks.
+    const classifiedOutput = process.env.RELEASE_COMMAND === "package" &&
+      !output.includes("error: failed to prepare local package for uploading")
+      ? `error: failed to prepare local package for uploading\n${output}` : output;
+    const [accepted] = classify(classifiedOutput, status, pkg, workspaceVersions(root));
+    const dependencies = [
+      ...output.matchAll(/no matching package named `([^`]+)` found/g),
+      ...output.matchAll(/failed to select a version for the requirement `([^`=<>~^ ]+)\s*(?:[=<>~^]+)\s*([^`]+)`/g),
+    ].map(match => match[1]);
+    const verified = new Set(readFileSync(process.env.RELEASE_VERIFIED_FILE ?? "", "utf8").split("\n"));
+    if (!accepted || status === 0 || dependencies.length === 0 ||
+        dependencies.some(name => !name || !verified.has(name))) process.exit(1);
+    console.log([...new Set(dependencies)].join("\n"));
+    process.exit(0);
+  }
+  const metadata = workspaceMetadata(root);
+  validatePublishOrder(metadata, PACKAGES, (path) => readFileSync(path, "utf8"),
+    parseToml(readFileSync(resolve(root, "Cargo.toml"), "utf8")));
+  const members = new Set(metadata.workspace_members);
+  const pkgs = (metadata.packages as Array<{id:string; name:string; version:string; manifest_path:string}>)
+    .filter(pkg => members.has(pkg.id));
+  const byName = new Map(pkgs.map(pkg => [pkg.name, pkg]));
+  for (const name of PACKAGES) {
+    const pkg = byName.get(name);
+    if (!pkg) throw new Error(`missing package ${name}`);
+    const manifest = pkg.manifest_path.startsWith(root + "/") ? pkg.manifest_path.slice(root.length + 1) : pkg.manifest_path;
+    const manifestDir = manifest.slice(0, -"/Cargo.toml".length);
+    console.log(`${name}\t${manifestDir}`);
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+}

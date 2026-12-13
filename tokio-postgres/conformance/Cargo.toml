@@ -2,6 +2,7 @@
 name = "neotales-tokio-postgres-conformance"
 description = "Runs the unmodified upstream tokio-postgres 0.7.18 tests against the quiet fork."
 version = "0.0.0"
+authors = ["x0craft"]
 edition = "2024"
 rust-version = "1.100"
 publish = false

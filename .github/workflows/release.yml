@@ -36,7 +36,7 @@ jobs:
   # checks and dry runs, never a real publish.
   check:
     name: pre-publish checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,6 +48,9 @@ jobs:
           cache-key: release
 
       - uses: ./.github/actions/setup-vjs
+
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Check all action pins and release gate fixtures
         run: |
@@ -98,6 +101,9 @@ jobs:
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           --all-targets
 
+      - name: Postgres library tests
+        run: cargo test -p neotales-dbapi-postgres --lib
+
       - name: Prepare wasm doctest target
         run: rustup target add wasm32-unknown-unknown --toolchain 1.100.0
 
@@ -127,6 +133,9 @@ jobs:
 
       - uses: ./.github/actions/setup-vjs
 
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Compare the tag with every publishable manifest
         env:
           TAG: ${{ github.ref_name }}
@@ -147,8 +156,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    env:
-      TMPDIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,84 +170,49 @@ jobs:
       - name: Exchange the OIDC token for a crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        env:
+          TMPDIR: ${{ runner.temp }}
 
       # One exchange covers every crate whose trusted publisher matches
       # release.yml and an empty environment. Publish in dependency order.
-      # A re-run skips a version already on crates.io. Do not republish, and do
-      # not delete or move the tag.
+      # A workflow re-run exchanges a fresh OIDC token. Already-published
+      # versions are provenance-checked and skipped; never delete or move tags.
       - name: Publish every crate in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
 
-          packages=(
-            neotales-klickhouse
-            neotales-libsql
-            neotales-tokio-postgres
-            neotales-dbapi-macros
-            neotales-dbapi
-            neotales-dbapi-resilience
-            neotales-dbapi-tls
-            neotales-migration
-            neotales-mysql-wire
-            neotales-dbapi-d1
-            neotales-dbapi-sqlite
-            neotales-dbapi-libsql
-            neotales-dbapi-mysql
-            neotales-dbapi-mariadb
-            neotales-dbapi-mssql
-            neotales-dbapi-clickhouse
-            neotales-dbapi-postgres
-            neotales-migration-sqlite
-            neotales-migration-libsql
-            neotales-migration-mysql
-            neotales-migration-mariadb
-            neotales-migration-mssql
-            neotales-migration-clickhouse
-            neotales-migration-postgres
-          )
-
-          manifest_for() {
-            case "$1" in
-              neotales-klickhouse) echo klickhouse/Cargo.toml ;;
-              neotales-libsql) echo libsql/Cargo.toml ;;
-              neotales-tokio-postgres) echo tokio-postgres/Cargo.toml ;;
-              neotales-dbapi-macros) echo dbapi-macros/Cargo.toml ;;
-              neotales-dbapi) echo dbapi/Cargo.toml ;;
-              neotales-dbapi-resilience) echo dbapi-resilience/Cargo.toml ;;
-              neotales-dbapi-tls) echo dbapi-tls/Cargo.toml ;;
-              neotales-migration) echo migration/Cargo.toml ;;
-              neotales-mysql-wire) echo mysql-wire/Cargo.toml ;;
-              neotales-dbapi-d1) echo dbapi-d1/Cargo.toml ;;
-              neotales-dbapi-sqlite) echo dbapi-sqlite/Cargo.toml ;;
-              neotales-dbapi-libsql) echo dbapi-libsql/Cargo.toml ;;
-              neotales-dbapi-mysql) echo dbapi-mysql/Cargo.toml ;;
-              neotales-dbapi-mariadb) echo dbapi-mariadb/Cargo.toml ;;
-              neotales-dbapi-mssql) echo dbapi-mssql/Cargo.toml ;;
-              neotales-dbapi-clickhouse) echo dbapi-clickhouse/Cargo.toml ;;
-              neotales-dbapi-postgres) echo dbapi-postgres/Cargo.toml ;;
-              neotales-migration-sqlite) echo migration-sqlite/Cargo.toml ;;
-              neotales-migration-libsql) echo migration-libsql/Cargo.toml ;;
-              neotales-migration-mysql) echo migration-mysql/Cargo.toml ;;
-              neotales-migration-mariadb) echo migration-mariadb/Cargo.toml ;;
-              neotales-migration-mssql) echo migration-mssql/Cargo.toml ;;
-              neotales-migration-clickhouse) echo migration-clickhouse/Cargo.toml ;;
-              neotales-migration-postgres) echo migration-postgres/Cargo.toml ;;
-              *) echo "unknown package $1" >&2; return 1 ;;
-            esac
-          }
-
-          version_of() {
-            MANIFEST_PATH="$1" vjs .github/scripts/manifest-version.vts
-          }
-
           scratch=$(mktemp -d)
-          trap 'rm -rf -- "$scratch"' EXIT
+          active_package="" active_version="" active_digest="unavailable" commit_sha="unavailable"
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ] && [ -n "$active_package" ]; then
+              summary "status=FAILED package=$active_package version=$active_version commit=$commit_sha sha256=$active_digest"
+            fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          vjs .github/scripts/publish-plan.vts > "$scratch/plan"
+          mapfile -t plan < "$scratch/plan"
+          commit_sha=$(git rev-parse HEAD)
+          : > "$scratch/verified"
+
+          summary() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; fi
+          }
+
+          sibling_lag() {
+            RELEASE_CLASSIFY_FILE="$scratch/output" RELEASE_PACKAGE="$package" \
+              RELEASE_STATUS="$1" RELEASE_COMMAND="$2" RELEASE_VERIFIED_FILE="$scratch/verified" \
+              vjs .github/scripts/publish-plan.vts
+          }
 
           verify_index() {
             local code result
-            code=$(curl -sS -o "$scratch/index" -w '%{http_code}' \
+            code=$(curl -sS --connect-timeout 15 --max-time 60 -o "$scratch/index" -w '%{http_code}' \
               "https://index.crates.io/ne/ot/$package") || return 1
             case "$code" in
               200) ;;
@@ -249,6 +221,7 @@ jobs:
             esac
             result=0
             INDEX_PATH="$scratch/index" PACKAGE="$package" VERSION="$version" \
+              SPARSE_HTTP_STATUS="$code" \
               CHECKSUM="$local_sha256" INDEX_ALLOW_ABSENT=1 \
               vjs .github/scripts/verify-sparse-index.vts || result=$?
             return "$result"
@@ -269,16 +242,42 @@ jobs:
             return 1
           }
 
+          verify_predecessors() {
+            local dependency package version local_sha256 result
+            while IFS= read -r dependency; do
+              [ -n "$dependency" ] || return 1
+              IFS=$'\t' read -r package version local_sha256 < "$scratch/digest-$dependency"
+              [ "$package" = "$dependency" ] || return 1
+              result=0
+              verify_index || result=$?
+              [ "$result" -eq 0 ] || return 1
+            done <<< "$1"
+          }
+
           publish_crate() {
             local package="$1" manifest="$2"
-            local version attempt output status local_sha256 index_status
-            version=$(version_of "$manifest")
-            cargo package -p "$package" --locked --no-verify
+            local version="$3"
+            local attempt output status local_sha256 index_status retryable dependencies
+            : > "$scratch/index"
+            for attempt in $(seq 1 20); do
+              status=0
+              CARGO_TERM_COLOR=never cargo package -p "$package" --locked --no-verify > "$scratch/output" 2>&1 || status=$?
+              cat "$scratch/output"
+              [ "$status" -ne 0 ] || break
+              dependencies=$(sibling_lag "$status" package) || dependencies=""
+              if [ -z "$dependencies" ] || [ "$attempt" -eq 20 ]; then
+                echo "::error::package failed for $package"
+                return 1
+              fi
+              sleep 20
+              verify_predecessors "$dependencies" || { echo "::error::predecessor verification failed"; return 1; }
+            done
             local_sha256=$(sha256sum "target/package/$package-$version.crate" | cut -d ' ' -f 1)
+            active_digest="$local_sha256"
             index_status=0
             verify_index || index_status=$?
             case "$index_status" in
-              0) echo "$package $version already present with identical bytes"; return 0 ;;
+              0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
               3) ;;
               *) return 1 ;;
             esac
@@ -289,45 +288,73 @@ jobs:
               set -e
               printf '%s\n' "$output"
               if [ "$status" -eq 0 ]; then
-                echo "uploaded $package $version"
-                await_index
-                return $?
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
+                return 0
               fi
               if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; verifying identical bytes"
-                await_index
-                return $?
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
+                return 0
               fi
               # Only an unpublished workspace sibling at this exact version is
               # index lag. An unpublished external crate, a wrong requirement,
               # or a build/tarball failure must stop the run, not retry 20 times.
-              classified=$(mktemp)
-              printf '%s\n' "$output" > "$classified"
-              if PREFLIGHT_CLASSIFY_FILE="$classified" \
-                PREFLIGHT_PACKAGE="$package" \
-                PREFLIGHT_STATUS="$status" \
-                vjs eng/package-preflight.vts; then
-                rm -f -- "$classified"
-                echo "retryable index lag for $package (attempt $attempt); waiting 20s"
+              printf '%s\n' "$output" > "$scratch/output"
+              retryable=0
+              dependencies=$(sibling_lag "$status" publish) || dependencies=""
+              if [ -n "$dependencies" ]; then
+                retryable=1
+              fi
+              if [ "$retryable" -eq 0 ] && [ "$status" -eq 101 ] &&
+                printf '%s\n' "$output" | grep -Eq '^error: failed to publish to registry at https://crates\.io([/[:space:]]|$)' &&
+                printf '%s\n' "$output" | grep -Eq '^[[:space:]]*failed to get a 200 OK response, got 429([[:space:]]|$)'; then
+                retryable=1
+              fi
+              if [ "$retryable" -eq 1 ]; then
+                [ "$attempt" -lt 20 ] || { echo "::error::publish retry limit reached"; return 1; }
                 sleep 20
+                index_status=0
+                verify_index || index_status=$?
+                case "$index_status" in
+                  0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
+                  3) if [ -n "$dependencies" ]; then
+                       verify_predecessors "$dependencies" || { echo "::error::predecessor verification failed"; return 1; }
+                       index_status=0
+                       verify_index || index_status=$?
+                       case "$index_status" in
+                         0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
+                         3) ;;
+                         *) echo "::error::index reprobe failed for $package"; return 1 ;;
+                       esac
+                     fi ;;
+                  *) echo "::error::index reprobe failed for $package"; return 1 ;;
+                esac
                 continue
               fi
-              rm -f -- "$classified"
-              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
-                echo "rate-limited publish for $package (attempt $attempt); waiting 20s"
-                sleep 20
-                continue
+              # An upload can succeed even when its response is lost. Do not
+              # replay it: only registry identity can establish completion.
+              if printf '%s\n' "$output" | grep -Eq '^error: failed to publish to registry at https://crates\.io([/[:space:]]|$)' &&
+                printf '%s\n' "$output" | grep -Eiq '^[[:space:]]*(caused by:[[:space:]]*)?(error sending request|operation timed out|connection reset by peer)([[:space:]:.(]|$)'; then
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
+                return 0
               fi
-              echo "publish of $package failed"
-              # Completion may be ambiguous. Verify, but never upload again
-              # merely because an unclassified command failed.
-              await_index
-              return $?
+              echo "::error::publish failed for $package (exit $status)"
+              return 1
             done
             echo "publish of $package did not succeed after retries"
             return 1
           }
 
-          for package in "${packages[@]}"; do
-            publish_crate "$package" "$(manifest_for "$package")"
+          for row in "${plan[@]}"; do
+            IFS=$'\t' read -r package manifest_dir <<< "$row"
+            version=$(MANIFEST_PATH="$manifest_dir/Cargo.toml" vjs .github/scripts/manifest-version.vts)
+            active_package="$package" active_version="$version" active_digest="unavailable"
+            publish_crate "$package" "$manifest_dir/Cargo.toml" "$version"
+            printf '%s\n' "$package" >> "$scratch/verified"
+            active_package=""
           done

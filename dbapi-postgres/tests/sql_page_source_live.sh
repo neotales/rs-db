@@ -13,10 +13,15 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-scratch_root=${TMPDIR:-/tmp/opencode}
+private_tmp=
+if [[ -z "${TMPDIR:-}" ]]; then
+  private_tmp=$(mktemp -d "${TMPDIR:-/tmp}/rs-db-live.XXXXXX")
+  export TMPDIR="$private_tmp"
+fi
+scratch_root=$TMPDIR
 mkdir -p -- "$scratch_root"
 list_file=$(mktemp "$scratch_root/dbapi-postgres-sql-page-source.XXXXXX")
-trap 'rm -f -- "$list_file"' EXIT
+trap 'rm -f -- "$list_file"; if [[ -n "$private_tmp" ]]; then rm -rf -- "$private_tmp"; fi' EXIT
 
 if ! cargo test -p neotales-dbapi-postgres --test sql_page_source_live -- --ignored --list >"$list_file"; then
   echo "cargo test --list failed for the PostgreSQL page-source target" >&2

@@ -15,7 +15,12 @@ if [[ -z "$token" ]]; then
 fi
 label="neotales.lane=$token"
 
-scratch_root=${TMPDIR:-/tmp/opencode}
+private_tmp=
+if [[ -z "${TMPDIR:-}" ]]; then
+  private_tmp=$(mktemp -d "${TMPDIR:-/tmp}/rs-db-live.XXXXXX")
+  export TMPDIR="$private_tmp"
+fi
+scratch_root=$TMPDIR
 mkdir -p -- "$scratch_root"
 scratch=$(mktemp -d "$scratch_root/migration-postgres.XXXXXX")
 name="neotales-migration-postgres-${scratch##*.}"
@@ -57,6 +62,7 @@ cleanup() {
   done <<< "$owned"
   rm -f -- "$cidfile" "$list_file"
   rmdir -- "$scratch" 2>/dev/null || true
+  if [[ -n "$private_tmp" ]]; then rm -rf -- "$private_tmp"; fi
   exit "$result"
 }
 trap cleanup EXIT

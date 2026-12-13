@@ -1,6 +1,7 @@
 [package]
 name = "d1-emulator-worker"
 version = "0.0.0"
+authors = ["x0craft"]
 edition = "2024"
 rust-version = "1.100"
 publish = false

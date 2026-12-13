@@ -8,7 +8,7 @@
 //     VERSION_SET=0.0.0-alpha.5 vjs eng/version-consistency.vts
 
 import { execSync } from "vael:exec";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { posix as path } from "vael:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -42,6 +42,13 @@ const MANIFESTS: readonly string[] = [
   "migration-postgres/Cargo.toml",
   "migration-sqlite/Cargo.toml",
   "tokio-postgres/Cargo.toml",
+];
+const LOCKFILES: readonly string[] = [
+  "Cargo.lock",
+  "dbapi-d1/emulator/worker/Cargo.lock",
+  "dbapi-d1/hosted-vetting/Cargo.lock",
+  "tokio-postgres/conformance/Cargo.lock",
+  "eng/readme-doctests/Cargo.lock",
 ];
 
 const PACKAGE_SECTION = /^\[package\]\s*$/;
@@ -87,6 +94,84 @@ function collectInternalPathDeps(depTable: TomlTable | null, out: string[]): voi
   }
 }
 
+interface LocalPackage {
+  readonly name: string;
+  readonly version: string;
+}
+
+function dependencyTables(manifest: TomlTable, includeDev: boolean): TomlTable[] {
+  const sections = includeDev
+    ? ["dependencies", "dev-dependencies", "build-dependencies"]
+    : ["dependencies", "build-dependencies"];
+  const tables: TomlTable[] = [];
+  for (const section of sections) {
+    const table = asTable(manifest[section]);
+    if (table) tables.push(table);
+  }
+  const targets = asTable(manifest["target"]);
+  if (targets) for (const target of Object.values(targets)) {
+    const table = asTable(target);
+    if (table) for (const section of sections) {
+      const deps = asTable(table[section]);
+      if (deps) tables.push(deps);
+    }
+  }
+  return tables;
+}
+
+function requiredWorkspacePackages(
+  detachedManifest: string,
+  packageByManifest: Map<string, LocalPackage>,
+): Map<string, string> {
+  const workspace = parseToml(readFileSync(path.join(ROOT, "Cargo.toml"), "utf8"));
+  const workspaceDeps = asTable(asTable(workspace["workspace"])?.["dependencies"]);
+  const closure = new Map<string, string>();
+  const visited = new Set<string>();
+  const visit = (manifestRelative: string, isRoot: boolean): void => {
+    const normalized = path.normalize(manifestRelative);
+    if (visited.has(normalized)) return;
+    visited.add(normalized);
+    const pkg = packageByManifest.get(normalized);
+    if (!pkg && !isRoot) {
+      throw new Error(`path dependency is not one of the 24 workspace packages: ${normalized}`);
+    }
+    if (pkg) {
+      const previous = closure.get(pkg.name);
+      if (previous !== undefined && previous !== pkg.version) {
+        throw new Error(`conflicting workspace versions for ${pkg.name}`);
+      }
+      closure.set(pkg.name, pkg.version);
+    }
+    const parsed = parseToml(readFileSync(path.join(ROOT, normalized), "utf8"));
+    for (const table of dependencyTables(parsed, isRoot)) {
+      for (const [alias, raw] of Object.entries(table)) {
+        let spec = asTable(raw);
+        if (!spec) continue;
+        if (spec["workspace"] === true) {
+          spec = asTable(workspaceDeps?.[alias]) ?? spec;
+        }
+        const depPath = spec["path"];
+        if (typeof depPath !== "string") continue;
+        const packageName = typeof spec["package"] === "string" ? spec["package"] : alias;
+        const candidate = path.normalize(path.join(path.dirname(normalized), depPath, "Cargo.toml"));
+        const dependency = packageByManifest.get(candidate);
+        if (!dependency) {
+          throw new Error(`${normalized}: path dependency ${alias} resolves outside the expected workspace package set`);
+        }
+        if (dependency.name !== packageName) {
+          throw new Error(`${normalized}: path dependency ${alias} names ${packageName}, resolves to ${dependency.name}`);
+        }
+        visit(candidate, false);
+      }
+    }
+  };
+  visit(detachedManifest, true);
+  if (closure.size === 0) {
+    throw new Error(`${detachedManifest}: detached lock has no required workspace packages`);
+  }
+  return closure;
+}
+
 function parseManifest(manifestPath: string): { packageVersion: string; requirements: string[] } {
   const parsed = parseToml(readFileSync(manifestPath, "utf8"));
   const pkg = asTable(parsed["package"]);
@@ -115,8 +200,7 @@ function parseManifest(manifestPath: string): { packageVersion: string; requirem
   return { packageVersion, requirements };
 }
 
-function setManifest(manifestPath: string, newVersion: string): void {
-  const raw = readFileSync(manifestPath, "utf8");
+function renderedManifest(raw: string, newVersion: string): string {
   const lines = raw.split(/(\r?\n)/);
   let inPackage = false;
   let seenPackageVersion = false;
@@ -146,11 +230,11 @@ function setManifest(manifestPath: string, newVersion: string): void {
     out.push(line + ending);
   }
 
-  writeFileSync(manifestPath, out.join(""), "utf8");
+  return out.join("");
 }
 
 function workspaceMetadata(): CargoMetadata {
-  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+  const output = execSync(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], {
     cwd: ROOT,
     stdout: "piped",
     stderr: "piped",
@@ -164,10 +248,25 @@ function workspaceMetadata(): CargoMetadata {
 function verify(): number {
   const problems: string[] = [];
   const versions: Record<string, string> = {};
+  const manifestPackages = new Map<string, string>();
+  const packageByManifest = new Map<string, LocalPackage>();
 
   for (const relative of MANIFESTS) {
     const manifestPath = path.join(ROOT, relative);
     const { packageVersion, requirements } = parseManifest(manifestPath);
+    const parsed = parseToml(readFileSync(manifestPath, "utf8"));
+    const packageName = asTable(parsed["package"])?.["name"];
+    if (typeof packageName !== "string") {
+      problems.push(`${relative}: no literal [package] name`);
+    } else if (manifestPackages.has(packageName)) {
+      problems.push(`${relative}: duplicate publishable package name ${packageName}`);
+    } else {
+      manifestPackages.set(packageName, packageVersion);
+      packageByManifest.set(path.normalize(relative), {
+        name: packageName,
+        version: packageVersion,
+      });
+    }
     versions[relative] = packageVersion;
     for (const requirement of requirements) {
       if (requirement !== packageVersion) {
@@ -179,6 +278,12 @@ function verify(): number {
   }
 
   const distinct = [...new Set(Object.values(versions))].sort();
+  const expectedPackages = [...PACKAGES].sort();
+  const actualPackages = [...manifestPackages.keys()].sort();
+  if (actualPackages.length !== expectedPackages.length ||
+      !expectedPackages.every((name, index) => name === actualPackages[index])) {
+    problems.push(`manifest package identities disagree with the authoritative 24-package set`);
+  }
   if (distinct.length !== 1) {
     for (const [relative, version] of Object.entries(versions).sort((a, b) =>
       a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
@@ -211,6 +316,61 @@ function verify(): number {
     }
   }
 
+  for (const relative of LOCKFILES) {
+    const lockPath = path.join(ROOT, relative);
+    if (!existsSync(lockPath)) {
+      problems.push(`${relative}: required lockfile is missing`);
+      continue;
+    }
+    try {
+      const lock = parseToml(readFileSync(lockPath, "utf8"));
+      const entries = Array.isArray(lock["package"]) ? lock["package"] : [];
+      if ((lock["version"] !== 3 && lock["version"] !== 4) || entries.length === 0) {
+        problems.push(`${relative}: unsupported lockfile format or empty package list`);
+        continue;
+      }
+      const lockedVersions = new Map<string, string[]>();
+      for (const entry of entries) {
+        const item = asTable(entry);
+        if (typeof item?.["name"] === "string" && typeof item["version"] === "string") {
+          const versions = lockedVersions.get(item["name"]) ?? [];
+          versions.push(item["version"]);
+          lockedVersions.set(item["name"], versions);
+        }
+      }
+      const workspaceLocked = [...manifestPackages.keys()].filter((name) => lockedVersions.has(name));
+      if (workspaceLocked.length === 0) {
+        problems.push(`${relative}: contains no workspace package entries`);
+      }
+      if (relative === "Cargo.lock") {
+        const missing = expectedPackages.filter((name) => !lockedVersions.has(name));
+        if (missing.length > 0) {
+          problems.push(`${relative}: missing workspace package entries: ${missing.join(", ")}`);
+        }
+      }
+      const requiredPackages = relative === "Cargo.lock"
+        ? new Map([...manifestPackages.entries()])
+        : requiredWorkspacePackages(
+          path.join(path.dirname(relative), "Cargo.toml"),
+          packageByManifest,
+        );
+      for (const [name, expectedVersion] of requiredPackages) {
+        const locked = lockedVersions.get(name) ?? [];
+        if (locked.length > 1) {
+          problems.push(`${relative}: duplicate lock entries for workspace package ${name}`);
+        }
+        if (locked.length === 0) {
+          problems.push(`${relative}: missing required workspace package ${name}`);
+        } else if (new Set(locked).size !== 1 || locked[0] !== expectedVersion) {
+          problems.push(`${relative}: locked ${name} ${locked.join(", ")}, expected ${expectedVersion}`);
+        }
+      }
+      console.log(`checked lockfile: ${relative}`);
+    } catch (error) {
+      problems.push(`${relative}: invalid lockfile TOML (${String(error)})`);
+    }
+  }
+
   for (const problem of problems) {
     console.error(`error: ${problem}`);
   }
@@ -218,11 +378,73 @@ function verify(): number {
 }
 
 function setVersion(newVersion: string): number {
-  for (const relative of MANIFESTS) {
-    setManifest(path.join(ROOT, relative), newVersion);
+  if (!isStrictSemVer(newVersion)) {
+    throw new Error(`invalid version: ${newVersion}`);
   }
+  // Render and parse every edit before the first write. A malformed or unexpected
+  // manifest therefore cannot leave a partially bumped workspace.
+  const staged = MANIFESTS.map((relative) => {
+    const manifestPath = path.join(ROOT, relative);
+    const source = readFileSync(manifestPath, "utf8");
+    const original = parseManifest(manifestPath);
+    const originalParsed = parseToml(source);
+    const originalName = asTable(originalParsed["package"])?.["name"];
+    if (typeof originalName !== "string" || !PACKAGES.includes(originalName)) {
+      throw new Error(`${relative}: unexpected source package identity`);
+    }
+    const rendered = renderedManifest(source, newVersion);
+    const parsed = parseToml(rendered);
+    const pkg = asTable(parsed["package"]);
+    if (!pkg || pkg["version"] !== newVersion) {
+      throw new Error(`${relative}: staged manifest did not round-trip to ${newVersion}`);
+    }
+    const packageName = pkg["name"];
+    if (typeof packageName !== "string" || !PACKAGES.includes(packageName)) {
+      throw new Error(`${relative}: unexpected publishable package identity`);
+    }
+    if (packageName !== originalName ||
+        renderedManifest(rendered, original.packageVersion) !== source) {
+      throw new Error(`${relative}: version edit is not safely reversible; refusing unsupported layout`);
+    }
+    const requirements: string[] = [];
+    for (const section of ["dependencies", "dev-dependencies", "build-dependencies"]) {
+      collectInternalPathDeps(asTable(parsed[section]), requirements);
+    }
+    const targets = asTable(parsed["target"]);
+    if (targets) for (const target of Object.values(targets)) {
+      const table = asTable(target);
+      if (table) for (const section of ["dependencies", "dev-dependencies", "build-dependencies"]) {
+        collectInternalPathDeps(asTable(table[section]), requirements);
+      }
+    }
+    if (requirements.length !== original.requirements.length) {
+      throw new Error(`${relative}: staged dependency count changed`);
+    }
+    if (requirements.some((version) => version !== newVersion)) {
+      throw new Error(`${relative}: staged internal path requirement mismatch`);
+    }
+    return [manifestPath, rendered] as const;
+  });
+  const stagedNames = staged.map(([, rendered]) => {
+    const pkg = asTable(parseToml(rendered)["package"]);
+    return pkg?.["name"];
+  });
+  if (stagedNames.length !== PACKAGES.length ||
+      [...stagedNames].sort().some((name, index) => name !== [...PACKAGES].sort()[index])) {
+    throw new Error("staged manifest package identities do not match the authoritative package set");
+  }
+  for (const [manifestPath, rendered] of staged) writeFileSync(manifestPath, rendered, "utf8");
   console.log(`set ${MANIFESTS.length} manifests to ${newVersion}`);
+  console.log(`refresh/check these lockfiles: ${LOCKFILES.join(", ")}`);
   return 0;
+}
+
+function isStrictSemVer(version: string): boolean {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version);
+  if (!match) return false;
+  const prerelease = match[4];
+  return prerelease === undefined ||
+    prerelease.split(".").every((identifier) => !/^\d+$/.test(identifier) || identifier === "0" || !identifier.startsWith("0"));
 }
 
 function main(): number {

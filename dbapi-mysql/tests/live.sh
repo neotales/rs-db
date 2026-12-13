@@ -17,10 +17,15 @@ fi
 
 # Each ignored test owns a MySQL server. Limit this lane to one at a time rather
 # than starting six cold servers simultaneously; individual tests stay isolated.
-scratch_root=${TMPDIR:-/tmp/opencode}
+private_tmp=
+if [[ -z "${TMPDIR:-}" ]]; then
+  private_tmp=$(mktemp -d "${TMPDIR:-/tmp}/rs-db-live.XXXXXX")
+  export TMPDIR="$private_tmp"
+fi
+scratch_root=$TMPDIR
 mkdir -p -- "$scratch_root"
 list_file=$(mktemp "$scratch_root/mysql-sql-page-source.XXXXXX")
-trap 'rm -f -- "$list_file"' EXIT
+trap 'rm -f -- "$list_file"; if [[ -n "$private_tmp" ]]; then rm -rf -- "$private_tmp"; fi' EXIT
 cargo test -p neotales-dbapi-mysql --test mysql -- --ignored --list >"$list_file"
 if ! grep -Fxq 'mysql_sql_page_source_contract: test' "$list_file"; then
   echo 'the exact ignored SQL page-source test was not found; refusing to report a pass' >&2

@@ -13,13 +13,13 @@ on:
       - "**"
     paths:
       - "**/Cargo.toml"
-      - "Cargo.lock"
+      - "**/Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   pull_request:
     paths:
       - "**/Cargo.toml"
-      - "Cargo.lock"
+      - "**/Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   workflow_dispatch:
@@ -75,12 +75,23 @@ jobs:
       # deny.toml with its reason and delete condition, and is repeated here as
       # `--ignore`. The list is deliberately short: two rustc-serialize entries
       # behind an unused optional feature, an unmaintained testcontainers
-      # dependency, and chrono in the ClickHouse timezone fork.
+      # dependency, and chrono/chrono-tz in the ClickHouse timezone fork.
+      # chrono-tz has no maintained drop-in timezone database API; remove its
+      # exception when that fork migrates (same rationale as deny.toml).
       # Do not add another to make a red build green.
-      - name: Check the lockfile against the advisory database
-        run: >-
-          cargo audit
-          --ignore RUSTSEC-2025-0025
-          --ignore RUSTSEC-2022-0004
-          --ignore RUSTSEC-2026-0440
-          --ignore RUSTSEC-2026-0543
+      - name: Check all five lockfiles against the advisory database
+        run: |
+          set -euo pipefail
+          for lockfile in \
+            Cargo.lock \
+            dbapi-d1/emulator/worker/Cargo.lock \
+            dbapi-d1/hosted-vetting/Cargo.lock \
+            tokio-postgres/conformance/Cargo.lock \
+            eng/readme-doctests/Cargo.lock; do
+            cargo audit --file "$lockfile" \
+              --ignore RUSTSEC-2025-0025 \
+              --ignore RUSTSEC-2022-0004 \
+              --ignore RUSTSEC-2026-0440 \
+              --ignore RUSTSEC-2026-0543 \
+              --ignore RUSTSEC-2026-0555
+          done

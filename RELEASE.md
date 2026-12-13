@@ -37,7 +37,9 @@ every internal path dependency as an exact requirement
 dependency tables. All 24 publishable workspace member manifests must move
 together so internal exact requirements resolve locally.
 
-Run the checked operation instead of editing by hand:
+Run the checked operation instead of editing by hand. It stages and parses all
+24 rendered manifests before writing any of them; a failed validation leaves
+the workspace untouched.
 
 ```sh
 vjs eng/version-consistency.vts
@@ -45,6 +47,24 @@ VERSION_SET=0.3.1 vjs eng/version-consistency.vts
 cargo build --workspace
 git diff --stat
 ```
+
+Refresh all five committed lockfiles on a version change, then review the
+dependency diff and verify locked resolution:
+
+```sh
+for manifest in Cargo.toml \
+  dbapi-d1/emulator/worker/Cargo.toml \
+  dbapi-d1/hosted-vetting/Cargo.toml \
+  tokio-postgres/conformance/Cargo.toml \
+  eng/readme-doctests/Cargo.toml; do
+  cargo generate-lockfile --manifest-path "$manifest"
+  cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null
+done
+vjs eng/version-consistency.vts
+```
+
+Metadata resolution does not compile the D1 harnesses. Their build checks
+require `--target wasm32-unknown-unknown`, not a native `cargo check`.
 
 With no `VERSION_SET`, `eng/version-consistency.vts` fails if any workspace
 package disagrees or any internal exact requirement is not `=X`. With
@@ -230,7 +250,11 @@ cannot publish these crates later.
 Publishing 24 crates is not atomic. The job publishes in order and stops at the
 first crate that fails. That leaves a prefix of the version on crates.io. A
 re-run is the supported recovery: it skips the uploaded prefix and starts again
-at the failed crate. The intended sequence is always
+at the failed crate. If authentication or a runner expires, authenticate fresh
+and rerun the same workflow for the same immutable tag; never move, delete, or
+recreate it. Verify the tag still resolves to the intended commit and each
+already-published registry archive identity matches the archive built from that
+tag. Check all five lockfiles before creating a release tag. The intended sequence is always
 
 ```text
 check -> version -> publish in order -> skip existing -> retry index lag -> stop on a real error

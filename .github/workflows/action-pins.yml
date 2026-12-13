@@ -7,27 +7,27 @@ name: action-pins
 
 on:
   push:
-    # Every branch, not only the default one. A branch filter hides a failure
-    # until the work lands. Path filters below still apply.
-    branches:
-      - "**"
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
       - ".github/scripts/**"
+      - "eng/package-preflight.vts"
+      - "eng/package-preflight.test.vts"
       - "eng/lib/**"
       - "eng/version-consistency.vts"
       - "**/Cargo.toml"
-      - "Cargo.lock"
+      - "**/Cargo.lock"
   pull_request:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
       - ".github/scripts/**"
+      - "eng/package-preflight.vts"
+      - "eng/package-preflight.test.vts"
       - "eng/lib/**"
       - "eng/version-consistency.vts"
       - "**/Cargo.toml"
-      - "Cargo.lock"
+      - "**/Cargo.lock"
   workflow_dispatch:
 
 permissions:

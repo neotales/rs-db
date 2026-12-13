@@ -41,6 +41,9 @@ ignore = [
   # There is no maintained drop-in with the same tz database API.
   # Delete when the fork moves off chrono-tz or chrono is maintained again.
   { id = "RUSTSEC-2026-0543", reason = "chrono is required by chrono-tz in the klickhouse fork (and opt-in neotales-dbapi chrono interop); no maintained drop-in exists" },
+  # chrono-tz itself is unmaintained, but the fork requires its timezone
+  # database API. Delete when the fork migrates or maintenance resumes.
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz supplies the klickhouse fork timezone database API; no maintained drop-in exists" },
 ]
 
 [licenses]

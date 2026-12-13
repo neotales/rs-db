@@ -1,19 +1,19 @@
 // Offline subprocess fixtures exercise the actual release entrypoints, never uploads.
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { execSync } from "vael:exec";
 import { PACKAGES } from "../../eng/lib/package-preflight.vts";
 
 const root = resolve(".");
-const temp = process.env.TMPDIR || process.env.RUNNER_TEMP;
-if (!temp) throw new Error("TMPDIR or RUNNER_TEMP required for isolated fixtures");
+const temp = process.env.TMPDIR || process.env.RUNNER_TEMP || join(root, "target", "release-gates-tmp");
+mkdirSync(temp, { recursive: true });
 const dir = mkdtempSync(join(temp, "release-gates-"));
 const yaml = join(dir, "yaml");
 mkdirSync(yaml);
 let count = 0;
 function command(args: string[], env: Record<string, string> = {}, cwd = root) {
-  return execSync(args, { cwd, env, stdout: "piped", stderr: "piped" });
+  return execSync(args, { cwd, env: { TMPDIR: temp, CARGO_BUILD_JOBS: "2", ...env }, stdout: "piped", stderr: "piped" });
 }
 function check(label: string, args: string[], expected: number, env: Record<string, string> = {}, cwd = root): void {
   const result = command(args, env, cwd);
@@ -29,29 +29,103 @@ function fixture(label: string, text: string, expected = 1): void {
 }
 try {
   check("real repo pins", ["vjs", ".github/scripts/check-action-pins.vts"], 0);
-  fixture("block scalar and quoted hash", `steps:\n  - run: |-\n      uses: fake@v1\n      echo "# not a pin"\n  ${pin}\n`, 0);
-  fixture("CRLF", `${pin}\r\n`, 0);
-  fixture("bare CR cannot hide a float", `${pin}\r- uses: actions/cache@v4\r`);
-  fixture("bare CR safe pins", `${pin}\r`, 0);
-  for (const text of [
-    `name: &anchor x`, `name: *alias`, `name: &`, `name: *`, `run: |2`, `name: &\u00a0anchor x`, `name: *\u00a0alias`,
-    `name: &é x`, `name: *é`, `if: && true`, `if: !tag true`, `name: !<tag:example> x`,
-    `%YAML 1.2`, `? uses`, `<<: value`, `"uses": actions/cache@v4`,
-    `- "uses": actions/cache@v4`, `jobs: { build: value }`,
-    `needs: [safe, *alias]`, `needs: [*alias]`, `needs: [safe, &\u00a0anchor x]`,
-    `steps:\n  - needs: [safe]`, `uses: actions/cache@v4`,
-    `uses: actions/cache@${sha}`, `uses: \${{ inputs.action }}`,
-    `uses: docker://image@sha256:abc`, `uses: docker://image@sha256:${"a".repeat(64)}suffix`,
-    `uses: docker://image@sha256:${"A".repeat(64)}`, `uses: ./../escape`,
-    `uses: ./safe/../escape`, `uses: ../outside`,
-  ]) fixture(`unsupported ${text}`, `${pin}\n${text}\n`);
-  fixture("block scalar sibling is not shell", `steps:\n  - run: |\n      echo fine\n    uses: actions/cache@v4\n${pin}\n`);
-  fixture("local actions alone fail", "uses: ./.github/actions/setup-vjs\n");
-  fixture("version comment inside quotes does not count", `uses: "actions/cache@${sha} # v4"\n`);
-  fixture("allowlisted flow scalars", `${pin}\nneeds: [check, version]\nbranches: ["**"]\nif: success() && true\n`, 0);
-  fixture("strict Docker and local", `${pin}\nuses: docker://image@sha256:${"b".repeat(64)}\nuses: ./.github/actions/setup-vjs\n`, 0);
+  const realYaml = command(["find", ".github", "-type", "f"]);
+  if (!realYaml.success || realYaml.text().trim().split("\n").filter(path => /\.ya?ml$/.test(path)).length !== 7)
+    throw new Error("expected seven real workflow/composite YAML files");
+  const usesLines = command(["grep", "-R", "-h", "uses:", ".github"]);
+  const externalRefs = usesLines.text().split("\n").filter(line =>
+    /uses:\s*[^./\s][^\s]*@[0-9a-f]{40}\s+#/.test(line));
+  if (!usesLines.success || externalRefs.length !== 30)
+    throw new Error("expected 30 real external action references");
+  count++;
+  const workflow = (steps: string) => `name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+${steps.split("\n").map(line => `      ${line}`).join("\n")}
+`;
+  fixture("ordinary quoted keys, scalar run, reusable jobs and local action", `name: "quoted title"
+on:
+  workflow_call:
+jobs:
+  build:
+    uses: neotales/db/.github/workflows/reusable.yml@${sha} # ref: release-branch
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/setup-vjs
+      - uses: actions/checkout@${sha} # v7
+      - run: "echo: harmless"
+`, 0);
+  const valid = workflow(pin);
+  fixture("valid workflow control", valid, 0);
+  fixture("quoted uses", workflow(`- "uses": "actions/checkout@${sha}" # v7`), 0);
+  fixture("block scalar and quoted hash", workflow(`- run: |-\n    echo "uses: fake@v1 # harmless"\n${pin}`), 0);
+  fixture("CRLF", valid.replace(/\n/g, "\r\n"), 0);
+  fixture("job secrets and github runner contexts allowed", valid.replace("    runs-on: ubuntu-latest",
+    "    runs-on: ${{ github.event.inputs.runner }}\n    env:\n      TOKEN: ${{ secrets.TOKEN }}"), 0);
+  fixture("strict Docker and local", workflow(`${pin}\n- uses: docker://image@sha256:${"b".repeat(64)}\n- uses: ./.github/actions/setup-vjs`), 0);
+  const invalidUses = [
+    "actions/cache@v4", `actions/cache@${sha}`, "${{ inputs.action }}",
+    "docker://image@sha256:abc", `docker://image@sha256:${"a".repeat(64)}suffix`,
+    `docker://image@sha256:${"A".repeat(64)}`, "./../escape", "./safe/../escape",
+    "../outside", "./nonexistent-action",
+  ];
+  for (const value of invalidUses)
+    fixture(`invalid use ${value}`, workflow(`${pin}\n- uses: ${value}`));
+  fixture("meaningless comment", workflow(`- uses: actions/checkout@${sha} # x`));
+  fixture("comment inside quoted reference", workflow(`- uses: "actions/checkout@${sha} # v7"`));
+  fixture("duplicate root", `name: duplicate\n${valid}`);
+  fixture("duplicate jobs", valid + `  build:\n    runs-on: ubuntu-latest\n    steps:\n      ${pin}\n`);
+  fixture("duplicate job key", valid.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    runs-on: ubuntu-24.04"));
+  fixture("duplicate step key", workflow(`${pin}\n  uses: actions/cache@${sha} # v4`));
+  fixture("malformed indentation", valid.replace("    steps:", "     steps:"));
+  fixture("secrets disallowed in job if", valid.replace("    runs-on:", "    if: \${{ secrets.TOKEN }}\n    runs-on:"));
+  fixture("secrets disallowed in runs-on", valid.replace("ubuntu-latest", "\${{ secrets.RUNNER }}"));
+  fixture("A01 runner temp unavailable in job env", valid.replace("  build:", "  check:").replace(
+    "    runs-on:", "    env:\n      TMPDIR: \${{ runner.temp }}\n    runs-on:"));
+  fixture("runner temp available in step env", workflow(`${pin}\n  env:\n    TMPDIR: \${{ runner.temp }}`), 0);
+  fixture("secrets disallowed in job name", valid.replace("    runs-on:", "    name: \${{ secrets.TOKEN }}\n    runs-on:"));
+  fixture("secrets disallowed in trigger", valid.replace("on: push", "on:\n  workflow_dispatch:\n    inputs:\n      token:\n        default: \${{ secrets.TOKEN }}"));
+  fixture("anchor rejected", valid.replace("name: fixture", "name: &fixture fixture"));
+  fixture("alias rejected", valid.replace("name: fixture", "name: *fixture"));
+  fixture("merge key rejected", valid.replace("    runs-on:", "    <<: merged\n    runs-on:"));
+  fixture("multiple documents rejected", `${valid}---\n${valid}`);
+  fixture("flow mapping trap rejected", valid.replace("    runs-on: ubuntu-latest", "    runs-on: {label: ubuntu-latest}"));
+  fixture("tab indentation rejected", valid.replace("    runs-on:", "\truns-on:"));
+  fixture("scalar jobs rejected", valid.replace(/jobs:[\s\S]*$/, "jobs: invalid\n"));
+  fixture("scalar steps rejected", valid.replace(/    steps:[\s\S]*$/, "    steps: invalid\n"));
+  fixture("scalar step rejected", valid.replace(`      ${pin}`, `      - invalid\n      ${pin}`));
+  fixture("malformed block indentation rejected", workflow(`- run: |\n  echo broken\n${pin}`));
+  fixture("malformed expression addition", valid.replace("    runs-on:", "    if: \${{ github.ref + }}\n    runs-on:"));
+  fixture("malformed trailing boolean operator", valid.replace("    runs-on:", "    if: \${{ github.ref && }}\n    runs-on:"));
+  fixture("valid boolean expression", valid.replace("    runs-on:", "    if: \${{ github.ref == 'refs/heads/dev' && success() }}\n    runs-on:"), 0);
+  fixture("unpinned reusable workflow", valid + `  call:\n    uses: owner/repo/.github/workflows/build.yml@main\n`);
+  fixture("local actions alone fail", workflow("- uses: ./.github/actions/setup-vjs"));
+  fixture("bare CR cannot hide float", workflow(`${pin}\n- uses: actions/cache@v4`).replace(/\n/g, "\r"));
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@${sha} # v7\n`);
   rmSync(join(yaml, "fixture.yml"));
+  check("composite action", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n`);
+  check("composite floating action", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  rmSync(join(yaml, "action.yml"));
   check("empty YAML directory", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "fixture.yml"), workflow("- run: echo no-actions"));
+  check("YAML without references", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  symlinkSync(join(dir, "outside.yml"), join(yaml, "escape.yml"));
+  writeFileSync(join(dir, "outside.yml"), `${pin}\n`);
+  check("YAML directory symlink escape", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  rmSync(join(yaml, "escape.yml"));
+  const symlinkRepo = join(dir, "symlink-repo");
+  mkdirSync(join(symlinkRepo, ".github/scripts/lib"), { recursive: true });
+  mkdirSync(join(symlinkRepo, ".github/actions"), { recursive: true });
+  copyFileSync(join(root, ".github/scripts/check-action-pins.vts"), join(symlinkRepo, ".github/scripts/check-action-pins.vts"));
+  copyFileSync(join(root, ".github/scripts/lib/yaml12.vts"), join(symlinkRepo, ".github/scripts/lib/yaml12.vts"));
+  symlinkSync(dir, join(symlinkRepo, ".github/actions/escape"));
+  writeFileSync(join(yaml, "fixture.yml"), workflow(`${pin}\n- uses: ./.github/actions/escape`));
+  check("local action symlink escape", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml }, symlinkRepo);
 
   const metadata = command(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]);
   if (!metadata.success) throw new Error(metadata.errorText());
@@ -81,7 +155,7 @@ try {
   const index = join(dir, "index");
   const record = { name: "neotales-dbapi", vers: "0.1.0", yanked: false, cksum: "b".repeat(64) };
   const indexEnv = { INDEX_PATH: index, PACKAGE: record.name, VERSION: record.vers,
-    CHECKSUM: record.cksum, INDEX_ALLOW_ABSENT: "" };
+    CHECKSUM: record.cksum, INDEX_ALLOW_ABSENT: "", SPARSE_HTTP_STATUS: "200" };
   for (const [label, content, expected] of [
     ["matching", JSON.stringify(record), 0],
     ["missing", "", 1], ["malformed", "{", 1],
@@ -95,11 +169,42 @@ try {
     writeFileSync(index, content);
     check(`sparse ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected, indexEnv);
   }
+  writeFileSync(index, JSON.stringify(record));
+  const exactDigest = command(["vjs", ".github/scripts/verify-sparse-index.vts"], indexEnv);
+  if (exactDigest.code !== 0 || exactDigest.text() !== `${record.cksum}\n`)
+    throw new Error("successful sparse verification must print only the exact digest");
+  count++;
   writeFileSync(index, "");
   check("explicit presence probe", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
-    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1", SPARSE_HTTP_STATUS: "404" });
   check("bad checksum input", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
     { ...indexEnv, CHECKSUM: "BAD" });
+  for (const [label, status, content, expected] of [
+    ["HTTP 200 exact record", "200", JSON.stringify(record), 0],
+    ["HTTP 200 empty is not absent", "200", "", 1],
+    ["HTTP 200 empty object is malformed", "200", "{}", 1],
+    ["HTTP 200 malformed JSON", "200", "{", 1],
+    ["HTTP 200 duplicate", "200", `${JSON.stringify(record)}\n${JSON.stringify(record)}`, 1],
+    ["HTTP 200 yanked", "200", JSON.stringify({ ...record, yanked: true }), 1],
+    ["HTTP 200 wrong digest", "200", JSON.stringify({ ...record, cksum: "c".repeat(64) }), 1],
+    ["HTTP 200 wrong field types", "200", JSON.stringify({ ...record, yanked: "false" }), 1],
+    ["HTTP 200 only other version", "200", JSON.stringify({ ...record, vers: "9.9.9" }), 3],
+    ["HTTP 404 absence", "404", "", 3],
+    ["HTTP 503 is failure", "503", "", 1],
+  ] as const) {
+    writeFileSync(index, content);
+    check(`sparse status ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected,
+      { ...indexEnv, SPARSE_HTTP_STATUS: status, INDEX_PATH: index, INDEX_ALLOW_ABSENT: "1" });
+  }
+
+  const planResult = command(["vjs", ".github/scripts/publish-plan.vts"]);
+  if (!planResult.success) throw new Error(`publish plan: ${planResult.errorText()}`);
+  const planRows = planResult.text().trimEnd().split("\n").map(row => row.split("\t"));
+  if (planRows.length !== 24 || planRows.some(row => row.length !== 2) ||
+      planRows.some((row, i) => row[0] !== PACKAGES[i] ||
+        resolve(root, row[1]) !== dirname(data.packages.find(pkg => pkg.name === row[0]).manifest_path)))
+    throw new Error("publish plan must contain all 24 ordered package/manifest-directory rows");
+  count++;
 
   const release = readFileSync(".github/workflows/release.yml", "utf8");
   const guard = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
@@ -120,8 +225,11 @@ try {
   mkdirSync(copy);
   check("extract fixture", ["tar", "-xf", archive, "-C", copy], 0);
   copyFileSync(join(root, "eng/version-consistency.vts"), join(copy, "eng/version-consistency.vts"));
-  for (const name of ["manifest-version", "verify-sparse-index"])
+  for (const name of ["manifest-version", "verify-sparse-index", "publish-plan"])
     copyFileSync(join(root, `.github/scripts/${name}.vts`), join(copy, `.github/scripts/${name}.vts`));
+  mkdirSync(join(copy, "eng/lib"), { recursive: true });
+  for (const name of ["package-preflight", "toml"])
+    copyFileSync(join(root, `eng/lib/${name}.vts`), join(copy, `eng/lib/${name}.vts`));
 
   // Exercise the actual publish shell with local cargo/curl stubs. No registry,
   // network, credentials, sleeps or uploads are possible in these fixtures.
@@ -130,26 +238,59 @@ try {
   const body = publishSection.split("        run: |\n")[1];
   if (!body) throw new Error("missing publish body");
   const publishShell = join(dir, "publish.sh");
-  writeFileSync(publishShell, body.replace(/^          /gm, "")
-    .replace(/packages=\([\s\S]*?\n\)/, "packages=(neotales-dbapi)"));
+  writeFileSync(publishShell, body.replace(/^          /gm, ""));
   check("publish shell syntax", ["bash", "-n", publishShell], 0);
   const bin = join(dir, "bin");
   mkdirSync(bin);
   const archiveBytes = join(dir, "bytes");
   writeFileSync(archiveBytes, "fixture archive\n");
   const checksum = command(["sha256sum", archiveBytes]).text().split(" ")[0];
+  const cargoPath = command(["which", "cargo"]).text().trim();
+  const commit = command(["git", "rev-parse", "HEAD"]).text().trim();
+  if (!cargoPath) throw new Error("cargo not found");
   const cargoStub = `#!/usr/bin/env bash
 set -euo pipefail
 case "$1" in
+  metadata) exec "$FIXTURE_REAL_CARGO" "$@" ;;
   package)
+    package=""
+    while [ "$#" -gt 0 ]; do if [ "$1" = "-p" ]; then package="$2"; break; fi; shift; done
+    test -n "$package"
+    printf 'package %s\\n' "$package" >> "$FIXTURE_STATE/events"
+    printf '%s' "$package" > "$FIXTURE_STATE/current"
+    if [ "$FIXTURE_SCENARIO" = package-external ]; then
+      echo 'error: no matching package named \`totally-external\` found' >&2; exit 101
+    fi
+    if [ "$FIXTURE_SCENARIO" = package-sibling ] && [ "$package" = neotales-dbapi-sqlite ] && [ ! -f "$FIXTURE_STATE/package-retried" ]; then
+      touch "$FIXTURE_STATE/package-retried"
+      printf 'error: failed to prepare local package for uploading\\n\\nCaused by:\\n  no matching package named \`neotales-dbapi\` found\\n  location searched: crates.io index\\n  required by package \`%s v%s (fixture)\`\\n' "$package" "$FIXTURE_VERSION" >&2
+      exit 101
+    fi
     mkdir -p target/package
-    cp "$FIXTURE_BYTES" "target/package/neotales-dbapi-$FIXTURE_VERSION.crate"
+    cp "$FIXTURE_BYTES" "target/package/$package-$FIXTURE_VERSION.crate"
     ;;
   publish)
-    touch "$FIXTURE_STATE/published"
+    package=""
+    while [ "$#" -gt 0 ]; do if [ "$1" = "-p" ]; then package="$2"; break; fi; shift; done
+    test -n "$package"
+    printf 'publish %s\\n' "$package" >> "$FIXTURE_STATE/events"
+    printf '%s\\n' "$package" >> "$FIXTURE_STATE/published"
+    attempts=$(grep -Fxc "$package" "$FIXTURE_STATE/published")
+    if [ "$FIXTURE_SCENARIO" = interrupted ] && [ "$package" = "$FIXTURE_STOP" ]; then
+      echo 'permanent failure'; exit 101
+    fi
     case "$FIXTURE_SCENARIO" in
       recovery|recovery-mismatch) echo 'already uploaded'; exit 101 ;;
+      ambiguous-visible) touch "$FIXTURE_STATE/visible-$package"; printf 'error: failed to publish to registry at https://crates.io\\nCaused by:\\n  connection reset by peer\\n'; exit 101 ;;
+      ambiguous-missing) printf 'error: failed to publish to registry at https://crates.io\\nCaused by:\\n  connection reset by peer\\n'; exit 101 ;;
+      unrelated429) echo 'other-service HTTP 429'; exit 101 ;;
+      true429|true429-visible)
+        if [ "$attempts" -eq 1 ]; then
+          [ "$FIXTURE_SCENARIO" != true429-visible ] || touch "$FIXTURE_STATE/visible-$package"
+          printf 'error: failed to publish to registry at https://crates.io\\n  failed to get a 200 OK response, got 429\\n'; exit 101
+        fi ;;
     esac
+    touch "$FIXTURE_STATE/visible-$package"
     ;;
   *) exit 90 ;;
 esac
@@ -157,31 +298,121 @@ esac
   const curlStub = `#!/usr/bin/env bash
 set -euo pipefail
 output=""
+url=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output="$2"; shift 2 ;;
     -w) shift 2 ;;
-    *) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
 test -n "$output"
 if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
-if [ "$FIXTURE_SCENARIO" = existing ] || [ "$FIXTURE_SCENARIO" = mismatch ] || [ -f "$FIXTURE_STATE/published" ]; then
+ package="\${url##*/}"
+ printf 'probe %s\\n' "$package" >> "$FIXTURE_STATE/events"
+ if [ "$FIXTURE_SCENARIO" = delayed ] && [ -f "$FIXTURE_STATE/visible-$package" ] && [ ! -f "$FIXTURE_STATE/probed-$package" ]; then
+   touch "$FIXTURE_STATE/probed-$package"
+   : > "$output"
+   printf 404
+   exit 0
+ fi
+ if [ "$FIXTURE_SCENARIO" = existing ] || [ "$FIXTURE_SCENARIO" = mismatch ] || [ -f "$FIXTURE_STATE/visible-$package" ] || { { [ "$FIXTURE_SCENARIO" = recovery ] || [ "$FIXTURE_SCENARIO" = recovery-mismatch ]; } && grep -Fxq "$package" "$FIXTURE_STATE/published" 2>/dev/null; }; then
   checksum="$FIXTURE_CHECKSUM"
   case "$FIXTURE_SCENARIO" in
     *mismatch) checksum=$(printf '%064d' 0) ;;
   esac
-  printf '{"name":"neotales-dbapi","vers":"%s","yanked":false,"cksum":"%s"}\\n' "$FIXTURE_VERSION" "$checksum" > "$output"
-else
-  : > "$output"
-fi
-printf 200
+  printf '{"name":"%s","vers":"%s","yanked":false,"cksum":"%s"}\\n' "$package" "$FIXTURE_VERSION" "$checksum" > "$output"
+   printf 200
+ else
+   : > "$output"
+   printf 404
+ fi
 `;
   for (const [name, text] of [["cargo", cargoStub], ["curl", curlStub],
-    ["sleep", "#!/usr/bin/env bash\nexit 91\n"]]) {
+    ["git", `#!/usr/bin/env bash\n[ "$*" = "rev-parse HEAD" ] || exit 91\nprintf '%s\\n' '${commit}'\n`],
+    ["sleep", "#!/usr/bin/env bash\nprintf 'sleep\\n' >> \"$FIXTURE_STATE/events\"\nexit 0\n"]]) {
     writeFileSync(join(bin, name), text);
     chmodSync(join(bin, name), 0o755);
   }
+  function runPublish(scenario: string, state: string, expected: number, extra: Record<string, string> = {}): void {
+    const result = command(["bash", publishShell], {
+      PATH: `${bin}:${process.env.PATH}`, FIXTURE_SCENARIO: scenario, FIXTURE_STATE: state,
+      FIXTURE_BYTES: archiveBytes, FIXTURE_VERSION: baseVersion, FIXTURE_CHECKSUM: checksum,
+      FIXTURE_REAL_CARGO: cargoPath, FIXTURE_STOP: PACKAGES[12], GITHUB_STEP_SUMMARY: join(state, "summary"), ...extra,
+    }, copy);
+    if (result.code !== expected) throw new Error(`publish ${scenario}: expected ${expected}, got ${result.code}\n${result.text()}${result.errorText()}`);
+    if (expected === 1 && (!`${result.text()}${result.errorText()}`.includes("::error::") ||
+        !result.text().includes("status=FAILED")))
+      throw new Error(`publish ${scenario}: missing visible error or FAILED status`);
+    if (expected === 0 && !result.text().includes("status=VERIFIED"))
+      throw new Error(`publish ${scenario}: missing visible VERIFIED status`);
+    count++;
+  }
+  function uploads(state: string): string[] {
+    const file = join(state, "published");
+    return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
+  }
+  function verifiedRows(text: string): string[] {
+    return text.split("\n").filter(line => line.startsWith("status=VERIFIED "));
+  }
+  function assertVerifiedRows(label: string, rows: string[], packages: readonly string[]): void {
+    const expected = packages.map(name =>
+      `status=VERIFIED package=${name} version=${baseVersion} commit=${commit} sha256=${checksum}`);
+    if (rows.join("\n") !== expected.join("\n"))
+      throw new Error(`${label}: incorrect verified package, order, version, commit or digest`);
+  }
+  for (const [scenario, expected, firstAttempts] of [
+    ["ambiguous-visible", 0, 1], ["ambiguous-missing", 1, 1],
+    ["unrelated429", 1, 1], ["true429", 0, 2], ["true429-visible", 0, 1],
+    ["package-external", 1, 0], ["package-sibling", 0, 1], ["delayed", 0, 1],
+  ] as const) {
+    const state = join(dir, scenario);
+    mkdirSync(state);
+    runPublish(scenario, state, expected);
+    if (uploads(state).filter(name => name === PACKAGES[0]).length !== firstAttempts)
+      throw new Error(`${scenario}: incorrect first-package upload count`);
+    if (expected === 1 && uploads(state).length !== firstAttempts)
+      throw new Error(`${scenario}: continued after failure`);
+    if (expected === 0) {
+      const expectedUploads = scenario === "true429"
+        ? PACKAGES.flatMap(name => [name, name]) : [...PACKAGES];
+      if (uploads(state).join("\n") !== expectedUploads.join("\n"))
+        throw new Error(`${scenario}: wrong upload sequence or duplicate upload`);
+    }
+    if (scenario === "true429" || scenario === "true429-visible") {
+      const events = readFileSync(join(state, "events"), "utf8").trim().split("\n");
+      for (const name of PACKAGES) {
+        const start = events.indexOf(`publish ${name}`);
+        if (events[start + 1] !== "sleep" || events[start + 2] !== `probe ${name}` ||
+            (scenario === "true429" && events[start + 3] !== `publish ${name}`))
+          throw new Error(`${scenario}: retry did not back off then probe ${name}`);
+      }
+    }
+    if (scenario === "package-sibling") {
+      const events = readFileSync(join(state, "events"), "utf8").trim().split("\n");
+      const first = events.indexOf("package neotales-dbapi-sqlite");
+      if (events[first + 1] !== "sleep" || events[first + 2] !== "probe neotales-dbapi" ||
+          events[first + 3] !== "package neotales-dbapi-sqlite")
+        throw new Error("sibling packaging retry did not back off and reverify predecessor");
+    }
+    count++;
+  }
+  const interrupted = join(dir, "interrupted");
+  mkdirSync(interrupted);
+  runPublish("interrupted", interrupted, 1, { CARGO_REGISTRY_TOKEN: "fixture-first-token" });
+  if (uploads(interrupted).join("\n") !== PACKAGES.slice(0, 13).join("\n"))
+    throw new Error("interrupted run did not stop at package 13");
+  runPublish("upload", interrupted, 0, { CARGO_REGISTRY_TOKEN: "fixture-fresh-token" });
+  const interruptedSummary = readFileSync(join(interrupted, "summary"), "utf8");
+  if (!interruptedSummary.includes(`status=FAILED package=${PACKAGES[12]} `))
+    throw new Error("interrupted run did not record failed package");
+  assertVerifiedRows("interrupted prefix and rerun", verifiedRows(interruptedSummary),
+    [...PACKAGES.slice(0, 12), ...PACKAGES]);
+  const attempts = uploads(interrupted);
+  const expectedAttempts = [...PACKAGES.slice(0, 13), ...PACKAGES.slice(12)];
+  if (attempts.join("\n") !== expectedAttempts.join("\n"))
+    throw new Error("rerun did not skip the verified prefix and publish the remaining suffix");
+  count++;
   for (const [scenario, expected, published] of [
     ["existing", 0, false], ["mismatch", 1, false], ["transport", 1, false],
     ["upload", 0, true], ["recovery", 0, true], ["recovery-mismatch", 1, true],
@@ -192,15 +423,102 @@ printf 200
     check(`publish ${scenario}`, ["bash", publishShell], expected, {
       PATH: `${bin}:${process.env.PATH}`, FIXTURE_SCENARIO: scenario, FIXTURE_STATE: state,
       FIXTURE_BYTES: archiveBytes, FIXTURE_VERSION: baseVersion, FIXTURE_CHECKSUM: checksum,
+      FIXTURE_REAL_CARGO: cargoPath, GITHUB_STEP_SUMMARY: join(state, "summary"),
     }, copy);
     if (existsSync(join(state, "published")) !== published) throw new Error(`upload gate ${scenario}`);
+    if (scenario === "upload" || scenario === "existing")
+      assertVerifiedRows(scenario, verifiedRows(readFileSync(join(state, "summary"), "utf8")), PACKAGES);
+    if (scenario === "upload") {
+      const uploaded = readFileSync(join(state, "published"), "utf8").trim().split("\n");
+      if (uploaded.length !== 24 || uploaded.some((name, i) => name !== PACKAGES[i]))
+        throw new Error("successful publish must upload all 24 packages exactly once in dependency order");
+      count++;
+    }
+  }
+  const noSummaryState = join(dir, "missing-summary");
+  mkdirSync(noSummaryState);
+  const noSummaryResult = command(["bash", publishShell], {
+    PATH: `${bin}:${process.env.PATH}`, FIXTURE_SCENARIO: "upload", FIXTURE_STATE: noSummaryState,
+    FIXTURE_BYTES: archiveBytes, FIXTURE_VERSION: baseVersion, FIXTURE_CHECKSUM: checksum,
+    FIXTURE_REAL_CARGO: cargoPath, GITHUB_STEP_SUMMARY: "",
+  }, copy);
+  if (noSummaryResult.code !== 0 || !noSummaryResult.text().includes("status=VERIFIED"))
+    throw new Error(`publish summary stdout fallback failed: ${noSummaryResult.text()}${noSummaryResult.errorText()}`);
+  assertVerifiedRows("stdout fallback", verifiedRows(noSummaryResult.text()), PACKAGES);
+  count++;
+  if (!existsSync(join(noSummaryState, "published"))) throw new Error("publish did not run without summary destination");
+  const locks = ["Cargo.lock", "dbapi-d1/emulator/worker/Cargo.lock", "dbapi-d1/hosted-vetting/Cargo.lock",
+    "tokio-postgres/conformance/Cargo.lock", "eng/readme-doctests/Cargo.lock"];
+  const originals = locks.map(path => readFileSync(join(copy, path), "utf8"));
+  const manifests = data.packages.map(pkg => pkg.manifest_path.slice(root.length + 1));
+  const finalManifest = join(copy, "tokio-postgres/Cargo.toml");
+  const finalOriginal = readFileSync(finalManifest, "utf8");
+  writeFileSync(finalManifest, `${finalOriginal}\n[invalid\n`);
+  const beforeInvalid = manifests.map(path => readFileSync(join(copy, path), "utf8"));
+  check("malformed final manifest rejects before writes", ["vjs", "eng/version-consistency.vts"], 1, { VERSION_SET: "0.1.0" }, copy);
+  if (manifests.some((path, i) => readFileSync(join(copy, path), "utf8") !== beforeInvalid[i]))
+    throw new Error("invalid final manifest caused partial writes");
+  writeFileSync(finalManifest, finalOriginal);
+  const validManifestBytes = manifests.map(path => readFileSync(join(copy, path), "utf8"));
+  for (const version of ["00.1.0", "0.1.0-alpha..5", "0.1.0-01"]) {
+    check(`invalid semver ${version}`, ["vjs", "eng/version-consistency.vts"], 1, { VERSION_SET: version }, copy);
+    if (manifests.some((path, i) => readFileSync(join(copy, path), "utf8") !== validManifestBytes[i]))
+      throw new Error(`invalid version ${version} modified manifests`);
+  }
+  const metadataBin = join(dir, "metadata-bin");
+  mkdirSync(metadataBin);
+  const metadataFile = join(dir, "version-metadata.json");
+  writeFileSync(join(metadataBin, "cargo"), '#!/usr/bin/env bash\ncat "$FIXTURE_METADATA"\n');
+  chmodSync(join(metadataBin, "cargo"), 0o755);
+  const versionEnv = { PATH: `${metadataBin}:${process.env.PATH}`, FIXTURE_METADATA: metadataFile };
+  function writeMetadata(version: string): void {
+    writeFileSync(metadataFile, JSON.stringify({ ...data, packages: data.packages.map(pkg => ({ ...pkg, version })) }));
+  }
+  function refreshLocks(version: string): void {
+    for (const path of locks) {
+      const full = join(copy, path);
+      const raw = readFileSync(full, "utf8");
+      let changed = 0;
+      const updated = raw.replace(/\[\[package\]\][\s\S]*?(?=\n\[\[package\]\]|$)/g, block => {
+        const name = /^name = "([^"]+)"$/m.exec(block)?.[1];
+        if (!name || !PACKAGES.includes(name)) return block;
+        changed++;
+        return block.replace(/^version = "[^"]+"$/m, `version = "${version}"`);
+      });
+      if (!changed) throw new Error(`no workspace entries in ${path}`);
+      writeFileSync(full, updated);
+    }
   }
   check("simulate 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "0.1.0" }, copy);
-  check("verify simulated 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "" }, copy);
+  writeMetadata("0.1.0");
+  const stale = command(["vjs", "eng/version-consistency.vts"], { ...versionEnv, VERSION_SET: "" }, copy);
+  if (stale.code !== 1 || locks.some(path => !stale.errorText().includes(path)))
+    throw new Error(`all five stale locks must fail: ${stale.text()}${stale.errorText()}`);
+  count++;
+  refreshLocks("0.1.0");
+  check("verify simulated 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { ...versionEnv, VERSION_SET: "" }, copy);
   // Run the fixed tag script against the disposable manifests.
   check("simulated exact tag", ["vjs", join(root, ".github/scripts/check-release-tag.vts")], 0, { TAG: "v0.1.0" }, copy);
   check("round trip original version", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: baseVersion }, copy);
-  check("verify round trip", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "" }, copy);
+  refreshLocks(baseVersion);
+  writeMetadata(baseVersion);
+  check("verify round trip", ["vjs", "eng/version-consistency.vts"], 0, { ...versionEnv, VERSION_SET: "" }, copy);
+  if (locks.some((path, i) => readFileSync(join(copy, path), "utf8") !== originals[i]))
+    throw new Error("lockfiles did not round trip");
+  for (const path of locks) {
+    const full = join(copy, path);
+    const original = readFileSync(full, "utf8");
+    const name = path === "tokio-postgres/conformance/Cargo.lock" ? "neotales-tokio-postgres" : "neotales-dbapi";
+    const block = new RegExp(`\\[\\[package\\]\\]\\nname = "${name}"\\n[\\s\\S]*?(?=\\n\\[\\[package\\]\\]|$)`);
+    const missing = original.replace(block, "");
+    if (missing === original) throw new Error(`missing fixture package ${name} in ${path}`);
+    writeFileSync(full, missing);
+    const result = command(["vjs", "eng/version-consistency.vts"], { ...versionEnv, VERSION_SET: "" }, copy);
+    if (result.code !== 1 || !result.errorText().includes(name) || !result.errorText().includes(path))
+      throw new Error(`${path}: missing required package not diagnosed: ${result.text()}${result.errorText()}`);
+    writeFileSync(full, original);
+    count++;
+  }
   for (const pkg of data.packages) {
     const relative = pkg.manifest_path.slice(root.length + 1);
     if (readFileSync(join(copy, relative), "utf8") !== readFileSync(pkg.manifest_path, "utf8"))
