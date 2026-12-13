@@ -1,0 +1,213 @@
+// Offline subprocess fixtures exercise the actual release entrypoints, never uploads.
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import process from "node:process";
+import { execSync } from "vael:exec";
+import { PACKAGES } from "../../eng/lib/package-preflight.vts";
+
+const root = resolve(".");
+const temp = process.env.TMPDIR || process.env.RUNNER_TEMP;
+if (!temp) throw new Error("TMPDIR or RUNNER_TEMP required for isolated fixtures");
+const dir = mkdtempSync(join(temp, "release-gates-"));
+const yaml = join(dir, "yaml");
+mkdirSync(yaml);
+let count = 0;
+function command(args: string[], env: Record<string, string> = {}, cwd = root) {
+  return execSync(args, { cwd, env, stdout: "piped", stderr: "piped" });
+}
+function check(label: string, args: string[], expected: number, env: Record<string, string> = {}, cwd = root): void {
+  const result = command(args, env, cwd);
+  if (result.code !== expected)
+    throw new Error(`${label}: expected ${expected}, got ${result.code}\n${result.text()}${result.errorText()}`);
+  count++;
+}
+const sha = "a".repeat(40);
+const pin = `- uses: actions/checkout@${sha} # v7`;
+function fixture(label: string, text: string, expected = 1): void {
+  writeFileSync(join(yaml, "fixture.yml"), text);
+  check(label, ["vjs", ".github/scripts/check-action-pins.vts"], expected, { ACTION_PINS_DIR: yaml });
+}
+try {
+  check("real repo pins", ["vjs", ".github/scripts/check-action-pins.vts"], 0);
+  fixture("block scalar and quoted hash", `steps:\n  - run: |-\n      uses: fake@v1\n      echo "# not a pin"\n  ${pin}\n`, 0);
+  fixture("CRLF", `${pin}\r\n`, 0);
+  fixture("bare CR cannot hide a float", `${pin}\r- uses: actions/cache@v4\r`);
+  fixture("bare CR safe pins", `${pin}\r`, 0);
+  for (const text of [
+    `name: &anchor x`, `name: *alias`, `name: &`, `name: *`, `run: |2`, `name: &\u00a0anchor x`, `name: *\u00a0alias`,
+    `name: &é x`, `name: *é`, `if: && true`, `if: !tag true`, `name: !<tag:example> x`,
+    `%YAML 1.2`, `? uses`, `<<: value`, `"uses": actions/cache@v4`,
+    `- "uses": actions/cache@v4`, `jobs: { build: value }`,
+    `needs: [safe, *alias]`, `needs: [*alias]`, `needs: [safe, &\u00a0anchor x]`,
+    `steps:\n  - needs: [safe]`, `uses: actions/cache@v4`,
+    `uses: actions/cache@${sha}`, `uses: \${{ inputs.action }}`,
+    `uses: docker://image@sha256:abc`, `uses: docker://image@sha256:${"a".repeat(64)}suffix`,
+    `uses: docker://image@sha256:${"A".repeat(64)}`, `uses: ./../escape`,
+    `uses: ./safe/../escape`, `uses: ../outside`,
+  ]) fixture(`unsupported ${text}`, `${pin}\n${text}\n`);
+  fixture("block scalar sibling is not shell", `steps:\n  - run: |\n      echo fine\n    uses: actions/cache@v4\n${pin}\n`);
+  fixture("local actions alone fail", "uses: ./.github/actions/setup-vjs\n");
+  fixture("version comment inside quotes does not count", `uses: "actions/cache@${sha} # v4"\n`);
+  fixture("allowlisted flow scalars", `${pin}\nneeds: [check, version]\nbranches: ["**"]\nif: success() && true\n`, 0);
+  fixture("strict Docker and local", `${pin}\nuses: docker://image@sha256:${"b".repeat(64)}\nuses: ./.github/actions/setup-vjs\n`, 0);
+  rmSync(join(yaml, "fixture.yml"));
+  check("empty YAML directory", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+
+  const metadata = command(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]);
+  if (!metadata.success) throw new Error(metadata.errorText());
+  const data = JSON.parse(metadata.text());
+  const baseVersion = data.packages[0]?.version;
+  if (typeof baseVersion !== "string" || data.packages.some(pkg => pkg.version !== baseVersion))
+    throw new Error("workspace version mismatch");
+  if (data.packages.length !== 24 || new Set(data.packages.map(p => p.name)).size !== PACKAGES.length ||
+      !PACKAGES.every(name => data.packages.some(p => p.name === name))) throw new Error("package set mismatch");
+  count++;
+  const meta = join(dir, "meta.json");
+  writeFileSync(meta, JSON.stringify(data));
+  check("24 MSRVs", ["vjs", ".github/scripts/check-msrv.vts"], 0, { METADATA_PATH: meta });
+  data.packages[23].rust_version = "1.99";
+  writeFileSync(meta, JSON.stringify(data));
+  check("wrong final MSRV", ["vjs", ".github/scripts/check-msrv.vts"], 1, { METADATA_PATH: meta });
+  check("exact tag", ["vjs", ".github/scripts/check-release-tag.vts"], 0, { TAG: `v${baseVersion}` });
+  check("wrong tag", ["vjs", ".github/scripts/check-release-tag.vts"], 1, { TAG: "vwrong-version" });
+  check("missing tag", ["vjs", ".github/scripts/check-release-tag.vts"], 1, { TAG: "" });
+  check("missing manifest", ["vjs", ".github/scripts/manifest-version.vts"], 1, { MANIFEST_PATH: "" });
+  for (const pkg of data.packages) {
+    const result = command(["vjs", ".github/scripts/manifest-version.vts"], { MANIFEST_PATH: pkg.manifest_path });
+    if (!result.success || result.text().trim() !== baseVersion) throw new Error(`manifest ${pkg.name}`);
+    count++;
+  }
+
+  const index = join(dir, "index");
+  const record = { name: "neotales-dbapi", vers: "0.1.0", yanked: false, cksum: "b".repeat(64) };
+  const indexEnv = { INDEX_PATH: index, PACKAGE: record.name, VERSION: record.vers,
+    CHECKSUM: record.cksum, INDEX_ALLOW_ABSENT: "" };
+  for (const [label, content, expected] of [
+    ["matching", JSON.stringify(record), 0],
+    ["missing", "", 1], ["malformed", "{", 1],
+    ["duplicate", `${JSON.stringify(record)}\n${JSON.stringify(record)}`, 1],
+    ["yanked", JSON.stringify({ ...record, yanked: true }), 1],
+    ["missing yanked", JSON.stringify({ name: record.name, vers: record.vers, cksum: record.cksum }), 1],
+    ["wrong name", JSON.stringify({ ...record, name: "wrong" }), 1],
+    ["wrong version", JSON.stringify({ ...record, vers: "0.2.0" }), 1],
+    ["wrong checksum", JSON.stringify({ ...record, cksum: "c".repeat(64) }), 1],
+  ] as const) {
+    writeFileSync(index, content);
+    check(`sparse ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected, indexEnv);
+  }
+  writeFileSync(index, "");
+  check("explicit presence probe", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  check("bad checksum input", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+    { ...indexEnv, CHECKSUM: "BAD" });
+
+  const release = readFileSync(".github/workflows/release.yml", "utf8");
+  const guard = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+  if (release.split(guard).length !== 3 || !release.includes('cache: "false"') ||
+      !release.includes("needs: [check, version]")) throw new Error("release guards regressed");
+  for (const [event, ref, expected] of [
+    ["push", "refs/heads/dev", false], ["workflow_dispatch", "refs/tags/v0.1.0", false],
+    ["push", "refs/tags/v0.1.0", true],
+  ] as const) {
+    if ((event === "push" && ref.startsWith("refs/tags/v")) !== expected) throw new Error("trigger guard");
+    count++;
+  }
+
+  // Copy the tracked workspace, then overlay only the version tooling under test.
+  const archive = join(dir, "source.tar");
+  check("archive fixture", ["git", "archive", "--format=tar", `--output=${archive}`, "HEAD"], 0);
+  const copy = join(dir, "copy");
+  mkdirSync(copy);
+  check("extract fixture", ["tar", "-xf", archive, "-C", copy], 0);
+  copyFileSync(join(root, "eng/version-consistency.vts"), join(copy, "eng/version-consistency.vts"));
+  for (const name of ["manifest-version", "verify-sparse-index"])
+    copyFileSync(join(root, `.github/scripts/${name}.vts`), join(copy, `.github/scripts/${name}.vts`));
+
+  // Exercise the actual publish shell with local cargo/curl stubs. No registry,
+  // network, credentials, sleeps or uploads are possible in these fixtures.
+  const publishSection = release.split("      - name: Publish every crate in dependency order\n")[1];
+  if (!publishSection) throw new Error("missing publish shell");
+  const body = publishSection.split("        run: |\n")[1];
+  if (!body) throw new Error("missing publish body");
+  const publishShell = join(dir, "publish.sh");
+  writeFileSync(publishShell, body.replace(/^          /gm, "")
+    .replace(/packages=\([\s\S]*?\n\)/, "packages=(neotales-dbapi)"));
+  check("publish shell syntax", ["bash", "-n", publishShell], 0);
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const archiveBytes = join(dir, "bytes");
+  writeFileSync(archiveBytes, "fixture archive\n");
+  const checksum = command(["sha256sum", archiveBytes]).text().split(" ")[0];
+  const cargoStub = `#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  package)
+    mkdir -p target/package
+    cp "$FIXTURE_BYTES" "target/package/neotales-dbapi-$FIXTURE_VERSION.crate"
+    ;;
+  publish)
+    touch "$FIXTURE_STATE/published"
+    case "$FIXTURE_SCENARIO" in
+      recovery|recovery-mismatch) echo 'already uploaded'; exit 101 ;;
+    esac
+    ;;
+  *) exit 90 ;;
+esac
+`;
+  const curlStub = `#!/usr/bin/env bash
+set -euo pipefail
+output=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    *) shift ;;
+  esac
+done
+test -n "$output"
+if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
+if [ "$FIXTURE_SCENARIO" = existing ] || [ "$FIXTURE_SCENARIO" = mismatch ] || [ -f "$FIXTURE_STATE/published" ]; then
+  checksum="$FIXTURE_CHECKSUM"
+  case "$FIXTURE_SCENARIO" in
+    *mismatch) checksum=$(printf '%064d' 0) ;;
+  esac
+  printf '{"name":"neotales-dbapi","vers":"%s","yanked":false,"cksum":"%s"}\\n' "$FIXTURE_VERSION" "$checksum" > "$output"
+else
+  : > "$output"
+fi
+printf 200
+`;
+  for (const [name, text] of [["cargo", cargoStub], ["curl", curlStub],
+    ["sleep", "#!/usr/bin/env bash\nexit 91\n"]]) {
+    writeFileSync(join(bin, name), text);
+    chmodSync(join(bin, name), 0o755);
+  }
+  for (const [scenario, expected, published] of [
+    ["existing", 0, false], ["mismatch", 1, false], ["transport", 1, false],
+    ["upload", 0, true], ["recovery", 0, true], ["recovery-mismatch", 1, true],
+    ["upload-mismatch", 1, true],
+  ] as const) {
+    const state = join(dir, scenario);
+    mkdirSync(state);
+    check(`publish ${scenario}`, ["bash", publishShell], expected, {
+      PATH: `${bin}:${process.env.PATH}`, FIXTURE_SCENARIO: scenario, FIXTURE_STATE: state,
+      FIXTURE_BYTES: archiveBytes, FIXTURE_VERSION: baseVersion, FIXTURE_CHECKSUM: checksum,
+    }, copy);
+    if (existsSync(join(state, "published")) !== published) throw new Error(`upload gate ${scenario}`);
+  }
+  check("simulate 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "0.1.0" }, copy);
+  check("verify simulated 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "" }, copy);
+  // Run the fixed tag script against the disposable manifests.
+  check("simulated exact tag", ["vjs", join(root, ".github/scripts/check-release-tag.vts")], 0, { TAG: "v0.1.0" }, copy);
+  check("round trip original version", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: baseVersion }, copy);
+  check("verify round trip", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "" }, copy);
+  for (const pkg of data.packages) {
+    const relative = pkg.manifest_path.slice(root.length + 1);
+    if (readFileSync(join(copy, relative), "utf8") !== readFileSync(pkg.manifest_path, "utf8"))
+      throw new Error(`round trip changed ${relative}`);
+  }
+  count++;
+  console.log(`release gates: ${count} fixtures passed (24 manifest probes; 0.1.0 round trip)`);
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

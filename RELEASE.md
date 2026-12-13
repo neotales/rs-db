@@ -4,6 +4,26 @@ Publishing runs from `release.yml`. It is driven by a tag and authenticates with
 a short-lived crates.io token obtained over OIDC. There is no
 `CARGO_REGISTRY_TOKEN` secret in this repository.
 
+Repository automation pins VaelJS `v0.0.0-alpha.15` and verifies its archive's
+SHA-256 and exact runtime version. Scripts accept environment overrides, not
+trailing CLI arguments.
+
+Both `version` and `publish` require
+`github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`.
+Dispatching on a tag still runs checks only. Release `check` reruns all action
+pin validation independently of workflow path filters and stays `contents: read`.
+Before tagging, require full CI, pins and audit green for that same commit.
+
+The publish job builds the clean tag with `cache: "false"`: no restored build
+cache, downloaded build artifacts or GitHub environment. Before either skipping
+an existing version or recovering an “already uploaded” response, it runs
+`cargo package --locked --no-verify` and compares the local archive SHA-256 with
+the sparse index. Exactly one matching name/version, `yanked === false`, and an
+identical checksum are required. Malformed, duplicate, yanked or mismatched
+records fail hard; transport errors are not absence. After upload, bounded
+sparse-index propagation verification must finish before any dependent crate.
+An ambiguous upload is verified, never blindly uploaded again.
+
 ## The version rule
 
 Every publishable crate carries the same literal version. The tag is `v` plus
@@ -141,9 +161,10 @@ every crate is uploaded, not part of any one crate.
    these crates again.
 
 The first tagged run after the manual uploads does not fail on the versions
-already published. Before each upload the publish job asks crates.io whether
-that exact version exists and skips it when it does; a tag whose 24 versions are
-all present therefore completes as a no-op. The tag is provenance for the first
+already published. Before each upload the publish job verifies that the sparse
+index's exact version is non-yanked and matches the local archive SHA-256; only
+then may it skip. A tag whose 24 versions are all identical therefore completes
+without uploading. The tag is provenance for the first
 version, not its publish trigger. Every later version publishes from its `v*`
 tag.
 
@@ -194,7 +215,7 @@ everywhere rather than publish under an unowned name.
 4. The workflow runs the checks and dry runs, then publishes in order. One OIDC
    exchange covers every crate whose trusted publisher matches this repository,
    `release.yml` and an empty environment.
-5. A re-run skips a version already on crates.io. Do not republish it, and do not
+5. A re-run skips only checksum-verified, non-yanked versions on crates.io. Do not republish them, and do not
    delete or move the tag.
 
 A manual run, `workflow_dispatch`, runs the checks and dry runs only. It never

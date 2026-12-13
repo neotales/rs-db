@@ -2,10 +2,9 @@
 
 import { createSync, extractSync, type CreateSource } from "vael:archive";
 import { execSync } from "vael:exec";
-import { copyFile, mkdir, readDir, readTextFile, remove, writeTextFile } from "vael:fs";
 import { diskUsage } from "vael:os/sysinfo";
 import { posix as path } from "vael:path";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -23,14 +22,14 @@ function asString(value: unknown): string | null {
 }
 
 function copyDirRecursive(src: string, dst: string): void {
-  mkdir(dst, { recursive: true });
-  for (const entry of readDir(src)) {
+  mkdirSync(dst, { recursive: true });
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
     const srcPath = path.join(src, entry.name);
     const dstPath = path.join(dst, entry.name);
-    if (entry.isDirectory) {
+    if (entry.isDirectory()) {
       copyDirRecursive(srcPath, dstPath);
-    } else if (entry.isFile) {
-      copyFile(srcPath, dstPath, { overwrite: true });
+    } else if (entry.isFile()) {
+      copyFileSync(srcPath, dstPath);
     }
   }
 }
@@ -38,8 +37,8 @@ function copyDirRecursive(src: string, dst: string): void {
 function main(): number {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const workspace = path.dirname(path.dirname(scriptDir));
-  const cache = path.join(homedir(), ".cache/neotales/plab-clickhouse-experimental-tmp");
-  mkdir(cache, { recursive: true });
+  const cache = process.env.TMPDIR || path.join(homedir(), ".cache/neotales/plab-clickhouse-experimental-tmp");
+  mkdirSync(cache, { recursive: true });
 
   const minFreeBytes = 8 * 1024 ** 3;
   if (diskUsage(cache).availableBytes < minFreeBytes) {
@@ -48,7 +47,7 @@ function main(): number {
   }
 
   const members = ["dbapi", "dbapi-clickhouse", "klickhouse", "migration", "migration-clickhouse"];
-  const rawManifest = readTextFile(path.join(workspace, "Cargo.toml"));
+  const rawManifest = readFileSync(path.join(workspace, "Cargo.toml"), "utf8");
   const memberList = members.map((name) => `"${name}"`).join(", ");
   const manifest = rawManifest.replace(
     /\[workspace\][\s\S]*?(?=\[workspace\.package\])/,
@@ -70,7 +69,7 @@ function main(): number {
 
     const tracked = lsFiles.text().split("\0").filter((name) => name.length > 0);
     const rewrittenManifestPath = path.join(tempRoot, "Cargo.toml.rewritten");
-    writeTextFile(rewrittenManifestPath, manifest);
+    writeFileSync(rewrittenManifestPath, manifest);
 
     const sources: CreateSource[] = tracked.map((name) => ({
       path: path.join(workspace, name),
@@ -82,18 +81,14 @@ function main(): number {
     createSync(bundle, sources, { format: "tar", overwrite: true });
 
     const source = path.join(tempRoot, "source");
-    mkdir(source, { recursive: true });
+    mkdirSync(source, { recursive: true });
     extractSync(bundle, source, { format: "tar", overwrite: true });
 
     const consumer = path.join(tempRoot, "consumer");
-    mkdir(path.join(consumer, "tests/support"), { recursive: true });
-    copyFile(path.join(source, "Cargo.lock"), path.join(consumer, "Cargo.lock"), {
-      overwrite: true,
-    });
+    mkdirSync(path.join(consumer, "tests/support"), { recursive: true });
+    copyFileSync(path.join(source, "Cargo.lock"), path.join(consumer, "Cargo.lock"));
     const fixture = path.join(source, "migration-clickhouse/tests");
-    copyFile(path.join(fixture, "live.rs"), path.join(consumer, "tests/live.rs"), {
-      overwrite: true,
-    });
+    copyFileSync(path.join(fixture, "live.rs"), path.join(consumer, "tests/live.rs"));
     copyDirRecursive(path.join(fixture, "support"), path.join(consumer, "tests/support"));
 
     const tables = parseToml(manifest);
@@ -103,7 +98,7 @@ function main(): number {
     const tokioVersion = asString(tokioTable?.["version"]);
     const getrandomVersion = asString(wsDeps?.["getrandom"]);
 
-    const mcManifest = parseToml(readTextFile(path.join(source, "migration-clickhouse/Cargo.toml")));
+    const mcManifest = parseToml(readFileSync(path.join(source, "migration-clickhouse/Cargo.toml"), "utf8"));
     const mcDevDeps = asTable(mcManifest["dev-dependencies"]);
     const testcontainersVersion = asString(mcDevDeps?.["testcontainers"]);
 
@@ -112,7 +107,7 @@ function main(): number {
       return 1;
     }
 
-    writeTextFile(
+    writeFileSync(
       path.join(consumer, "Cargo.toml"),
       `
 [workspace]
@@ -148,6 +143,16 @@ tokio = { version = "${tokioVersion}", features = ["io-util", "macros", "net", "
       ],
     ];
 
+    // Exercise archive extraction and consumer selection without Docker/builds.
+    if (process.env.PACKAGED_CHECK_ONLY === "1") {
+      const live = readFileSync(path.join(consumer, "tests/live.rs"), "utf8");
+      for (const [, selected] of cases) {
+        if (!live.includes(`fn ${selected}(`)) throw new Error(`missing consumer test: ${selected}`);
+      }
+      console.log("packaged consumer: archive extraction and 2 test selections verified");
+      return 0;
+    }
+
     for (const [features, selected] of cases) {
       const command = ["cargo", "test", "--offline", "--test", "live", ...features];
       const listing = execSync([...command, "--", "--ignored", "--list"], {
@@ -175,7 +180,7 @@ tokio = { version = "${tokioVersion}", features = ["io-util", "macros", "net", "
       }).validate();
     }
   } finally {
-    remove(tempRoot, { recursive: true });
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 
   return 0;

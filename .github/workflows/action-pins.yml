@@ -15,11 +15,19 @@ on:
       - ".github/workflows/**"
       - ".github/actions/**"
       - ".github/scripts/**"
+      - "eng/lib/**"
+      - "eng/version-consistency.vts"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
   pull_request:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
       - ".github/scripts/**"
+      - "eng/lib/**"
+      - "eng/version-consistency.vts"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions:
@@ -38,3 +46,6 @@ jobs:
       - name: Check every uses pin
         shell: bash
         run: vjs .github/scripts/check-action-pins.vts
+
+      - name: Test release gates offline
+        run: vjs .github/scripts/test-release-gates.vts

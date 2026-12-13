@@ -1,7 +1,9 @@
 // Verify that every workspace member declares rust-version = "1.100".
 
 import { execSync } from "vael:exec";
+import { readFileSync } from "node:fs";
 import process from "node:process";
+import { PACKAGES } from "../../eng/lib/package-preflight.vts";
 
 interface MetadataPackage {
   readonly name?: unknown;
@@ -15,20 +17,23 @@ interface CargoMetadata {
 const EXPECTED_MSRV = "1.100";
 
 function main(): number {
-  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+  const output = process.env.METADATA_PATH ? null : execSync(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], {
     stdout: "piped",
     stderr: "piped",
   });
-  if (!output.success) {
+  if (output && !output.success) {
     const errText = output.errorText();
     console.error(errText || "cargo metadata failed");
     return 1;
   }
 
-  const parsed = JSON.parse(output.text()) as CargoMetadata;
+  const parsed = JSON.parse(process.env.METADATA_PATH
+    ? readFileSync(process.env.METADATA_PATH, "utf8") : output!.text()) as CargoMetadata;
   const packages = Array.isArray(parsed.packages) ? (parsed.packages as MetadataPackage[]) : [];
-  if (packages.length === 0) {
-    console.error("cargo metadata listed no packages");
+  if (packages.length !== PACKAGES.length ||
+      new Set(packages.map(pkg => pkg.name)).size !== PACKAGES.length ||
+      !PACKAGES.every(name => packages.some(pkg => pkg.name === name))) {
+    console.error("cargo metadata must list exactly the 24 publishable packages");
     return 1;
   }
 
@@ -44,6 +49,7 @@ function main(): number {
       failed = true;
     }
   }
+  console.log(`checked ${packages.length} packages`);
 
   return failed ? 1 : 0;
 }

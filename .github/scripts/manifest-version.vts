@@ -1,6 +1,6 @@
 // Print package.version from the Cargo.toml specified by MANIFEST_PATH.
 
-import { readTextFile } from "vael:fs";
+import { readFileSync } from "node:fs";
 import process from "node:process";
 import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
 
@@ -18,7 +18,7 @@ function main(): number {
     return 1;
   }
 
-  const parsed = parseToml(readTextFile(manifestPath));
+  const parsed = parseToml(readFileSync(manifestPath, "utf8"));
   const pkg = asTable(parsed["package"]);
   if (!pkg) {
     console.error(`${manifestPath} has no [package] table`);

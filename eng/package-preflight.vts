@@ -36,6 +36,7 @@ function runDryRuns(allowDirty: boolean): number {
       cwd: ROOT,
       stdout: "piped",
       stderr: "piped",
+      env: { CARGO_TERM_COLOR: "never" },
     });
     const output = result.text() + result.errorText();
     if (output.length > 0) {

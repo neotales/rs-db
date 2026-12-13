@@ -13,6 +13,7 @@ import { posix as path } from "vael:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parseToml, type TomlTable } from "./lib/toml.vts";
+import { PACKAGES } from "./lib/package-preflight.vts";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -199,6 +200,9 @@ function verify(): number {
     }
   }
   internal.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  if (internal.length !== PACKAGES.length ||
+      !PACKAGES.every(name => internal.some(([actual]) => actual === name)))
+    problems.push("cargo metadata disagrees with the authoritative publishable package set");
 
   const expected = distinct.length === 1 ? distinct[0] : null;
   for (const [name, version] of internal) {

@@ -55,9 +55,10 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "$TMPDIR/vjs"
-          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.13/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz
-          echo "087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
+          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.15/vjs-v0.0.0-alpha.15-linux-amd64.tar.gz
+          echo "293562f6b019ede75eb2f2ff1432553311af3d99c0c48dfbd28ca6601ae33a88  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
           tar -xzf "$TMPDIR/vjs/archive.tar.gz" -C "$TMPDIR/vjs" vjs
+          test "$("$TMPDIR/vjs/vjs" --version)" = "vjs 0.0.0-alpha.15"
           echo "$TMPDIR/vjs" >> "$GITHUB_PATH"
           rustup toolchain install 1.100.0 --profile minimal
       - name: Prepare without secrets
@@ -96,9 +97,10 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "$TMPDIR/vjs"
-          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.13/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz
-          echo "087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
+          curl -fsSL -o "$TMPDIR/vjs/archive.tar.gz" https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.15/vjs-v0.0.0-alpha.15-linux-amd64.tar.gz
+          echo "293562f6b019ede75eb2f2ff1432553311af3d99c0c48dfbd28ca6601ae33a88  $TMPDIR/vjs/archive.tar.gz" | sha256sum -c -
           tar -xzf "$TMPDIR/vjs/archive.tar.gz" -C "$TMPDIR/vjs" vjs
+          test "$("$TMPDIR/vjs/vjs" --version)" = "vjs 0.0.0-alpha.15"
           echo "$TMPDIR/vjs" >> "$GITHUB_PATH"
           rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
           cargo install wasm-bindgen-cli --version 0.2.130 --locked

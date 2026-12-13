@@ -1,35 +1,10 @@
 // Verify that TAG matches the shared package.version of all 24 publishable crates.
 
-import { readTextFile } from "vael:fs";
+import { readFileSync } from "node:fs";
 import process from "node:process";
+import { execSync } from "vael:exec";
+import { PACKAGES, validatePublishOrder } from "../../eng/lib/package-preflight.vts";
 import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
-
-const MANIFESTS: ReadonlyArray<readonly [string, string]> = [
-  ["neotales-klickhouse", "klickhouse/Cargo.toml"],
-  ["neotales-libsql", "libsql/Cargo.toml"],
-  ["neotales-tokio-postgres", "tokio-postgres/Cargo.toml"],
-  ["neotales-dbapi-macros", "dbapi-macros/Cargo.toml"],
-  ["neotales-dbapi", "dbapi/Cargo.toml"],
-  ["neotales-dbapi-resilience", "dbapi-resilience/Cargo.toml"],
-  ["neotales-dbapi-tls", "dbapi-tls/Cargo.toml"],
-  ["neotales-migration", "migration/Cargo.toml"],
-  ["neotales-mysql-wire", "mysql-wire/Cargo.toml"],
-  ["neotales-dbapi-d1", "dbapi-d1/Cargo.toml"],
-  ["neotales-dbapi-sqlite", "dbapi-sqlite/Cargo.toml"],
-  ["neotales-dbapi-libsql", "dbapi-libsql/Cargo.toml"],
-  ["neotales-dbapi-mysql", "dbapi-mysql/Cargo.toml"],
-  ["neotales-dbapi-mariadb", "dbapi-mariadb/Cargo.toml"],
-  ["neotales-dbapi-mssql", "dbapi-mssql/Cargo.toml"],
-  ["neotales-dbapi-clickhouse", "dbapi-clickhouse/Cargo.toml"],
-  ["neotales-dbapi-postgres", "dbapi-postgres/Cargo.toml"],
-  ["neotales-migration-sqlite", "migration-sqlite/Cargo.toml"],
-  ["neotales-migration-libsql", "migration-libsql/Cargo.toml"],
-  ["neotales-migration-mysql", "migration-mysql/Cargo.toml"],
-  ["neotales-migration-mariadb", "migration-mariadb/Cargo.toml"],
-  ["neotales-migration-mssql", "migration-mssql/Cargo.toml"],
-  ["neotales-migration-clickhouse", "migration-clickhouse/Cargo.toml"],
-  ["neotales-migration-postgres", "migration-postgres/Cargo.toml"],
-];
 
 function asTable(value: unknown): TomlTable | null {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
@@ -40,9 +15,18 @@ function asTable(value: unknown): TomlTable | null {
 
 function main(): number {
   const versions: Record<string, string> = {};
-
-  for (const [name, manifestPath] of MANIFESTS) {
-    const parsed = parseToml(readTextFile(manifestPath));
+  const output = process.env.METADATA_PATH ? null : execSync(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+    { stdout: "piped", stderr: "piped" },
+  );
+  if (output && !output.success) throw new Error(output.errorText());
+  const metadata = JSON.parse(process.env.METADATA_PATH
+    ? readFileSync(process.env.METADATA_PATH, "utf8") : output!.text());
+  validatePublishOrder(metadata);
+  const packages = new Map(metadata.packages.map(pkg => [pkg.name, pkg]));
+  for (const name of PACKAGES) {
+    const manifestPath = packages.get(name)!.manifest_path;
+    const parsed = parseToml(readFileSync(manifestPath, "utf8"));
     const pkg = asTable(parsed["package"]);
     if (!pkg) {
       console.error(`${manifestPath} has no [package] table`);

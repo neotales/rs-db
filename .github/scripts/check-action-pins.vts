@@ -1,105 +1,113 @@
-// Verify that every third-party `uses:` pin in `.github/` workflows and actions
-// is pinned to a 40-character commit SHA with a trailing version comment.
-
+// Deliberately restricted YAML 1.2 block subset, not a general YAML parser.
+// Unsupported structure fails closed; shell block scalars are never scanned.
 import { readdirSync, lstatSync, readFileSync } from "node:fs";
-import { posix as path } from "node:path";
+import { join } from "node:path";
 import process from "node:process";
 
-const SHA = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
-const USE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+const SHA_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+const FLOW_SCALAR_KEYS = new Set(["os", "tags", "needs", "branches", "paths", "paths-ignore", "branches-ignore", "options"]);
+
+function splitComment(line: string): [string, string] {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (quote === '"' && char === "\\") { i++; continue; }
+    if (quote && char === quote) {
+      if (quote === "'" && line[i + 1] === "'") { i++; continue; }
+      quote = "";
+    } else if (!quote && (char === "'" || char === '"') &&
+        (i === 0 || /[ \t[:,]/.test(line[i - 1]!))) {
+      quote = char;
+    } else if (!quote && char === "#" && (i === 0 || /[ \t]/.test(line[i - 1]!))) {
+      return [line.slice(0, i), line.slice(i + 1).trim()];
+    }
+  }
+  if (quote) throw new Error("unterminated quoted scalar");
+  return [line, ""];
+}
 
 function collectYamlFiles(root: string): string[] {
   const files: string[] = [];
-
   function walk(dir: string): void {
+    if (lstatSync(dir).isSymbolicLink()) throw new Error(`symlink refused: ${dir}`);
     for (const name of readdirSync(dir).sort()) {
-      const full = path.join(dir, name);
+      const full = join(dir, name);
       const entry = lstatSync(full);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && (name.endsWith(".yml") || name.endsWith(".yaml"))) {
-        files.push(full);
-      }
+      if (entry.isSymbolicLink()) throw new Error(`symlink refused: ${full}`);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && /\.ya?ml$/.test(name)) files.push(full);
     }
   }
-
   walk(root);
-  return files.sort();
-}
-
-function partitionHash(raw: string): [string, string] {
-  const idx = raw.indexOf("#");
-  if (idx === -1) {
-    return [raw, ""];
-  }
-  return [raw.slice(0, idx), raw.slice(idx + 1)];
-}
-
-function stripSurroundingQuotes(s: string): string {
-  return s.replace(/^['"]+|['"]+$/g, "");
+  return files;
 }
 
 function main(): number {
-  const files = collectYamlFiles(".github");
-  if (files.length === 0) {
-    console.log("::error::no workflow or action files found under .github");
-    return 1;
-  }
-
+  const files = collectYamlFiles(process.env.ACTION_PINS_DIR ?? ".github");
+  if (!files.length) throw new Error("no workflow or action files found");
   const errors: string[] = [];
   let pins = 0;
-
-  for (const filePath of files) {
-    const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const file of files) {
+    const lines = readFileSync(file, "utf8").split(/\r\n|[\r\n]/);
+    let scalarIndent: number | null = null;
+    let stepsIndent: number | null = null;
     for (let i = 0; i < lines.length; i++) {
-      const number = i + 1;
       const line = lines[i]!;
-      const match = USE.exec(line);
-      if (!match) {
+      if (/^[ \t]*(?:#|$)/.test(line)) continue;
+      const indent = /^[ \t]*/.exec(line)![0].length;
+      if (scalarIndent !== null && indent > scalarIndent) continue;
+      scalarIndent = null;
+      if (stepsIndent !== null && indent <= stepsIndent) stepsIndent = null;
+      const [code, comment] = splitComment(line);
+      const text = code.replace(/^[ \t]+|[ \t]+$/g, "");
+      const mapping = /^(?:-[ \t]+)?([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$/.exec(text);
+      const sequence = /^-[ \t]+[^\[{].*$/.test(text);
+      const key = mapping?.[1];
+      const raw = (mapping?.[2] ?? "").replace(/^[ \t]+|[ \t]+$/g, "");
+      const mappingIndent = indent + (/^-[ \t]+/.exec(text)?.[0].length ?? 0);
+      const structure = text.replace(/\$\{\{.*?\}\}/g, "EXPRESSION");
+      const safeFlow = raw.startsWith("[") && key && stepsIndent === null && FLOW_SCALAR_KEYS.has(key) &&
+        /^\[[^\[\]{}:]+\]$/.test(raw) &&
+        raw.slice(1, -1).split(",").every(item =>
+          /^[ \t]*(?:[A-Za-z0-9_.\/-]+|"[^"{}:\[\]]+"|'[^'{}:\[\]]+')[ \t]*$/.test(item));
+      const quotedMasked = structure.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, "SCALAR");
+      const unquoted = quotedMasked.replace(/^([ \t]*(?:-[ \t]+)?if:[ \t]+)(.*)$/, (_, prefix, value) =>
+        prefix + value.replace(/([^ \t\r\n])[ \t]+(?:&&|!=)[ \t]+(?=[^ \t\r\n])/g, "$1 OP "));
+      const valueStructure = mapping ? unquoted.replace(/^(?:-[ \t]+)?[A-Za-z0-9_.-]+:[ \t]*/, "") :
+        unquoted.replace(/^-[ \t]+/, "");
+      if (/^\t|^ *\t/.test(line) || (!mapping && !sequence) || /[{}]/.test(structure) ||
+          (/[\[\]]/.test(structure) && !safeFlow) || /:[ \t]|:$/.test(valueStructure) ||
+          /^%/.test(text) || (/^[|>]/.test(raw) && !/^[|>][-+]?$/.test(raw)) ||
+          /(?:^|[ \t,\[]|:[ \t]|-[ \t])(?:!|[&*]|\?(?:[ \t]|$|:)|<<:)/.test(unquoted) ||
+          /^(?:-[ \t]+)?["'].*["'][ \t]*:/.test(text)) {
+        errors.push(`${file}:${i + 1}: unsupported YAML structure; use safe block YAML`);
         continue;
       }
-
-      const raw = match[1]!;
-      const [rawValue, rawComment] = partitionHash(raw);
-      const value = stripSurroundingQuotes(rawValue.trim());
-      const comment = rawComment.trim();
-
-      if (value.startsWith("./")) {
-        continue;
-      }
+      if (key === "steps") stepsIndent = mappingIndent;
+      if (mapping && /^[|>][-+]?$/.test(raw)) scalarIndent = mappingIndent;
+      if (!mapping && /^-[ \t]+[|>][-+]?$/.test(text)) scalarIndent = indent;
+      if (key !== "uses") continue;
+      const value = raw.replace(/^(['"])(.*)\1$/, "$2");
+      if (/^\.\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+$/.test(value) &&
+          !value.slice(2).split("/").some(part => part === "." || part === "..")) continue;
       if (value.startsWith("docker://")) {
-        if (!value.includes("@sha256:")) {
-          errors.push(
-            `${filePath}:${number}: ${value} is an image reference without an @sha256 digest`,
-          );
-        }
+        if (!/^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/.test(value))
+          errors.push(`${file}:${i + 1}: invalid Docker digest`);
         continue;
       }
-      if (value.startsWith(".")) {
-        errors.push(
-          `${filePath}:${number}: ${value} is a local path but does not start with ./`,
-        );
-        continue;
-      }
-
-      pins += 1;
-      if (!SHA.test(value)) {
-        errors.push(
-          `${filePath}:${number}: ${value} is not pinned to a 40-character commit SHA`,
-        );
-        continue;
-      }
-      if (!comment) {
-        errors.push(`${filePath}:${number}: ${value} has no trailing version comment`);
-      }
+      pins++;
+      if (!SHA_RE.test(value) || !comment)
+        errors.push(`${file}:${i + 1}: uses requires a lowercase commit SHA and trailing version comment`);
     }
   }
-
-  for (const error of errors) {
-    console.log(`::error::${error}`);
-  }
+  if (!pins) errors.push("no external pins checked");
+  for (const error of errors) console.error(`::error::${error}`);
   console.log(`checked ${files.length} files, ${pins} third-party pins, ${errors.length} problems`);
-  return errors.length > 0 ? 1 : 0;
+  return errors.length ? 1 : 0;
 }
 
-process.exitCode = main();
+try { process.exitCode = main(); }
+catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

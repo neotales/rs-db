@@ -40,12 +40,19 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release
 
       - uses: ./.github/actions/setup-vjs
+
+      - name: Check all action pins and release gate fixtures
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/test-release-gates.vts
 
       - name: Format
         run: >-
@@ -106,11 +113,13 @@ jobs:
         run: vjs test eng/package-preflight.test.vts
 
       - name: Package without publishing
+        env:
+          CARGO_TERM_COLOR: never
         run: vjs eng/package-preflight.vts
 
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -125,10 +134,10 @@ jobs:
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [check, version]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     # No GitHub environment, deliberately. The trusted publisher stored on
     # crates.io for this organisation has an empty environment, and crates.io
     # compares that field with the job's. Setting `environment: release` here
@@ -138,12 +147,16 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      TMPDIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release-publish
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -222,35 +235,68 @@ jobs:
             MANIFEST_PATH="$1" vjs .github/scripts/manifest-version.vts
           }
 
-          registry_has() {
-            local crate="$1" version="$2" code
-            code=$(curl -sS -o /dev/null -w '%{http_code}' \
-              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          verify_index() {
+            local code result
+            code=$(curl -sS -o "$scratch/index" -w '%{http_code}' \
+              "https://index.crates.io/ne/ot/$package") || return 1
+            case "$code" in
+              200) ;;
+              404) : > "$scratch/index" ;;
+              *) echo "::error::sparse-index transport failed (HTTP $code)"; return 1 ;;
+            esac
+            result=0
+            INDEX_PATH="$scratch/index" PACKAGE="$package" VERSION="$version" \
+              CHECKSUM="$local_sha256" INDEX_ALLOW_ABSENT=1 \
+              vjs .github/scripts/verify-sparse-index.vts || result=$?
+            return "$result"
+          }
+
+          await_index() {
+            local probe result
+            for probe in $(seq 1 20); do
+              result=0
+              verify_index || result=$?
+              case "$result" in
+                0) return 0 ;;
+                3) sleep 20 ;;
+                *) return 1 ;;
+              esac
+            done
+            echo "::error::sparse-index propagation timed out for $package $version"
+            return 1
           }
 
           publish_crate() {
             local package="$1" manifest="$2"
-            local version attempt output status
+            local version attempt output status local_sha256 index_status
             version=$(version_of "$manifest")
-            if registry_has "$package" "$version"; then
-              echo "$package $version is already on crates.io; not publishing again"
-              return 0
-            fi
+            cargo package -p "$package" --locked --no-verify
+            local_sha256=$(sha256sum "target/package/$package-$version.crate" | cut -d ' ' -f 1)
+            index_status=0
+            verify_index || index_status=$?
+            case "$index_status" in
+              0) echo "$package $version already present with identical bytes"; return 0 ;;
+              3) ;;
+              *) return 1 ;;
+            esac
             for attempt in $(seq 1 20); do
               set +e
-              output=$(cargo publish -p "$package" --locked 2>&1)
+              output=$(CARGO_TERM_COLOR=never cargo publish -p "$package" --locked 2>&1)
               status=$?
               set -e
               printf '%s\n' "$output"
               if [ "$status" -eq 0 ]; then
                 echo "uploaded $package $version"
-                return 0
+                await_index
+                return $?
               fi
               if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; not publishing again"
-                return 0
+                echo "$package $version already uploaded; verifying identical bytes"
+                await_index
+                return $?
               fi
               # Only an unpublished workspace sibling at this exact version is
               # index lag. An unpublished external crate, a wrong requirement,
@@ -273,7 +319,10 @@ jobs:
                 continue
               fi
               echo "publish of $package failed"
-              return 1
+              # Completion may be ambiguous. Verify, but never upload again
+              # merely because an unclassified command failed.
+              await_index
+              return $?
             done
             echo "publish of $package did not succeed after retries"
             return 1
