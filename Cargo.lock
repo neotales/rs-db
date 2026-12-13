@@ -1972,7 +1972,6 @@ dependencies = [
 name = "neotales-dbapi-macros"
 version = "0.0.0-alpha.5"
 dependencies = [
- "neotales-dbapi",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

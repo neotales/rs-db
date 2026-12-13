@@ -9,4 +9,5 @@ publish = false
 [workspace]
 
 [dependencies]
-neotales-dbapi = { path = "../../dbapi" }
+neotales-dbapi = { path = "../../dbapi", features = ["macros", "model-macros"] }
+neotales-dbapi-macros = { path = "../../dbapi-macros" }

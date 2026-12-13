@@ -1,4 +1,13 @@
-#![doc = include_str!("../README.md")]
+//! Procedural macros for row conversion, typed table metadata, SQL queries, and models.
+//!
+//! The macros validate their input during compilation. For example, an unsupported
+//! model option is rejected:
+//!
+//! ```compile_fail
+//! #[neotales_dbapi_macros::model(unknown)]
+//! struct Invalid { id: i64 }
+//! ```
+
 #![forbid(unsafe_code)]
 
 mod from_row;

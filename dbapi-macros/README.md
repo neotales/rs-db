@@ -21,8 +21,8 @@ The `macros` feature enables derives and `sql!`; `model-macros` also enables `#[
 
 **Derive a row decoder.** Named fields read columns by name. Decode failures return `DbError`.
 
-```rust
-use neotales_dbapi::{FromRow, Row, Value};
+```rust,standalone_crate
+use neotales_dbapi::{FromRow as _, Row, Value};
 use neotales_dbapi_macros::FromRow;
 
 #[derive(Debug, FromRow)]

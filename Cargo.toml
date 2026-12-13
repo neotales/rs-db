@@ -33,6 +33,7 @@ exclude = [
   "dbapi-d1/emulator/worker",
   "dbapi-d1/hosted-vetting",
   "tokio-postgres/conformance",
+  "eng/readme-doctests",
 ]
 
 [workspace.package]
