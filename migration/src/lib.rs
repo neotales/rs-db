@@ -18,7 +18,9 @@ mod sql_server_batches;
 pub use neotales_dbapi as __seeder_dbapi;
 pub use neotales_dbapi::Dialect as SchemaDialect;
 pub use neotales_dbapi::schema::SchemaCompileOptions;
-pub use schema::{SchemaDirection, SchemaMigration, SchemaMigrationError, SchemaMigrations};
+pub use schema::{
+    MigrationDriver, SchemaDirection, SchemaMigration, SchemaMigrationError, SchemaMigrations,
+};
 pub use seed::{Seeder, Seeders};
 /// Four-way identifier-template dialect, distinct from the eight-way [`SchemaDialect`].
 pub type TemplateDialect = Dialect;

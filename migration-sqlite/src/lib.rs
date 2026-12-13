@@ -388,6 +388,10 @@ impl SqliteBackend {
             })
             .cloned();
         check_history_budget(&persisted_rows, fp, barrier.as_ref())?;
+        for p in &plans {
+            c.preflight_trusted_script(&p.sql)
+                .map_err(|_| Error::Database)?;
+        }
         for p in plans {
             execute_script(c, &p.sql).await?;
         }
@@ -476,6 +480,10 @@ impl SqliteBackend {
                 .ok_or(Error::History)?;
             if plans.iter().any(|p| p.sql.contains('\0')) {
                 return Err(Error::Core);
+            }
+            for p in &plans {
+                tx.preflight_trusted_script(&p.sql)
+                    .map_err(|_| Error::Database)?;
             }
             for p in &plans {
                 execute_script(&mut *tx, &p.sql).await?;

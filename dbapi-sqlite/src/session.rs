@@ -224,6 +224,7 @@ impl SqliteSession {
 
     /// Validates a trusted script and returns the owned SQL and durability flag.
     fn prepare_script(&self, sql: &str) -> Result<(String, bool), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, neotales_dbapi::Dialect::Sqlite)?;
         sql::check_sql(sql)?;
         let durable = self.is_durable();
         if durable {
@@ -500,6 +501,9 @@ fn check_timeout(options: ExecuteOptions) -> Result<(), DbError> {
 }
 
 impl Session for SqliteSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.prepare_script(sql).map(|_| ())
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
     }
@@ -674,6 +678,9 @@ impl Drop for SqliteTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for SqliteTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.session.prepare_script(sql).map(|_| ())
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
     }

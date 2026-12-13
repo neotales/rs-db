@@ -660,6 +660,13 @@ impl neotales_dbapi::DiscardableSession for MySqlSession {
 }
 
 impl Session for MySqlSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        let scan = scan_sql(sql)?;
+        check_no_transaction_control(sql, &scan)?;
+        check_no_session_state_change(sql, &scan, self.decode_policy)?;
+        check_no_indirect_execution(sql, &scan)?;
+        check_no_executable_comment(&scan)
+    }
     fn as_discardable(&mut self) -> Option<&mut dyn neotales_dbapi::DiscardableSession> {
         Some(self)
     }
@@ -752,11 +759,7 @@ impl Session for MySqlSession {
         Box::pin(async move {
             options.prepare_script_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let scan = scan_sql(sql)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_session_state_change(sql, &scan, self.decode_policy)?;
-            check_no_indirect_execution(sql, &scan)?;
-            check_no_executable_comment(&scan)?;
+            self.preflight_trusted_script(sql)?;
             self.ensure_live()?;
             let flight = Flight::new(&self.interrupted);
             match self.execute_script_inner(sql, budget).await {
@@ -798,6 +801,14 @@ struct MySqlTransaction<'session> {
 }
 
 impl<'session> Transaction<'session> for MySqlTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        let scan = scan_sql(sql)?;
+        check_no_transaction_control(sql, &scan)?;
+        check_no_implicit_commit(sql, &scan)?;
+        check_no_session_state_change(sql, &scan, self.session.decode_policy)?;
+        check_no_indirect_execution(sql, &scan)?;
+        check_no_executable_comment(&scan)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(self.session.dialect)
     }
@@ -898,12 +909,7 @@ impl<'session> Transaction<'session> for MySqlTransaction<'session> {
         Box::pin(async move {
             options.prepare_script_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            let scan = scan_sql(sql)?;
-            check_no_transaction_control(sql, &scan)?;
-            check_no_implicit_commit(sql, &scan)?;
-            check_no_session_state_change(sql, &scan, self.session.decode_policy)?;
-            check_no_indirect_execution(sql, &scan)?;
-            check_no_executable_comment(&scan)?;
+            self.preflight_trusted_script(sql)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = self.session.execute_script_inner(sql, budget).await;

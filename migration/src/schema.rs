@@ -10,6 +10,38 @@ pub use neotales_dbapi::Dialect as SchemaDialect;
 pub use neotales_dbapi::schema::prelude::*;
 
 use crate::{Error, Migration, Migrations};
+use std::sync::Arc;
+
+/// The exact provider selected for building a migration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct MigrationDriver(SchemaDialect);
+macro_rules! driver_predicates {
+    ($($name:ident => $($dialect:ident)|+),* $(,)?) => {$(
+        #[doc = concat!("Tests whether this driver is `", stringify!($name), "`.")]
+        pub fn $name(&self) -> bool { matches!(self.0, $(SchemaDialect::$dialect)|+) }
+    )*};
+}
+impl MigrationDriver {
+    /// Returns the exact schema dialect.
+    pub fn dialect(&self) -> SchemaDialect {
+        self.0
+    }
+    driver_predicates!(is_sqlite => Sqlite, is_libsql => LibSql, is_d1 => D1,
+        is_sqlite_family => Sqlite|LibSql|D1, is_postgres => Postgres,
+        is_mysql => MySql, is_mariadb => MariaDb, is_mysql_family => MySql|MariaDb,
+        is_mssql => Mssql, is_clickhouse => ClickHouse);
+    /// Creates an unconfigured runtime selector.
+    pub fn switch<T>(&self) -> DialectSwitch<T> {
+        DialectSwitch::new()
+    }
+    /// Moves the value selected for this exact provider.
+    pub fn select<T>(&self, switch: DialectSwitch<T>) -> Result<T, DbError> {
+        switch.select(self.0)
+    }
+}
+type DriverBuild =
+    Arc<dyn Fn(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError> + Send + Sync>;
 
 fn map_schema_err(err: &DbError) -> Error {
     match err.kind() {
@@ -19,6 +51,36 @@ fn map_schema_err(err: &DbError) -> Error {
 }
 
 impl Migration {
+    /// Builds and compiles a driver-aware migration, with automatic down when reversible.
+    pub fn from_schema_for_dialect(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<SchemaDialect>,
+        build: impl FnOnce(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError>,
+    ) -> Result<Self, Error> {
+        let dialect = dialect.into();
+        let plan = build(MigrationDriver(dialect), SchemaBuilder::new())
+            .map_err(|e| map_schema_err(&e))?
+            .build();
+        Self::from_schema_plan(version, name, dialect, &plan)
+    }
+    /// Builds both directions for the same exact provider.
+    pub fn from_schema_for_dialect_with_down(
+        version: u64,
+        name: impl Into<String>,
+        dialect: impl Into<SchemaDialect>,
+        up: impl FnOnce(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError>,
+        down: impl FnOnce(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError>,
+    ) -> Result<Self, Error> {
+        let dialect = dialect.into();
+        let up = up(MigrationDriver(dialect), SchemaBuilder::new())
+            .map_err(|e| map_schema_err(&e))?
+            .build();
+        let down = down(MigrationDriver(dialect), SchemaBuilder::new())
+            .map_err(|e| map_schema_err(&e))?
+            .build();
+        Self::from_schema_plan_with_down(version, name, dialect, &up, Some(&down))
+    }
     /// Compiles a driver-free [`SchemaPlan`] into a checksum-pinned [`Migration`], automatically
     /// synthesizing a `down` script when every operation in `plan` is reversible.
     ///
@@ -100,6 +162,7 @@ enum DownMode {
     Explicit(SchemaPlan),
     ExplicitSql(String),
     Irreversible,
+    Driver(DriverBuild),
 }
 
 /// A dialect-independent Rust schema migration that compiles into a checksum-pinned [`Migration`].
@@ -110,6 +173,7 @@ pub struct SchemaMigration {
     up: SchemaPlan,
     down: DownMode,
     baseline: bool,
+    driver_up: Option<DriverBuild>,
 }
 impl std::fmt::Debug for SchemaMigration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -187,6 +251,55 @@ impl std::fmt::Display for SchemaMigrationError {
 impl std::error::Error for SchemaMigrationError {}
 
 impl SchemaMigration {
+    /// Defines an owned, repeatable provider-aware build closure.
+    ///
+    /// The closure runs at compilation, not execution. Both directions receive the exact same
+    /// provider and compile options, and the resulting SQL uses the ordinary v1 ledger identity.
+    #[must_use]
+    pub fn for_dialect(
+        version: u64,
+        name: impl Into<String>,
+        build: impl Fn(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let mut migration = Self::from_plan(version, name, SchemaBuilder::new().build());
+        migration.driver_up = Some(Arc::new(build));
+        migration
+    }
+    /// Supplies a repeatable provider-aware rollback closure.
+    ///
+    /// An empty or wholly skipped rollback is invalid, not an irreversible migration.
+    #[must_use]
+    pub fn with_down_for_dialect(
+        mut self,
+        build: impl Fn(MigrationDriver, SchemaBuilder) -> Result<SchemaBuilder, DbError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.down = DownMode::Driver(Arc::new(build));
+        self
+    }
+    fn materialize(&self, dialect: SchemaDialect) -> Result<Self, SchemaMigrationError> {
+        let mut result = self.clone();
+        let build = |build: &DriverBuild, direction| {
+            build(MigrationDriver(dialect), SchemaBuilder::new())
+                .map(SchemaBuilder::build)
+                .map_err(|err| {
+                    SchemaMigrationError::compile(self.version, 0, direction, err.kind())
+                })
+        };
+        if let Some(up) = &self.driver_up {
+            result.up = build(up, SchemaDirection::Up)?;
+            result.driver_up = None;
+        }
+        if let DownMode::Driver(down) = &self.down {
+            result.down = DownMode::Explicit(build(down, SchemaDirection::Down)?);
+        }
+        Ok(result)
+    }
     /// Compiles with version, operation index, direction and safe error kind on failure.
     pub fn compile_detailed(
         &self,
@@ -194,6 +307,11 @@ impl SchemaMigration {
         options: &SchemaCompileOptions,
     ) -> Result<Migration, SchemaMigrationError> {
         let dialect = dialect.into();
+        if self.driver_up.is_some() || matches!(self.down, DownMode::Driver(_)) {
+            return self
+                .materialize(dialect)?
+                .compile_detailed(dialect, options);
+        }
         let check = |plan: &SchemaPlan, direction| -> Result<(), SchemaMigrationError> {
             let preview =
                 plan.preview(dialect, options)
@@ -205,7 +323,9 @@ impl SchemaMigration {
                     })?;
             for operation in preview.operations {
                 let cause = match operation.outcome {
-                    neotales_dbapi::schema::SchemaOpPreview::Static(_) => continue,
+                    neotales_dbapi::schema::SchemaOpPreview::Static(_)
+                    | neotales_dbapi::schema::SchemaOpPreview::Skipped
+                    | neotales_dbapi::schema::SchemaOpPreview::TrustedScript(_) => continue,
                     neotales_dbapi::schema::SchemaOpPreview::Invalid(err) => err.kind(),
                     _ => ErrorKind::Unsupported,
                 };
@@ -227,6 +347,7 @@ impl SchemaMigration {
             }
             DownMode::Explicit(plan) => check(plan, SchemaDirection::Down)?,
             DownMode::ExplicitSql(_) | DownMode::Irreversible => {}
+            DownMode::Driver(_) => unreachable!("materialized"),
         }
         self.compile_with_options(dialect, options)
             .map_err(SchemaMigrationError::Definition)
@@ -244,6 +365,7 @@ impl SchemaMigration {
             up: build(SchemaBuilder::new()).build(),
             down: DownMode::Auto,
             baseline: false,
+            driver_up: None,
         }
     }
 
@@ -256,6 +378,7 @@ impl SchemaMigration {
             up,
             down: DownMode::Auto,
             baseline: false,
+            driver_up: None,
         }
     }
 
@@ -314,7 +437,20 @@ impl SchemaMigration {
         options: &SchemaCompileOptions,
     ) -> Result<Migration, Error> {
         let dialect = dialect.into();
+        if self.driver_up.is_some() || matches!(self.down, DownMode::Driver(_)) {
+            return self
+                .materialize(dialect)
+                .map_err(|err| match err {
+                    SchemaMigrationError::Compile {
+                        cause: ErrorKind::Unsupported,
+                        ..
+                    } => Error::UnsupportedSchema,
+                    _ => Error::InvalidSchema,
+                })?
+                .compile_with_options(dialect, options);
+        }
         let (up, down) = match &self.down {
+            DownMode::Driver(_) => unreachable!("materialized"),
             DownMode::Auto => self
                 .up
                 .to_migration_scripts_with_options(dialect, options)

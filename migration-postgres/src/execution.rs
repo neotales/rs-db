@@ -98,6 +98,11 @@ impl Operation<'_> {
         // Planning is complete before the first SQL effect, including every down
         // script/barrier check. No scripts are replayed on any failure.
         let plans = plans.map_err(Error::Migration)?;
+        for plan in &plans {
+            transaction
+                .preflight_trusted_script(&plan.sql)
+                .map_err(Error::Database)?;
+        }
         for (index, plan) in plans.iter().enumerate() {
             transaction
                 .execute_trusted_script_async(&plan.sql, QueryOptions::new())

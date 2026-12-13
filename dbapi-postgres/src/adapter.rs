@@ -370,6 +370,9 @@ impl PgSession {
 }
 
 impl Session for PgSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, Dialect::Postgres)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Postgres)
     }
@@ -438,6 +441,7 @@ impl Session for PgSession {
         mut options: QueryOptions,
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
+            self.preflight_trusted_script(sql)?;
             if options.timeout == TimeoutSetting::Disabled {
                 return Err(error(ErrorKind::Unsupported));
             }
@@ -486,6 +490,9 @@ impl PgTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for PgTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, Dialect::Postgres)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Postgres)
     }
@@ -543,6 +550,7 @@ impl<'session> Transaction<'session> for PgTransaction<'session> {
         mut options: QueryOptions,
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
+            self.preflight_trusted_script(sql)?;
             if options.timeout == TimeoutSetting::Disabled {
                 return Err(error(ErrorKind::Unsupported));
             }

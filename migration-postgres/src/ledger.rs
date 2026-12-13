@@ -49,7 +49,7 @@ impl<'a> Ledger<'a> {
         // Hold table locks until commit: ordinary DML/DDL cannot race verification.
         // SHARE ROW EXCLUSIVE also excludes another (non-advisory) ledger writer.
         transaction
-            .execute_trusted_script_async(
+            .execute_async(
                 &format!(
                     "LOCK TABLE {}, {} IN SHARE ROW EXCLUSIVE MODE",
                     self.history_sql, self.modules_sql

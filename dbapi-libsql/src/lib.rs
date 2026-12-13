@@ -593,6 +593,9 @@ impl LibsqlSession {
 }
 
 impl Session for LibsqlSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::LibSql)
     }
@@ -655,7 +658,7 @@ impl Session for LibsqlSession {
         Box::pin(async move {
             options.prepare_script_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            check_sql(sql)?;
+            self.preflight_trusted_script(sql)?;
             let connection = self.live()?;
             let flight = Flight::new(&self.interrupted);
             match script_with_budget(&connection, sql, budget).await {
@@ -742,6 +745,9 @@ impl LibsqlTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::LibSql)
     }
@@ -812,7 +818,7 @@ impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
         Box::pin(async move {
             options.prepare_script_provider(PoolDefaults::default())?;
             let budget = budget(options.provider_execute_options())?;
-            check_sql(sql)?;
+            self.preflight_trusted_script(sql)?;
             self.session.ensure_live()?;
             let flight = Flight::new(&self.session.interrupted);
             let result = {

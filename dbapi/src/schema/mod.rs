@@ -36,6 +36,8 @@ use crate::{
 pub mod blueprint;
 pub mod check;
 mod compile;
+mod dialect_sql;
+pub use dialect_sql::{DialectBranch, DialectSql, TrustedScriptPreview};
 pub mod inspect;
 pub mod local;
 mod mssql;
@@ -85,21 +87,22 @@ impl SchemaCompileOptions {
     }
 }
 
-use compile::{Step, plan, requires_non_transactional_postgres};
+use compile::{Step, requires_non_transactional_postgres};
 use sqlite::SqliteTask;
 
 /// Ergonomic imports for schema blueprints, DDL operations, and expressions (`col`, `Expr`).
 pub mod prelude {
     pub use super::{
         AlterTable, Blueprint, ColumnDefinition, CreateIndex, CreateSchema, CreateTable,
-        CreateView, DropColumns, DropIndex, DropSchema, DropTable, DropView, EnsureExtension,
-        ForeignKeyDefinition, IndexColumn, IndexDefinition, IndexDirection, IndexKind, Lock,
-        PartialIndexFallback, ReferentialAction, RenameIndex, RenameTable, Schema, SchemaBuilder,
-        SchemaCompileOptions, SchemaOp, SchemaOpPreview, SchemaOperationPreview, SchemaPlan,
-        SchemaPlanPreview, TruncateTable, check,
+        CreateView, DialectBranch, DialectSql, DropColumns, DropIndex, DropSchema, DropTable,
+        DropView, EnsureExtension, ForeignKeyDefinition, IndexColumn, IndexDefinition,
+        IndexDirection, IndexKind, Lock, PartialIndexFallback, ReferentialAction, RenameIndex,
+        RenameTable, Schema, SchemaBuilder, SchemaCompileOptions, SchemaOp, SchemaOpPreview,
+        SchemaOperationPreview, SchemaPlan, SchemaPlanPreview, TruncateTable, TrustedScriptPreview,
+        check,
     };
     pub use crate::query::{Expr, TableRef, prelude::col};
-    pub use crate::{PoolQueryExt, SessionQueryExt, TransactionQueryExt};
+    pub use crate::{DialectSwitch, PoolQueryExt, SessionQueryExt, TransactionQueryExt};
 }
 
 /// Ordered collection of schema operations that renders deterministically per [`Dialect`] and can
@@ -176,6 +179,10 @@ impl SchemaOperationPreview {
 /// Offline compilation classification; a live SQLite rebuild is not unsupported DDL.
 #[non_exhaustive]
 pub enum SchemaOpPreview {
+    /// An explicitly selected no-op.
+    Skipped,
+    /// Exact trusted native submissions.
+    TrustedScript(TrustedScriptPreview),
     /// Exact statements, including configured qualification.
     Static(Vec<String>),
     /// Execution needs live schema inspection (for example a SQLite table rebuild).
@@ -188,6 +195,8 @@ pub enum SchemaOpPreview {
 impl std::fmt::Debug for SchemaOpPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Skipped => f.write_str("Skipped"),
+            Self::TrustedScript(preview) => preview.fmt(f),
             Self::Static(sql) => f
                 .debug_struct("Static")
                 .field("statements", &sql.len())
@@ -214,40 +223,53 @@ impl SchemaPlan {
         dialect: Dialect,
         options: &SchemaCompileOptions,
     ) -> Result<SchemaPlanPreview, DbError> {
-        let operations = self
-            .ops
-            .iter()
-            .enumerate()
-            .map(|(op_index, op)| {
-                let outcome = match compile::plan_with_options(dialect, op, options) {
-                    Ok(steps)
-                        if steps
-                            .iter()
-                            .any(|step| matches!(step, compile::Step::Sqlite(_))) =>
-                    {
-                        SchemaOpPreview::RequiresLiveInspection
+        let operations =
+            self.ops
+                .iter()
+                .enumerate()
+                .map(|(op_index, op)| {
+                    let outcome = match compile::plan_with_options(dialect, op, options) {
+                        Ok(steps) if steps.is_empty() => SchemaOpPreview::Skipped,
+                        Ok(steps) if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
+                            SchemaOpPreview::TrustedScript(TrustedScriptPreview(
+                                steps
+                                    .into_iter()
+                                    .filter_map(|s| match s {
+                                        Step::Trusted { sql, .. } | Step::Sql(sql) => Some(sql),
+                                        Step::Sqlite(_) => None,
+                                    })
+                                    .collect(),
+                            ))
+                        }
+                        Ok(steps)
+                            if steps
+                                .iter()
+                                .any(|step| matches!(step, compile::Step::Sqlite(_))) =>
+                        {
+                            SchemaOpPreview::RequiresLiveInspection
+                        }
+                        Ok(steps) => SchemaOpPreview::Static(
+                            steps
+                                .into_iter()
+                                .filter_map(|step| match step {
+                                    compile::Step::Sql(sql)
+                                    | compile::Step::Trusted { sql, .. } => Some(sql),
+                                    compile::Step::Sqlite(_) => None,
+                                })
+                                .collect(),
+                        ),
+                        Err(err) if err.kind() == ErrorKind::Unsupported => {
+                            SchemaOpPreview::Unsupported
+                        }
+                        Err(err) => SchemaOpPreview::Invalid(err),
+                    };
+                    SchemaOperationPreview {
+                        op_index,
+                        dialect,
+                        outcome,
                     }
-                    Ok(steps) => SchemaOpPreview::Static(
-                        steps
-                            .into_iter()
-                            .filter_map(|step| match step {
-                                compile::Step::Sql(sql) => Some(sql),
-                                compile::Step::Sqlite(_) => None,
-                            })
-                            .collect(),
-                    ),
-                    Err(err) if err.kind() == ErrorKind::Unsupported => {
-                        SchemaOpPreview::Unsupported
-                    }
-                    Err(err) => SchemaOpPreview::Invalid(err),
-                };
-                SchemaOperationPreview {
-                    op_index,
-                    dialect,
-                    outcome,
-                }
-            })
-            .collect();
+                })
+                .collect();
         Ok(SchemaPlanPreview { operations })
     }
     /// Wraps a sequence of [`SchemaOp`]s into a [`SchemaPlan`].
@@ -304,8 +326,7 @@ impl SchemaPlan {
     /// # Errors
     /// Returns any rendering error produced by [`Self::to_sql`].
     pub fn to_script(&self, dialect: Dialect) -> Result<String, DbError> {
-        let statements = self.to_sql(dialect)?;
-        Ok(join_sql_script(&statements))
+        self.to_script_with_options(dialect, &SchemaCompileOptions::default())
     }
 
     /// Renders a script with opt-in compilation defaults.
@@ -317,9 +338,56 @@ impl SchemaPlan {
         dialect: Dialect,
         options: &SchemaCompileOptions,
     ) -> Result<String, DbError> {
-        Ok(join_sql_script(
-            &self.to_sql_with_options(dialect, options)?,
-        ))
+        if !self
+            .ops
+            .iter()
+            .any(|op| matches!(op, SchemaOp::DialectSql(_)))
+        {
+            return Ok(join_sql_script(
+                &self.to_sql_with_options(dialect, options)?,
+            ));
+        }
+        let mut steps = Vec::new();
+        for op in &self.ops {
+            steps.extend(compile::plan_with_options(dialect, op, options)?);
+        }
+        let isolated = steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Trusted {
+                    batch_isolated: true,
+                    ..
+                }
+            )
+        });
+        if isolated {
+            for step in &steps {
+                if let Step::Sql(sql) = step {
+                    let batches = crate::sql_server_batches::split_batches(sql)
+                        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+                    // Adding trusted neighbors must not promote RawSql into a GO script.
+                    if batches.len() != 1 || batches[0] != sql {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                }
+            }
+        }
+        let statements = steps
+            .into_iter()
+            .map(|step| match step {
+                Step::Sql(sql) | Step::Trusted { sql, .. } => Ok(sql),
+                Step::Sqlite(_) => Err(DbError::new(ErrorKind::Unsupported)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if isolated {
+            return Ok(statements.join("\nGO\n"));
+        }
+        // A newline before the terminator prevents a trailing line comment swallowing it.
+        Ok(statements
+            .into_iter()
+            .map(|sql| crate::trusted_sql::terminate(&sql, dialect))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n"))
     }
 
     /// Automatically synthesizes a rollback [`SchemaPlan`] by reversing every operation in reverse
@@ -675,6 +743,12 @@ impl SchemaBuilder {
         self
     }
 
+    /// Appends explicitly trusted dialect-selected DDL.
+    #[must_use]
+    pub fn dialect_sql(self, sql: DialectSql) -> Self {
+        self.op(sql)
+    }
+
     /// Finalizes this builder into an immutable [`SchemaPlan`].
     #[must_use]
     pub fn build(self) -> SchemaPlan {
@@ -932,6 +1006,11 @@ where
         self.change(vec![op.into()])
     }
 
+    /// Executes explicitly trusted dialect-selected DDL.
+    pub fn dialect_sql(self, sql: DialectSql) -> SchemaChange<'a, 'session> {
+        self.op(sql)
+    }
+
     /// Executes all operations in an existing [`SchemaPlan`].
     pub fn apply(self, plan: &SchemaPlan) -> SchemaChange<'a, 'session> {
         self.change(plan.ops.clone())
@@ -1181,8 +1260,14 @@ where
                 .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
             match self.target {
                 QueryTarget::Pool(pool) => {
+                    let steps = compile::plan_ops(dialect, &self.ops)?;
+                    if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+                        && !pool.capabilities().trusted_scripts
+                    {
+                        return Err(DbError::new(ErrorKind::Unsupported));
+                    }
                     let mut session = pool.acquire_async().await?;
-                    execute_ops_on_session(&mut *session, dialect, &self.ops).await
+                    execute_planned_ops_on_session(&mut *session, dialect, &self.ops, steps).await
                 }
                 QueryTarget::Session(session) => {
                     execute_ops_on_session(session, dialect, &self.ops).await
@@ -1214,9 +1299,20 @@ async fn execute_ops_on_session(
     dialect: Dialect,
     ops: &[SchemaOp],
 ) -> Result<(), DbError> {
-    let mut steps = Vec::new();
-    for op in ops {
-        steps.extend(plan(dialect, op)?);
+    let steps = compile::plan_ops(dialect, ops)?;
+    execute_planned_ops_on_session(session, dialect, ops, steps).await
+}
+
+async fn execute_planned_ops_on_session(
+    session: &mut dyn Session,
+    dialect: Dialect,
+    ops: &[SchemaOp],
+    steps: Vec<Step>,
+) -> Result<(), DbError> {
+    for step in &steps {
+        if let Step::Trusted { sql, .. } = step {
+            session.preflight_trusted_script(sql)?;
+        }
     }
     if steps.is_empty() {
         return Ok(());
@@ -1239,6 +1335,16 @@ async fn execute_ops_on_session(
                         let _ = tx.rollback_async().await;
                         Err(err)
                     }
+                }
+            }
+        }
+        Dialect::Mssql if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            match run_steps_in_tx(&mut *tx, dialect, &steps).await {
+                Ok(()) => tx.commit_async().await,
+                Err(err) => {
+                    let _ = tx.rollback_async().await;
+                    Err(err)
                 }
             }
         }
@@ -1314,6 +1420,11 @@ async fn execute_steps_on_session_sequential(
 ) -> Result<(), DbError> {
     for step in steps {
         match step {
+            Step::Trusted { sql, .. } => {
+                session
+                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
                 if dialect == Dialect::Mssql {
                     session
@@ -1337,9 +1448,11 @@ async fn execute_ops_on_tx<'s>(
     if dialect == Dialect::Postgres && ops.iter().any(requires_non_transactional_postgres) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
-    let mut steps = Vec::new();
-    for op in ops {
-        steps.extend(plan(dialect, op)?);
+    let steps = compile::plan_ops(dialect, ops)?;
+    for step in &steps {
+        if let Step::Trusted { sql, .. } = step {
+            tx.preflight_trusted_script(sql)?;
+        }
     }
     if dialect == Dialect::Sqlite || dialect == Dialect::LibSql || dialect == Dialect::D1 {
         // Reload stale schema state after other connections modified sqlite_master.
@@ -1359,7 +1472,16 @@ async fn run_steps_in_tx<'s>(
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
+        if let Step::Trusted { sql, .. } = step {
+            tx.preflight_trusted_script(sql)?;
+        }
+    }
+    for step in steps {
         match step {
+            Step::Trusted { sql, .. } => {
+                tx.execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
                 if dialect == Dialect::Mssql {
                     tx.execute_trusted_script_async(sql, QueryOptions::new())

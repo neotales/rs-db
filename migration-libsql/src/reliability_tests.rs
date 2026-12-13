@@ -11,6 +11,9 @@ struct Replies {
     allow_write: bool,
 }
 impl<'s> Transaction<'s> for Replies {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, neotales_dbapi::Dialect::LibSql)
+    }
     fn fetch_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -84,6 +87,34 @@ fn replies(rows: Vec<Vec<Row>>) -> Replies {
         scripts: 0,
         allow_write: false,
     }
+}
+
+#[tokio::test]
+async fn invalid_last_script_prevents_dispatch_and_ledger_progress() {
+    let baseline = Migration::new(5, "base", "SELECT 1", None)
+        .unwrap()
+        .into_baseline();
+    let backend = LibsqlBackend::new("migration_log").unwrap();
+    let mut tx = replies(vec![
+        vec![row(vec![("exists", Value::I64(1))])],
+        vec![row(vec![("exists", Value::I64(1))])],
+        vec![metadata(&baseline, 1)],
+        vec![history(&baseline)],
+    ]);
+    let definitions = Migrations::new(vec![
+        baseline,
+        Migration::new(6, "valid", "SELECT 2", None).unwrap(),
+        Migration::new(7, "invalid", "SELECT 3; COMMIT", None).unwrap(),
+    ])
+    .unwrap();
+    assert!(
+        backend
+            .up_inner(&mut tx, "app", &definitions, "fp", &[])
+            .await
+            .is_err()
+    );
+    assert_eq!(tx.scripts, 0);
+    assert_eq!(tx.inserts, 0);
 }
 #[tokio::test]
 async fn unchanged_up_is_read_only_and_append_inserts_known_barrier() {

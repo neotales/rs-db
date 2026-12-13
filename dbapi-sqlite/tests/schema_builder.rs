@@ -400,6 +400,9 @@ impl local::Pool for LocalSqlitePool<'_> {
 }
 
 impl local::Session for LocalSqliteSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), neotales_dbapi::DbError> {
+        self.inner.preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.inner.dialect()
     }
@@ -462,7 +465,41 @@ impl local::Session for LocalSqliteSession {
     }
 }
 
+#[tokio::test]
+async fn local_dialect_sql_preserves_trigger_bodies() {
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    let local_pool = LocalSqlitePool {
+        inner: &pool,
+        _not_send: PhantomData,
+    };
+    let plan = SchemaBuilder::new()
+        .create("source", |t| { t.integer("id"); })
+        .create("audit", |t| { t.integer("id"); })
+        .dialect_sql(DialectSql::new().sqlite(
+            "CREATE TRIGGER log AFTER INSERT ON source BEGIN INSERT INTO audit VALUES (new.id); UPDATE audit SET id = id + 1; END;"
+        )).build();
+    local_pool.schema().apply(&plan).await.unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    session
+        .execute_async("INSERT INTO source VALUES (1)", QueryOptions::new())
+        .await
+        .unwrap();
+    let row = session
+        .fetch_one_async(
+            "SELECT id FROM audit",
+            QueryOptions::new().limit(RowLimit::ONE),
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.read_at::<i64>(0).unwrap(), 2);
+}
+
 impl<'session> local::Transaction<'session> for LocalSqliteTx<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), neotales_dbapi::DbError> {
+        self.inner.preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.inner.dialect()
     }

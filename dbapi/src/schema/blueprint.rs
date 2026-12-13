@@ -2557,6 +2557,8 @@ pub enum SchemaOp {
     EnsureExtension(EnsureExtension),
     /// Raw DDL SQL statement.
     RawSql(String),
+    /// Explicit dialect-selected trusted native DDL.
+    DialectSql(Box<super::DialectSql>),
 }
 
 impl SchemaOp {
@@ -2635,8 +2637,15 @@ impl SchemaOp {
             | Self::DropSchema(_)
             | Self::CreateSchema(_)
             | Self::EnsureExtension(_)
-            | Self::RawSql(_) => None,
+            | Self::RawSql(_)
+            | Self::DialectSql(_) => None,
         }
+    }
+}
+
+impl From<super::DialectSql> for SchemaOp {
+    fn from(value: super::DialectSql) -> Self {
+        Self::DialectSql(Box::new(value))
     }
 }
 

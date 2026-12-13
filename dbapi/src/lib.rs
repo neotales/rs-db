@@ -617,6 +617,11 @@ pub enum Dialect {
     D1,
 }
 
+mod dialect_switch;
+pub use dialect_switch::DialectSwitch;
+pub mod sql_server_batches;
+pub mod trusted_sql;
+
 impl Dialect {
     /// Returns the canonical lowercase dialect identifier.
     #[must_use]
@@ -3376,6 +3381,13 @@ pub trait Session: Send {
             T::from_value(&value)
         })
     }
+    /// Validates trusted native SQL before any effects. Unsupported by default.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless implemented, or the provider's sanitized validation error.
+    fn preflight_trusted_script(&self, _sql: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
     /// Executes a multi-statement unparameterized script. Input must be trusted; scripts must not manage transactions.
     /// An interrupted operation requires provider cleanup before session reuse.
     fn execute_trusted_script_async<'a>(
@@ -3509,6 +3521,13 @@ pub trait Transaction<'session>: Send {
             let value = self.fetch_scalar_async(sql, options).await?;
             T::from_value(&value)
         })
+    }
+    /// Validates trusted native SQL before any effects. Unsupported by default.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless implemented, or the provider's sanitized validation error.
+    fn preflight_trusted_script(&self, _sql: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
     }
     /// Executes a trusted multi-statement script that must not manage transactions. Interrupted work
     /// requires provider cleanup before transaction reuse.
@@ -5628,6 +5647,9 @@ struct PolicySession {
     dialect: Option<Dialect>,
 }
 impl Session for PolicySession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.session.preflight_trusted_script(sql)
+    }
     fn as_discardable(&mut self) -> Option<&mut dyn DiscardableSession> {
         if self.session.as_discardable().is_some() {
             Some(self)
@@ -5760,6 +5782,9 @@ struct PolicySqliteSession {
 }
 
 impl Session for PolicySqliteSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.session.preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.dialect
     }
@@ -5870,6 +5895,9 @@ struct PolicyTransaction<'session> {
     dialect: Option<Dialect>,
 }
 impl<'session> Transaction<'session> for PolicyTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.transaction.preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.dialect
     }

@@ -1247,7 +1247,7 @@ async fn transaction_rejects_tx_control_and_detects_on_conflict_rollback_and_scr
         assert_eq!(commit_err.kind(), ErrorKind::Connection);
     }
 
-    // 3. Standalone trusted script leaving an open BEGIN must fail and discard the worker.
+    // 3. Trusted script transaction control is rejected before dispatch, retaining the worker.
     {
         let mut session = provider.acquire_async().await.unwrap();
         let err = session
@@ -1257,11 +1257,11 @@ async fn transaction_rejects_tx_control_and_detects_on_conflict_rollback_and_scr
             )
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Connection);
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
         let follow = session
             .fetch_scalar_async("SELECT count(*) FROM strict_items", QueryOptions::new())
             .await
-            .unwrap_err();
-        assert_eq!(follow.kind(), ErrorKind::Connection);
+            .unwrap();
+        assert_eq!(follow, Value::I64(1));
     }
 }

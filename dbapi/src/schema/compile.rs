@@ -19,10 +19,33 @@ use super::blueprint::{
 };
 use super::sqlite::{Rebuild, SqliteTask};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Step {
     Sql(String),
+    Trusted {
+        sql: String,
+        op_index: usize,
+        batch_isolated: bool,
+    },
     Sqlite(Box<SqliteTask>),
+}
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql(_) => f.write_str("Sql([redacted])"),
+            Self::Sqlite(_) => f.write_str("Sqlite([redacted])"),
+            Self::Trusted {
+                op_index,
+                batch_isolated,
+                ..
+            } => f
+                .debug_struct("Trusted")
+                .field("op_index", op_index)
+                .field("batch_isolated", batch_isolated)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 pub(crate) fn render_sql_only(dialect: Dialect, op: &SchemaOp) -> Result<Vec<String>, DbError> {
@@ -38,7 +61,7 @@ pub(crate) fn render_sql_only_with_options(
     steps
         .into_iter()
         .map(|step| match step {
-            Step::Sql(sql) => Ok(sql),
+            Step::Sql(sql) | Step::Trusted { sql, .. } => Ok(sql),
             Step::Sqlite(_) => Err(DbError::new(ErrorKind::Unsupported)),
         })
         .collect()
@@ -46,6 +69,20 @@ pub(crate) fn render_sql_only_with_options(
 
 pub(crate) fn plan(dialect: Dialect, op: &SchemaOp) -> Result<Vec<Step>, DbError> {
     plan_with_options(dialect, op, &super::SchemaCompileOptions::default())
+}
+
+pub(crate) fn plan_ops(dialect: Dialect, ops: &[SchemaOp]) -> Result<Vec<Step>, DbError> {
+    let mut result = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        let mut steps = plan(dialect, op)?;
+        for step in &mut steps {
+            if let Step::Trusted { op_index, .. } = step {
+                *op_index = index;
+            }
+        }
+        result.extend(steps);
+    }
+    Ok(result)
 }
 
 pub(crate) fn plan_with_options(
@@ -158,7 +195,22 @@ impl Compiler {
     }
 
     fn compile_op(&mut self, op: &SchemaOp) -> Result<(), DbError> {
+        if let SchemaOp::DialectSql(definition) = op {
+            for sql in definition
+                .0
+                .resolve(self.dialect)?
+                .submissions(self.dialect)?
+            {
+                self.steps.push(Step::Trusted {
+                    sql,
+                    op_index: 0,
+                    batch_isolated: self.dialect == Dialect::Mssql,
+                });
+            }
+            return Ok(());
+        }
         match op {
+            SchemaOp::DialectSql(_) => unreachable!(),
             SchemaOp::CreateTable(create) => self.compile_create_table(create),
             SchemaOp::AlterTable(alter) => self.compile_alter_table(alter),
             SchemaOp::DropTable(drop) => self.compile_drop_table(drop),

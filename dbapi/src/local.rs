@@ -490,6 +490,13 @@ pub trait Session {
         })
     }
 
+    /// Validates a trusted native submission before effects. Default-deny.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless implemented, or a sanitized validation error.
+    fn preflight_trusted_script(&self, _sql: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
     /// Executes a trusted multi-statement script that must not manage transactions.
     ///
     /// # Errors
@@ -631,6 +638,13 @@ pub trait Transaction<'session> {
         })
     }
 
+    /// Validates a trusted native submission before effects. Default-deny.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless implemented, or a sanitized validation error.
+    fn preflight_trusted_script(&self, _sql: &str) -> Result<(), DbError> {
+        Err(DbError::new(ErrorKind::Unsupported))
+    }
     /// Executes a trusted multi-statement script that must not manage transactions.
     ///
     /// # Errors

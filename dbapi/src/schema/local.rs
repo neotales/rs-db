@@ -13,7 +13,7 @@ use super::blueprint::{
     DropSchema, DropTable, DropView, EnsureExtension, IntoColumns, IntoIndexName, IntoSchemaTable,
     RenameIndex, RenameTable, SchemaOp, TruncateTable, validate_table_ref,
 };
-use super::compile::{Step, plan, requires_non_transactional_postgres};
+use super::compile::{Step, requires_non_transactional_postgres};
 use super::inspect::{
     self, ColumnInfo, ForeignKeyInfo, IndexInfo, IndexQueryPlan, TableInfo, UserTypeInfo, ViewInfo,
 };
@@ -322,6 +322,11 @@ where
         self.change(vec![op.into()])
     }
 
+    /// Executes explicitly trusted dialect-selected DDL.
+    pub fn dialect_sql(self, sql: super::DialectSql) -> LocalSchemaChange<'a, 'session> {
+        self.op(sql)
+    }
+
     /// Executes all operations in an existing [`SchemaPlan`].
     pub fn apply(self, plan: &SchemaPlan) -> LocalSchemaChange<'a, 'session> {
         self.change(plan.ops.clone())
@@ -600,8 +605,15 @@ where
                 .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
             match self.target {
                 LocalSchemaTarget::Pool(pool) => {
+                    let steps = super::compile::plan_ops(dialect, &self.ops)?;
+                    if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+                        && !pool.capabilities().trusted_scripts
+                    {
+                        return Err(DbError::new(ErrorKind::Unsupported));
+                    }
                     let mut session = pool.acquire_async().await?;
-                    execute_local_ops_on_session(&mut *session, dialect, &self.ops).await
+                    execute_planned_local_ops_on_session(&mut *session, dialect, &self.ops, steps)
+                        .await
                 }
                 LocalSchemaTarget::Session(session) => {
                     execute_local_ops_on_session(session, dialect, &self.ops).await
@@ -641,9 +653,20 @@ pub(super) async fn execute_local_ops_on_session(
     dialect: Dialect,
     ops: &[SchemaOp],
 ) -> Result<(), DbError> {
-    let mut steps = Vec::new();
-    for op in ops {
-        steps.extend(plan(dialect, op)?);
+    let steps = super::compile::plan_ops(dialect, ops)?;
+    execute_planned_local_ops_on_session(session, dialect, ops, steps).await
+}
+
+async fn execute_planned_local_ops_on_session(
+    session: &mut dyn local::Session,
+    dialect: Dialect,
+    ops: &[SchemaOp],
+    steps: Vec<Step>,
+) -> Result<(), DbError> {
+    for step in &steps {
+        if let Step::Trusted { sql, .. } = step {
+            session.preflight_trusted_script(sql)?;
+        }
     }
     if steps.is_empty() {
         return Ok(());
@@ -664,6 +687,11 @@ pub(super) async fn execute_local_ops_on_session(
                 let res = run_local_steps_in_tx(&mut *tx, dialect, &steps).await;
                 finish_local_tx(tx, res).await
             }
+        }
+        Dialect::Mssql if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
+            let mut tx = session.begin_async(TxOptions::default()).await?;
+            let res = run_local_steps_in_tx(&mut *tx, dialect, &steps).await;
+            finish_local_tx(tx, res).await
         }
         Dialect::Mssql | Dialect::MySql | Dialect::MariaDb | Dialect::ClickHouse => {
             execute_local_steps_sequential(session, dialect, &steps).await
@@ -740,6 +768,11 @@ async fn execute_local_steps_sequential(
 ) -> Result<(), DbError> {
     for step in steps {
         match step {
+            Step::Trusted { sql, .. } => {
+                session
+                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
                 if dialect == Dialect::Mssql {
                     session
@@ -763,9 +796,11 @@ pub(super) async fn execute_local_ops_on_tx<'s>(
     if dialect == Dialect::Postgres && ops.iter().any(requires_non_transactional_postgres) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
-    let mut steps = Vec::new();
-    for op in ops {
-        steps.extend(plan(dialect, op)?);
+    let steps = super::compile::plan_ops(dialect, ops)?;
+    for step in &steps {
+        if let Step::Trusted { sql, .. } = step {
+            tx.preflight_trusted_script(sql)?;
+        }
     }
     if matches!(dialect, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) {
         // Reload stale schema state after other connections modified sqlite_master.
@@ -785,7 +820,16 @@ async fn run_local_steps_in_tx<'s>(
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
+        if let Step::Trusted { sql, .. } = step {
+            tx.preflight_trusted_script(sql)?;
+        }
+    }
+    for step in steps {
         match step {
+            Step::Trusted { sql, .. } => {
+                tx.execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
                 if dialect == Dialect::Mssql {
                     tx.execute_trusted_script_async(sql, QueryOptions::new())

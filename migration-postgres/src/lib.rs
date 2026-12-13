@@ -407,7 +407,7 @@ impl PostgresBackend {
         .map_err(|_| Error::LockTimeout)??;
         ensure_supported_version(transaction).await?;
         transaction
-            .execute_trusted_script_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
+            .execute_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
             .await
             .map_err(Error::Database)?;
         let ledger = ledger::Ledger::new(&self.schema, &self.table);
@@ -463,7 +463,7 @@ impl PostgresBackend {
         .map_err(|_| Error::LockTimeout)??;
         ensure_supported_version(transaction).await?;
         transaction
-            .execute_trusted_script_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
+            .execute_async("SET LOCAL search_path = pg_catalog", QueryOptions::new())
             .await
             .map_err(Error::Database)?;
         let ledger = ledger::Ledger::new(&self.schema, &self.table);

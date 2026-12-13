@@ -148,16 +148,16 @@ async fn inspect_returns_none_when_ledger_absent_without_ddl() {
             assert_eq!(sql, expected);
             Box::pin(async move { Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader>) })
         }
-        fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
-            panic!("inspect must never write");
+        fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+            assert_eq!(sql, "SET LOCAL search_path = pg_catalog");
+            Box::pin(async { Ok(0) })
         }
         fn execute_trusted_script_async<'a>(
             &'a mut self,
-            sql: &'a str,
+            _: &'a str,
             _: QueryOptions,
         ) -> DbFuture<'a, ()> {
-            assert_eq!(sql, "SET LOCAL search_path = pg_catalog");
-            Box::pin(async { Ok(()) })
+            panic!("inspect must never submit scripts");
         }
         fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
             panic!("inspect does not commit");

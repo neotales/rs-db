@@ -1045,6 +1045,9 @@ impl Drop for MssqlSession {
 }
 
 impl Session for MssqlSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_trusted_script(sql)
+    }
     fn begin_app_locked_async<'a>(
         &'a mut self,
         resource: &'a str,
@@ -1188,6 +1191,9 @@ struct MssqlTransaction<'session> {
 }
 
 impl<'session> Transaction<'session> for MssqlTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Mssql)
     }
@@ -2963,6 +2969,32 @@ pub fn preflight_trusted_script(sql: &str) -> Result<(), DbError> {
     check_no_transaction_control(&scan)?;
     check_no_indirect(&scan)?;
     check_set_usage(sql, &scan)?;
+    let module_start = if scan.tokens.first().is_some_and(|t| token_is(t, "create")) {
+        if scan.tokens.get(1).is_some_and(|t| token_is(t, "or"))
+            && scan.tokens.get(2).is_some_and(|t| token_is(t, "alter"))
+        {
+            3
+        } else {
+            1
+        }
+    } else {
+        usize::MAX
+    };
+    if scan.tokens.get(module_start).is_some_and(|t| {
+        ["procedure", "proc", "function", "trigger"]
+            .iter()
+            .any(|kind| token_is(t, kind))
+    }) {
+        // Only module bodies get BEGIN/END handling; ordinary batches retain the strict gate.
+        neotales_dbapi::trusted_sql::preflight(sql, Dialect::Mssql)?;
+        for statement in &scan.statements {
+            let first = &scan.tokens[statement.first_token];
+            if !token_is(first, "end") {
+                check_statement_start(sql, statement.start)?;
+            }
+        }
+        return Ok(());
+    }
     check_batch_start(sql, &scan)
 }
 
@@ -4005,6 +4037,58 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[test]
+    fn trusted_modules_keep_native_begin_end_without_relaxing_ordinary_batches() {
+        for module in [
+            "CREATE PROCEDURE dbo.p AS BEGIN SELECT 1; SELECT 'GO'; END;",
+            "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN SELECT 2; END;",
+            "CREATE TRIGGER dbo.tr ON dbo.t AFTER INSERT AS BEGIN INSERT INTO dbo.audit(id) SELECT id FROM inserted; END;",
+        ] {
+            super::preflight_trusted_script(module).unwrap();
+        }
+        for rejected in [
+            "SELECT 1; END;",
+            "CREATE PROCEDURE dbo.p AS BEGIN SET NOCOUNT ON; SELECT 1; END;",
+            "CREATE PROCEDURE dbo.p AS BEGIN EXEC dbo.other; END;",
+            "CREATE PROCEDURE dbo.p AS BEGIN COMMIT TRANSACTION; END;",
+            "CREATE PROCEDURE dbo.p AS BEGIN SELECT 1;",
+        ] {
+            assert!(super::preflight_trusted_script(rejected).is_err());
+        }
+    }
+
+    #[test]
+    fn trusted_modules_and_generated_views_keep_separate_server_batches() {
+        use neotales_dbapi::query::{Select, SelectItem, TableRef, prelude::col};
+        use neotales_dbapi::schema::prelude::*;
+        let query = Select::new()
+            .select_item(SelectItem::Expr {
+                expr: col("id"),
+                alias: None,
+            })
+            .from(TableRef::new("source").unwrap());
+        let plan = SchemaBuilder::new()
+            .create("source", |t| {
+                t.integer("id");
+            })
+            .create_view("head", query)
+            .dialect_sql(
+                DialectSql::new().mssql("CREATE PROCEDURE dbo.p AS BEGIN SELECT 'GO'; END;"),
+            )
+            .create("tail", |t| {
+                t.integer("id");
+            })
+            .build();
+        let script = plan.to_script(neotales_dbapi::Dialect::Mssql).unwrap();
+        let batches = neotales_dbapi::sql_server_batches::split_batches(&script).unwrap();
+        assert_eq!(batches.len(), 4);
+        for batch in batches {
+            super::preflight_trusted_script(batch).unwrap();
+        }
+        assert_eq!(script.matches("\nGO\n").count(), 3);
+        assert!(!script.contains("GO;"));
     }
 
     #[test]

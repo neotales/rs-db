@@ -13,6 +13,18 @@ use neotales_migration::{
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
+fn preflight_plans(
+    session: &dyn Session,
+    plans: &[neotales_migration::Planned],
+) -> Result<(), Error> {
+    for plan in plans {
+        session
+            .preflight_trusted_script(&plan.sql)
+            .map_err(Error::Database)?;
+    }
+    Ok(())
+}
+
 /// A dirty migration record that blocks further automated schema changes.
 ///
 /// It is persisted before a script runs. A failure, an interruption, or a ledger
@@ -705,6 +717,7 @@ impl MariaDbBackend {
             .plan_up(&history, fingerprint)
             .map_err(Error::Migration)?;
         let barrier = baseline_identity(migrations, fingerprint);
+        preflight_plans(session, &plans)?;
         for (index, plan) in plans.into_iter().enumerate() {
             let migration = &migrations.as_slice()[history.applied().len() + index];
             let direction = DirtyDirection::Up;
@@ -799,6 +812,7 @@ impl MariaDbBackend {
         let plans = migrations
             .plan_down(&history, fingerprint, count)
             .map_err(Error::Migration)?;
+        preflight_plans(session, &plans)?;
         for (index, plan) in plans.into_iter().enumerate() {
             let migration = &migrations.as_slice()[history.applied().len() - index - 1];
             let direction = DirtyDirection::Down;

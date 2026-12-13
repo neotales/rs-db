@@ -242,6 +242,9 @@ impl neotales_dbapi::DiscardableSession for MariaDbSession {
 }
 
 impl Session for MariaDbSession {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.0.preflight_trusted_script(sql)
+    }
     fn as_discardable(&mut self) -> Option<&mut dyn neotales_dbapi::DiscardableSession> {
         Some(self)
     }
@@ -294,6 +297,9 @@ impl Session for MariaDbSession {
 struct MariaDbTransaction<'session>(Box<dyn Transaction<'session> + 'session>);
 
 impl<'session> Transaction<'session> for MariaDbTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        self.0.preflight_trusted_script(sql)
+    }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::MariaDb)
     }
