@@ -164,7 +164,7 @@ fn skipped_and_invalid_direction_are_not_ledger_definitions() {
         definition().with_down_for_dialect(|_, _| Err(DbError::new(ErrorKind::Unsupported)));
     assert!(matches!(
         closure_error.compile_detailed(SchemaDialect::Sqlite, &SchemaCompileOptions::default()),
-        Err(SchemaMigrationError::Compile {
+        Err(SchemaMigrationError::Build {
             direction: SchemaDirection::Down,
             ..
         })

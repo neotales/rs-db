@@ -102,7 +102,10 @@ fn malformed_directive(line: &str) -> bool {
             .get(..2)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"go"))
             && line.as_bytes().get(2).is_some_and(|c| {
-                !c.is_ascii_alphanumeric() && *c != b'_' && !c.is_ascii_whitespace() && *c != b'-'
+                !c.is_ascii_alphanumeric()
+                    && *c != b'_'
+                    && !c.is_ascii_whitespace()
+                    && (*c != b'-' || line.as_bytes().get(3) != Some(&b'-'))
             }))
 }
 

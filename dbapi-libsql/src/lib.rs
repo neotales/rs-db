@@ -592,9 +592,29 @@ impl LibsqlSession {
     }
 }
 
+// Match SQLite's durable-script defense, including conservative matches in strings/comments.
+fn validate_trusted_script(sql: &str) -> Result<(), DbError> {
+    neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)?;
+    if [
+        b"pragma".as_slice(),
+        b"attach",
+        b"detach",
+        b"load_extension",
+    ]
+    .iter()
+    .any(|keyword| {
+        sql.as_bytes()
+            .windows(keyword.len())
+            .any(|window| window.eq_ignore_ascii_case(keyword))
+    }) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Session for LibsqlSession {
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)
+        validate_trusted_script(sql)
     }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::LibSql)
@@ -746,7 +766,7 @@ impl LibsqlTransaction<'_> {
 
 impl<'session> Transaction<'session> for LibsqlTransaction<'session> {
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)
+        validate_trusted_script(sql)
     }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::LibSql)
@@ -1501,6 +1521,41 @@ mod tests {
         pool.wait_for_cleanup_async().await.unwrap();
     }
     // Public configuration contract: reject malformed HTTP auth before connecting.
+    #[test]
+    fn trusted_scripts_reject_sqlite_policy_keywords() {
+        for sql in [
+            "SELECT 'pragma'",
+            "SELECT 'ATTACH'",
+            "SELECT 'detach'",
+            "SELECT 'load_extension'",
+        ] {
+            assert!(super::validate_trusted_script(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_script_dispatch_rechecks_policy_without_contacting_server() {
+        use neotales_dbapi::{QueryOptions, Session};
+        let pool = lazy_pool().await;
+        let mut session = pool.acquire_libsql_session().await.unwrap();
+        for sql in [
+            "PRAGMA foreign_keys=OFF",
+            "ATTACH 'other' AS other",
+            "DETACH other",
+            "SELECT load_extension('missing')",
+            "SELECT 1; -- '\r\nCOMMIT",
+        ] {
+            assert!(session.preflight_trusted_script(sql).is_err(), "{sql}");
+            assert!(
+                session
+                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn token_controls_are_invalid_arguments() {
         for token in ["a\r\nInjected: value", "a\n", "\t", "a\u{7f}", "a\0"] {

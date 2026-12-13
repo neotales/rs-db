@@ -3251,6 +3251,15 @@ pub trait DiscardableSession: Session {
 
 /// An exclusively leased asynchronous database session.
 pub trait Session: Send {
+    /// Whether synchronous schema-session invalidation is supported.
+    fn supports_schema_session_invalidation(&self) -> bool {
+        false
+    }
+
+    /// Permanently refuse further use of this lease, including after cancellation.
+    /// Providers opting in must implement this synchronously and without failure.
+    fn invalidate_schema_session(&mut self) {}
+
     /// Returns synchronous lease disposal support, if provided.
     fn as_discardable(&mut self) -> Option<&mut dyn DiscardableSession> {
         None
@@ -5648,6 +5657,12 @@ struct PolicySession {
     dialect: Option<Dialect>,
 }
 impl Session for PolicySession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        self.session.supports_schema_session_invalidation()
+    }
+    fn invalidate_schema_session(&mut self) {
+        self.session.invalidate_schema_session();
+    }
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
         self.session.preflight_trusted_script(sql)
     }
@@ -5783,6 +5798,12 @@ struct PolicySqliteSession {
 }
 
 impl Session for PolicySqliteSession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        self.session.supports_schema_session_invalidation()
+    }
+    fn invalidate_schema_session(&mut self) {
+        self.session.invalidate_schema_session();
+    }
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
         self.session.preflight_trusted_script(sql)
     }

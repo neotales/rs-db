@@ -925,6 +925,43 @@ async fn script_boundaries_preserve_sqlite_trigger_parsing_nulls_and_transaction
     let directory = tempfile::tempdir().unwrap();
     let provider = provider(&directory.path().join("script-boundaries.sqlite")).await;
     let mut session = provider.acquire_async().await.unwrap();
+    let rejected = "CREATE TABLE rejected(value TEXT); PRAGMA user_version = 3;";
+    assert_eq!(
+        session
+            .execute_trusted_script_async(rejected, QueryOptions::new())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert!(
+        session
+            .fetch_all_async(
+                "SELECT name FROM sqlite_master WHERE name = 'rejected'",
+                QueryOptions::new()
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        session
+            .fetch_scalar_async("PRAGMA user_version", QueryOptions::new())
+            .await
+            .unwrap(),
+        Value::I64(0)
+    );
+    session
+        .execute_async("PRAGMA user_version = 3", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .fetch_scalar_async("PRAGMA user_version", QueryOptions::new())
+            .await
+            .unwrap(),
+        Value::I64(3)
+    );
     session
         .execute_trusted_script_async(
             "CREATE TABLE input(value TEXT);
@@ -933,7 +970,6 @@ async fn script_boundaries_preserve_sqlite_trigger_parsing_nulls_and_transaction
            INSERT INTO output VALUES ('semicolon; inside literal');
            INSERT INTO output VALUES (NEW.value);
          END;
-         PRAGMA user_version = 3;
          SELECT 1;
          INSERT INTO input VALUES (?);",
             QueryOptions::new(),

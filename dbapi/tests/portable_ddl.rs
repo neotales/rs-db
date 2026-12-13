@@ -507,6 +507,9 @@ macro_rules! mock_ddl_methods {
         fn dialect(&self) -> Option<Dialect> {
             Some(Dialect::Mssql)
         }
+        fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+            neotales_dbapi::trusted_sql::preflight(sql, Dialect::Mssql)
+        }
         fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
             Box::pin(async { panic!("MSSQL generated DDL uses isolated submissions") })
         }

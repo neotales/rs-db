@@ -367,6 +367,14 @@ pub trait Pool {
 /// their respective operation boundaries so unsupported settings and explicit fetch limits are
 /// rejected before SQL dispatch.
 pub trait Session {
+    /// Whether synchronous schema-session invalidation is supported.
+    fn supports_schema_session_invalidation(&self) -> bool {
+        false
+    }
+
+    /// Permanently refuse further use of this lease. Opt-in implementations must not fail.
+    fn invalidate_schema_session(&mut self) {}
+
     /// Returns the provider's SQL dialect, if known.
     fn dialect(&self) -> Option<Dialect> {
         None

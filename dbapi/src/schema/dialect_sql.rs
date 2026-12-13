@@ -34,6 +34,7 @@ impl From<String> for DialectBranch {
 }
 impl DialectBranch {
     /// Ordered complete native submissions, never semicolon-split.
+    #[must_use]
     pub fn statements<I, S>(sql: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -45,6 +46,7 @@ impl DialectBranch {
         }
     }
     /// An opaque native script (SQL Server may contain standalone GO).
+    #[must_use]
     pub fn script(sql: impl Into<String>) -> Self {
         Self {
             kind: Kind::Script,
@@ -52,6 +54,7 @@ impl DialectBranch {
         }
     }
     /// Explicit SQL Server batches without client directives.
+    #[must_use]
     pub fn batches<I, S>(sql: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -79,10 +82,8 @@ impl DialectBranch {
             return Err(DbError::new(ErrorKind::Unsupported));
         }
         if dialect != Dialect::Mssql {
-            if self.sql.len() > 1 {
-                for sql in &self.sql {
-                    crate::trusted_sql::terminate(sql, dialect)?;
-                }
+            for sql in &self.sql {
+                crate::trusted_sql::preflight(sql, dialect)?;
             }
             return Ok(self.sql.clone());
         }

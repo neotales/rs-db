@@ -488,7 +488,7 @@ impl ColumnType {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum ColumnValue {
     Default(Expr),
     CurrentTimestamp,
@@ -504,7 +504,7 @@ pub(crate) enum ColumnPosition {
 }
 
 /// Column definition inside a [`Blueprint`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ColumnDefinition {
     pub(crate) indexed_string: bool,
@@ -836,6 +836,12 @@ impl ColumnDefinition {
     }
 }
 
+impl std::fmt::Debug for ColumnDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ColumnDefinition([redacted])")
+    }
+}
+
 /// Pair of `created_at` and `updated_at` column definitions returned by [`Blueprint::timestamps`].
 #[derive(Debug)]
 pub struct Timestamps<'b> {
@@ -861,7 +867,7 @@ impl Timestamps<'_> {
 }
 
 /// Definition of an index or primary key constraint.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IndexDefinition {
     pub(crate) kind: IndexKind,
     pub(crate) columns: Vec<IndexColumn>,
@@ -977,6 +983,15 @@ impl IndexDefinition {
     }
 }
 
+impl std::fmt::Debug for IndexDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexDefinition")
+            .field("kind", &self.kind)
+            .field("columns", &self.columns.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Intermediate handle for defining foreign key column targets via [`ForeignColumns::references`].
 #[derive(Debug)]
 #[must_use = "a foreign key needs `references` to name the target table and columns"]
@@ -1006,7 +1021,7 @@ impl<'b> ForeignColumns<'b> {
 }
 
 /// Foreign key constraint definition.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ForeignKeyDefinition {
     pub(crate) columns: Vec<String>,
     pub(crate) table: TableRef,
@@ -1126,7 +1141,7 @@ impl ForeignKeyDefinition {
 }
 
 /// Handle returned by [`Blueprint::drop_column`] for MySQL/MariaDB algorithm/lock options.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DropColumns {
     pub(crate) columns: Vec<String>,
     pub(crate) if_exists: bool,
@@ -1154,7 +1169,7 @@ impl DropColumns {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct TableOptions {
     pub(crate) if_not_exists: bool,
@@ -1170,7 +1185,7 @@ pub(crate) struct TableOptions {
     pub(crate) clickhouse_partition_by: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Command {
     Index(IndexDefinition),
     Foreign(ForeignKeyDefinition),
@@ -1202,7 +1217,7 @@ pub(crate) enum Command {
 }
 
 /// Fluent Laravel-style definition of columns, indexes, and constraints for `create` or `alter`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Blueprint {
     pub(crate) table: TableRef,
     pub(crate) columns: Vec<ColumnDefinition>,
@@ -1211,30 +1226,39 @@ pub struct Blueprint {
     time_precision: u8,
 }
 
+impl std::fmt::Debug for Blueprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Blueprint")
+            .field("columns", &self.columns.len())
+            .field("commands", &self.commands.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Blueprint {
     /// Creates a standalone view (not a table command).
+    #[must_use]
     pub fn create_view(view: impl IntoSchemaTable, body: impl Into<ViewBody>) -> CreateView {
         create_view(view, body)
     }
 
     /// Drops a standalone view (not a table command).
+    #[must_use]
     pub fn drop_view(view: impl IntoSchemaTable) -> DropView {
         drop_view(view)
     }
 
     /// Adds a named CHECK, an alias for [`Self::check`].
-    pub fn add_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) -> &mut Self {
+    pub fn add_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) {
         self.check(name, expr);
-        self
     }
 
     /// Replaces a named CHECK on an existing table.
-    pub fn replace_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) -> &mut Self {
+    pub fn replace_check(&mut self, name: impl Into<String>, expr: impl IntoExpr) {
         self.commands.push(Command::ReplaceCheck {
             name: name.into(),
             condition: expr.into_expr(),
         });
-        self
     }
     /// Creates an empty [`Blueprint`] targeting `table` with default microsecond time precision (6).
     #[must_use]
@@ -1931,7 +1955,7 @@ impl Blueprint {
 }
 
 /// Standalone `CREATE TABLE` DDL statement builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateTable {
     pub(crate) blueprint: Blueprint,
 }
@@ -1966,18 +1990,19 @@ impl CreateTable {
     /// # Errors
     /// Returns `DbError` on invalid identifiers/modifiers or unsupported dialect features.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::CreateTable(Box::new(self.clone())))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `ALTER TABLE` DDL statement builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AlterTable {
     pub(crate) blueprint: Blueprint,
 }
 
 impl AlterTable {
     /// Adds a named CHECK to an existing table.
+    #[must_use]
     pub fn add_check(
         table: impl IntoSchemaTable,
         name: impl Into<String>,
@@ -1989,6 +2014,7 @@ impl AlterTable {
     }
 
     /// Drops a named CHECK from an existing table.
+    #[must_use]
     pub fn drop_check(table: impl IntoSchemaTable, name: impl Into<String>) -> Self {
         Self::new(table, |b| {
             b.drop_check(name);
@@ -1996,6 +2022,7 @@ impl AlterTable {
     }
 
     /// Replaces a named CHECK on an existing table.
+    #[must_use]
     pub fn replace_check(
         table: impl IntoSchemaTable,
         name: impl Into<String>,
@@ -2020,12 +2047,12 @@ impl AlterTable {
     /// # Errors
     /// Returns `DbError` on invalid definitions, unsupported dialect operations, or live-introspection SQLite rebuilds.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::AlterTable(Box::new(self.clone())))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `DROP TABLE` DDL statement builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DropTable {
     pub(crate) table: TableRef,
     pub(crate) if_exists: bool,
@@ -2062,12 +2089,12 @@ impl DropTable {
     /// # Errors
     /// Returns `DbError` if `table` is invalid or `cascade` is unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::DropTable(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `RENAME TABLE` DDL statement builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RenameTable {
     pub(crate) from: TableRef,
     pub(crate) to: TableRef,
@@ -2095,12 +2122,12 @@ impl RenameTable {
     /// # Errors
     /// Returns `DbError` if either table name is invalid or cross-schema rename is unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::RenameTable(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `TRUNCATE TABLE` (or `DELETE FROM` + sequence reset on SQLite) statement builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TruncateTable {
     pub(crate) table: TableRef,
     pub(crate) restart_identity: bool,
@@ -2137,12 +2164,12 @@ impl TruncateTable {
     /// # Errors
     /// Returns `DbError` if `table` is invalid.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::TruncateTable(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `CREATE INDEX` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateIndex {
     pub(crate) table: TableRef,
     pub(crate) index: IndexDefinition,
@@ -2267,12 +2294,12 @@ impl CreateIndex {
     /// # Errors
     /// Returns `DbError` if the table, columns, or options are invalid or unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::CreateIndex(Box::new(self.clone())))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `DROP INDEX` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)] // Independent SQL modifiers plus inverse provenance.
 pub struct DropIndex {
     pub(crate) table: TableRef,
@@ -2332,12 +2359,12 @@ impl DropIndex {
     /// # Errors
     /// Returns `DbError` if identifiers or flags are invalid or unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::DropIndex(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `RENAME INDEX` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RenameIndex {
     pub(crate) table: TableRef,
     pub(crate) from: String,
@@ -2364,7 +2391,7 @@ impl RenameIndex {
     /// # Errors
     /// Returns `DbError` if identifiers are invalid or SQLite live-introspection is required.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::RenameIndex(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
@@ -2408,7 +2435,7 @@ pub fn drop_view(view: impl IntoSchemaTable) -> DropView {
 }
 
 /// Standalone `CREATE [OR REPLACE] [MATERIALIZED] VIEW` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateView {
     pub(crate) view: TableRef,
     pub(crate) query: ViewBody,
@@ -2465,12 +2492,12 @@ impl CreateView {
     /// # Errors
     /// Returns `DbError` if the view name/query is invalid or options are unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::CreateView(Box::new(self.clone())))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `DROP [MATERIALIZED] VIEW` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DropView {
     pub(crate) view: TableRef,
     pub(crate) if_exists: bool,
@@ -2516,12 +2543,12 @@ impl DropView {
     /// # Errors
     /// Returns `DbError` if the view name is invalid or options are unsupported.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::DropView(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `CREATE SCHEMA` / `CREATE DATABASE` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreateSchema {
     pub(crate) name: Ident,
     pub(crate) if_not_exists: bool,
@@ -2558,12 +2585,12 @@ impl CreateSchema {
     /// # Errors
     /// Returns `DbError` if the name is invalid or the dialect does not support schema creation.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::CreateSchema(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `DROP SCHEMA` / `DROP DATABASE` builder.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DropSchema {
     pub(crate) name: Ident,
     pub(crate) if_exists: bool,
@@ -2610,12 +2637,12 @@ impl DropSchema {
     /// # Errors
     /// Returns `DbError` if the name is invalid or the dialect does not support schema deletion.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::DropSchema(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Standalone `CREATE EXTENSION IF NOT EXISTS <name>` builder (PostgreSQL).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EnsureExtension {
     pub(crate) name: String,
 }
@@ -2638,12 +2665,12 @@ impl EnsureExtension {
     /// # Errors
     /// Returns `DbError` if `name` is invalid or `dialect` is not PostgreSQL.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &SchemaOp::EnsureExtension(self.clone()))
+        super::compile::render_standalone(dialect, self)
     }
 }
 
 /// Unified schema DDL operation AST variant.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum SchemaOp {
     /// Drops a stored trigger.
@@ -2680,6 +2707,63 @@ pub enum SchemaOp {
     RawSql(String),
     /// Explicit dialect-selected trusted native DDL.
     DialectSql(Box<super::DialectSql>),
+}
+
+// Debug output is routinely logged; schema text and values require explicit access.
+macro_rules! redacted_schema_debug {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
+redacted_schema_debug!(
+    ColumnValue,
+    Command,
+    TableOptions,
+    CreateTable,
+    AlterTable,
+    CreateIndex,
+    CreateView,
+    DropView,
+    ForeignKeyDefinition,
+    DropColumns,
+    DropTable,
+    RenameTable,
+    TruncateTable,
+    DropIndex,
+    RenameIndex,
+    CreateSchema,
+    DropSchema,
+    EnsureExtension,
+);
+
+impl std::fmt::Debug for SchemaOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::DropTrigger(_) => "DropTrigger",
+            Self::DropFunction(_) => "DropFunction",
+            Self::CreateTable(_) => "CreateTable",
+            Self::AlterTable(_) => "AlterTable",
+            Self::DropTable(_) => "DropTable",
+            Self::RenameTable(_) => "RenameTable",
+            Self::TruncateTable(_) => "TruncateTable",
+            Self::CreateIndex(_) => "CreateIndex",
+            Self::DropIndex(_) => "DropIndex",
+            Self::RenameIndex(_) => "RenameIndex",
+            Self::CreateView(_) => "CreateView",
+            Self::DropView(_) => "DropView",
+            Self::CreateSchema(_) => "CreateSchema",
+            Self::DropSchema(_) => "DropSchema",
+            Self::EnsureExtension(_) => "EnsureExtension",
+            Self::RawSql(_) => "RawSql",
+            Self::DialectSql(_) => "DialectSql",
+        };
+        f.debug_tuple(kind).field(&"[redacted]").finish()
+    }
 }
 
 impl SchemaOp {
@@ -2865,8 +2949,15 @@ fn reverse_alter(blueprint: &Blueprint) -> Option<AlterTable> {
     // Reverse commands in reverse order; fail closed on any destructive command.
     for command in blueprint.commands.iter().rev() {
         match command {
+            Command::Index(index) if index.if_not_exists => return None,
             Command::Index(index) => match index.kind {
-                IndexKind::Primary => rev.drop_primary(),
+                IndexKind::Primary => {
+                    let name = index.name.clone()?;
+                    rev.commands.push(Command::DropIndex {
+                        kind: IndexKind::Primary,
+                        name,
+                    });
+                }
                 IndexKind::Unique
                 | IndexKind::Index
                 | IndexKind::FullText

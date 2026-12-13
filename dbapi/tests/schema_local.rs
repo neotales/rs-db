@@ -29,6 +29,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[derive(Default)]
 struct State {
+    invalidated: bool,
     executed: Vec<String>,
     events: Vec<String>,
     scripted_rows: Vec<Vec<Row>>,
@@ -146,12 +147,30 @@ impl local::Pool for MockLocalPool {
 }
 
 impl local::Session for MockLocalSession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        true
+    }
+
+    fn invalidate_schema_session(&mut self) {
+        self.state.borrow_mut().invalidated = true;
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        if self.state.borrow().invalidated {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        neotales_dbapi::trusted_sql::preflight(sql, self.dialect.unwrap())
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         self.dialect
     }
 
     fn execute_async<'a>(&'a mut self, sql: &'a str, _options: QueryOptions) -> DbFuture<'a, u64> {
         Box::pin(async move {
+            if self.state.borrow().invalidated {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
             record_exec(&self.state, sql);
             Ok(0)
         })
@@ -170,7 +189,12 @@ impl local::Session for MockLocalSession {
         sql: &'a str,
         _options: QueryOptions,
     ) -> DbFuture<'a, Vec<Row>> {
-        Box::pin(async move { Ok(take_scripted(&self.state, sql)) })
+        Box::pin(async move {
+            if self.state.borrow().invalidated {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+            Ok(take_scripted(&self.state, sql))
+        })
     }
 
     fn fetch_first_async<'a>(
@@ -178,7 +202,12 @@ impl local::Session for MockLocalSession {
         sql: &'a str,
         _options: QueryOptions,
     ) -> DbFuture<'a, Option<Row>> {
-        Box::pin(async move { Ok(take_scripted(&self.state, sql).into_iter().next()) })
+        Box::pin(async move {
+            if self.state.borrow().invalidated {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
+            Ok(take_scripted(&self.state, sql).into_iter().next())
+        })
     }
 
     fn execute_trusted_script_async<'a>(
@@ -187,6 +216,9 @@ impl local::Session for MockLocalSession {
         _options: QueryOptions,
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
+            if self.state.borrow().invalidated {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
             record_exec(&self.state, sql);
             if self.state.borrow().fail_on.as_deref() == Some(sql) {
                 return Err(DbError::new(ErrorKind::Constraint));
@@ -200,6 +232,9 @@ impl local::Session for MockLocalSession {
         _options: TxOptions,
     ) -> DbFuture<'a, Box<dyn local::Transaction<'a> + 'a>> {
         Box::pin(async move {
+            if self.state.borrow().invalidated {
+                return Err(DbError::new(ErrorKind::Connection));
+            }
             self.state.borrow_mut().events.push("begin".to_owned());
             let tx: Box<dyn local::Transaction<'a> + 'a> = Box::new(MockLocalTx {
                 dialect: self.dialect,
@@ -211,6 +246,9 @@ impl local::Session for MockLocalSession {
 }
 
 impl<'session> local::Transaction<'session> for MockLocalTx {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        neotales_dbapi::trusted_sql::preflight(sql, self.dialect.unwrap())
+    }
     fn dialect(&self) -> Option<Dialect> {
         self.dialect
     }
@@ -502,6 +540,8 @@ fn local_introspection_and_without_fk_support_non_send_state() {
         let non_send_counter = Rc::new(RefCell::new(0_u32));
         let counter_ref = Rc::clone(&non_send_counter);
         // FK guard pragma reads `pragma foreign_keys = 1`, checks violations (empty rows) on commit.
+        pool.push_rows(vec![row(&[("foreign_keys", Value::I64(1))])]);
+        pool.push_rows(vec![]);
         pool.push_rows(vec![row(&[("foreign_keys", Value::I64(1))])]);
         pool.schema()
             .without_foreign_key_constraints(async move |tx| {

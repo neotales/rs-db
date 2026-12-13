@@ -217,6 +217,13 @@ pub enum SchemaDirection {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SchemaMigrationError {
+    /// The provider-aware builder failed before producing any operation.
+    #[non_exhaustive]
+    Build {
+        version: u64,
+        direction: SchemaDirection,
+        cause: ErrorKind,
+    },
     #[non_exhaustive]
     Compile {
         version: u64,
@@ -282,24 +289,6 @@ impl SchemaMigration {
         self.down = DownMode::Driver(Arc::new(build));
         self
     }
-    fn materialize(&self, dialect: SchemaDialect) -> Result<Self, SchemaMigrationError> {
-        let mut result = self.clone();
-        let build = |build: &DriverBuild, direction| {
-            build(MigrationDriver(dialect), SchemaBuilder::new())
-                .map(SchemaBuilder::build)
-                .map_err(|err| {
-                    SchemaMigrationError::compile(self.version, 0, direction, err.kind())
-                })
-        };
-        if let Some(up) = &self.driver_up {
-            result.up = build(up, SchemaDirection::Up)?;
-            result.driver_up = None;
-        }
-        if let DownMode::Driver(down) = &self.down {
-            result.down = DownMode::Explicit(build(down, SchemaDirection::Down)?);
-        }
-        Ok(result)
-    }
     /// Compiles with version, operation index, direction and safe error kind on failure.
     pub fn compile_detailed(
         &self,
@@ -307,50 +296,48 @@ impl SchemaMigration {
         options: &SchemaCompileOptions,
     ) -> Result<Migration, SchemaMigrationError> {
         let dialect = dialect.into();
-        if self.driver_up.is_some() || matches!(self.down, DownMode::Driver(_)) {
-            return self
-                .materialize(dialect)?
-                .compile_detailed(dialect, options);
-        }
-        let check = |plan: &SchemaPlan, direction| -> Result<(), SchemaMigrationError> {
-            let preview =
-                plan.preview(dialect, options)
-                    .map_err(|err| SchemaMigrationError::Compile {
-                        version: self.version,
-                        op_index: 0,
-                        direction,
-                        cause: err.kind(),
-                    })?;
-            for operation in preview.operations {
-                let cause = match operation.outcome {
-                    neotales_dbapi::schema::SchemaOpPreview::Static(_)
-                    | neotales_dbapi::schema::SchemaOpPreview::Skipped
-                    | neotales_dbapi::schema::SchemaOpPreview::TrustedScript(_) => continue,
-                    neotales_dbapi::schema::SchemaOpPreview::Invalid(err) => err.kind(),
-                    _ => ErrorKind::Unsupported,
-                };
-                return Err(SchemaMigrationError::Compile {
+        let build = |build: &DriverBuild, direction| {
+            build(MigrationDriver(dialect), SchemaBuilder::new())
+                .map(SchemaBuilder::build)
+                .map_err(|err| SchemaMigrationError::Build {
                     version: self.version,
-                    op_index: operation.op_index,
                     direction,
-                    cause,
-                });
-            }
-            Ok(())
+                    cause: err.kind(),
+                })
         };
-        check(&self.up, SchemaDirection::Up)?;
-        match &self.down {
-            DownMode::Auto => {
-                if let Some(plan) = self.up.to_down_plan() {
-                    check(&plan, SchemaDirection::Down)?;
-                }
-            }
-            DownMode::Explicit(plan) => check(plan, SchemaDirection::Down)?,
-            DownMode::ExplicitSql(_) | DownMode::Irreversible => {}
-            DownMode::Driver(_) => unreachable!("materialized"),
-        }
-        self.compile_with_options(dialect, options)
-            .map_err(SchemaMigrationError::Definition)
+        let dynamic_up = self
+            .driver_up
+            .as_ref()
+            .map(|b| build(b, SchemaDirection::Up))
+            .transpose()?;
+        let up_plan = dynamic_up.as_ref().unwrap_or(&self.up);
+        let compile = |plan: &SchemaPlan, direction| {
+            plan.compile_script_indexed(dialect, options)
+                .map_err(|(index, err)| {
+                    SchemaMigrationError::compile(self.version, index, direction, err.kind())
+                })
+        };
+        let up = compile(up_plan, SchemaDirection::Up)?;
+        let down = match &self.down {
+            DownMode::Auto => up_plan
+                .to_down_plan()
+                .map(|plan| compile(&plan, SchemaDirection::Down))
+                .transpose()?,
+            DownMode::Explicit(plan) => Some(compile(plan, SchemaDirection::Down)?),
+            DownMode::ExplicitSql(sql) => Some(sql.clone()),
+            DownMode::Irreversible => None,
+            DownMode::Driver(build_down) => Some(compile(
+                &build(build_down, SchemaDirection::Down)?,
+                SchemaDirection::Down,
+            )?),
+        };
+        let migration = Migration::new(self.version, &self.name, up, down)
+            .map_err(SchemaMigrationError::Definition)?;
+        Ok(if self.baseline {
+            migration.into_baseline()
+        } else {
+            migration
+        })
     }
     /// Defines a schema migration using a [`SchemaBuilder`] closure with automatic reversible `down`.
     #[must_use]
@@ -436,55 +423,21 @@ impl SchemaMigration {
         dialect: impl Into<SchemaDialect>,
         options: &SchemaCompileOptions,
     ) -> Result<Migration, Error> {
-        let dialect = dialect.into();
-        if self.driver_up.is_some() || matches!(self.down, DownMode::Driver(_)) {
-            return self
-                .materialize(dialect)
-                .map_err(|err| match err {
-                    SchemaMigrationError::Compile {
-                        cause: ErrorKind::Unsupported,
-                        ..
-                    } => Error::UnsupportedSchema,
-                    _ => Error::InvalidSchema,
-                })?
-                .compile_with_options(dialect, options);
-        }
-        let (up, down) = match &self.down {
-            DownMode::Driver(_) => unreachable!("materialized"),
-            DownMode::Auto => self
-                .up
-                .to_migration_scripts_with_options(dialect, options)
-                .map_err(|err| map_schema_err(&err))?,
-            DownMode::Explicit(down_plan) => (
-                self.up
-                    .to_script_with_options(dialect, options)
-                    .map_err(|err| map_schema_err(&err))?,
-                Some(
-                    down_plan
-                        .to_script_with_options(dialect, options)
-                        .map_err(|err| map_schema_err(&err))?,
-                ),
-            ),
-            DownMode::ExplicitSql(down_sql) => {
-                let up_sql = self
-                    .up
-                    .to_script_with_options(dialect, options)
-                    .map_err(|err| map_schema_err(&err))?;
-                (up_sql, Some(down_sql.clone()))
-            }
-            DownMode::Irreversible => (
-                self.up
-                    .to_script_with_options(dialect, options)
-                    .map_err(|err| map_schema_err(&err))?,
-                None,
-            ),
-        };
-        let migration = Migration::new(self.version, &self.name, up, down)?;
-        Ok(if self.baseline {
-            migration.into_baseline()
-        } else {
-            migration
-        })
+        self.compile_detailed(dialect, options)
+            .map_err(|err| match err {
+                SchemaMigrationError::Build {
+                    cause: ErrorKind::Unsupported,
+                    ..
+                }
+                | SchemaMigrationError::Compile {
+                    cause: ErrorKind::Unsupported,
+                    ..
+                } => Error::UnsupportedSchema,
+                SchemaMigrationError::Build { .. } | SchemaMigrationError::Compile { .. } => {
+                    Error::InvalidSchema
+                }
+                SchemaMigrationError::Definition(err) => err,
+            })
     }
 }
 

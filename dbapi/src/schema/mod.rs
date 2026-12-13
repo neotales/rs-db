@@ -110,9 +110,17 @@ pub mod prelude {
 
 /// Ordered collection of schema operations that renders deterministically per [`Dialect`] and can
 /// automatically synthesize reversible `down` plans.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SchemaPlan {
     ops: Vec<SchemaOp>,
+}
+
+impl fmt::Debug for SchemaPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchemaPlan")
+            .field("op_count", &self.ops.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Ordered offline preview. Execution still requires revalidation on the target.
@@ -242,53 +250,54 @@ impl SchemaPlan {
         dialect: Dialect,
         options: &SchemaCompileOptions,
     ) -> Result<SchemaPlanPreview, DbError> {
-        let operations =
-            self.ops
-                .iter()
-                .enumerate()
-                .map(|(op_index, op)| {
-                    let outcome = match compile::plan_with_options(dialect, op, options) {
-                        Ok(steps) if steps.is_empty() => SchemaOpPreview::Skipped,
-                        Ok(steps) if steps.iter().any(|s| matches!(s, Step::Trusted { .. })) => {
-                            SchemaOpPreview::TrustedScript(TrustedScriptPreview(
-                                steps
-                                    .into_iter()
-                                    .filter_map(|s| match s {
-                                        Step::Trusted { sql, .. } | Step::Sql(sql) => Some(sql),
-                                        Step::Sqlite(_) => None,
-                                    })
-                                    .collect(),
-                            ))
-                        }
-                        Ok(steps)
-                            if steps
-                                .iter()
-                                .any(|step| matches!(step, compile::Step::Sqlite(_))) =>
-                        {
-                            SchemaOpPreview::RequiresLiveInspection
-                        }
-                        Ok(steps) => SchemaOpPreview::Static(
+        let operations = self
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(op_index, op)| {
+                let outcome = match compile::plan_with_options(dialect, op, options) {
+                    Ok(steps) if steps.is_empty() => SchemaOpPreview::Skipped,
+                    Ok(steps) if steps.iter().any(|s| matches!(s, Step::Trusted(_))) => {
+                        SchemaOpPreview::TrustedScript(TrustedScriptPreview(
                             steps
                                 .into_iter()
-                                .filter_map(|step| match step {
-                                    compile::Step::Sql(sql)
-                                    | compile::Step::Trusted { sql, .. } => Some(sql),
-                                    compile::Step::Sqlite(_) => None,
+                                .filter_map(|s| match s {
+                                    Step::Trusted(step) => Some(step.sql),
+                                    Step::Sql(sql) => Some(sql),
+                                    Step::Sqlite(_) => None,
                                 })
                                 .collect(),
-                        ),
-                        Err(err) if err.kind() == ErrorKind::Unsupported => {
-                            SchemaOpPreview::Unsupported
-                        }
-                        Err(err) => SchemaOpPreview::Invalid(err),
-                    };
-                    SchemaOperationPreview {
-                        op_index,
-                        dialect,
-                        outcome,
+                        ))
                     }
-                })
-                .collect();
+                    Ok(steps)
+                        if steps
+                            .iter()
+                            .any(|step| matches!(step, compile::Step::Sqlite(_))) =>
+                    {
+                        SchemaOpPreview::RequiresLiveInspection
+                    }
+                    Ok(steps) => SchemaOpPreview::Static(
+                        steps
+                            .into_iter()
+                            .filter_map(|step| match step {
+                                compile::Step::Sql(sql) => Some(sql),
+                                compile::Step::Trusted(step) => Some(step.sql),
+                                compile::Step::Sqlite(_) => None,
+                            })
+                            .collect(),
+                    ),
+                    Err(err) if err.kind() == ErrorKind::Unsupported => {
+                        SchemaOpPreview::Unsupported
+                    }
+                    Err(err) => SchemaOpPreview::Invalid(err),
+                };
+                SchemaOperationPreview {
+                    op_index,
+                    dialect,
+                    outcome,
+                }
+            })
+            .collect();
         Ok(SchemaPlanPreview { operations })
     }
     /// Wraps a sequence of [`SchemaOp`]s into a [`SchemaPlan`].
@@ -357,58 +366,81 @@ impl SchemaPlan {
         dialect: Dialect,
         options: &SchemaCompileOptions,
     ) -> Result<String, DbError> {
-        if !self.ops.iter().any(|op| {
+        self.compile_script_indexed(dialect, options)
+            .map_err(|(_, err)| err)
+    }
+
+    /// Compiles and frames a script once, retaining the source operation for any failure.
+    ///
+    /// # Errors
+    /// Returns the zero-based operation index and its compilation or framing error.
+    pub fn compile_script_indexed(
+        &self,
+        dialect: Dialect,
+        options: &SchemaCompileOptions,
+    ) -> Result<String, (usize, DbError)> {
+        let framed = self.ops.iter().any(|op| {
             matches!(op, SchemaOp::DialectSql(_))
                 || (dialect == Dialect::Mssql && matches!(op, SchemaOp::CreateView(_)))
-        }) {
-            return Ok(join_sql_script(
-                &self.to_sql_with_options(dialect, options)?,
-            ));
-        }
+        });
         let mut steps = Vec::new();
-        for op in &self.ops {
-            steps.extend(compile::plan_with_options(dialect, op, options)?);
+        for (index, op) in self.ops.iter().enumerate() {
+            let compiled =
+                compile::plan_with_options(dialect, op, options).map_err(|err| (index, err))?;
+            steps.extend(compiled.into_iter().map(|step| (index, step)));
         }
         let isolated = (dialect == Dialect::Mssql
             && self
                 .ops
                 .iter()
                 .any(|op| matches!(op, SchemaOp::CreateView(_))))
-            || steps.iter().any(|s| {
+            || steps.iter().any(|(_, s)| {
                 matches!(
                     s,
-                    Step::Trusted {
-                        batch_isolated: true,
-                        ..
-                    }
+                    Step::Trusted(step) if step.batch_isolated
                 )
             });
         if isolated {
-            for step in &steps {
+            for (index, step) in &steps {
                 if let Step::Sql(sql) = step {
                     let batches = crate::sql_server_batches::split_batches(sql)
-                        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+                        .map_err(|_| (*index, DbError::new(ErrorKind::InvalidArgument)))?;
                     // Adding trusted neighbors must not promote RawSql into a GO script.
                     if batches.len() != 1 || batches[0] != sql {
-                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                        return Err((*index, DbError::new(ErrorKind::InvalidArgument)));
                     }
                 }
             }
         }
         let statements = steps
             .into_iter()
-            .map(|step| match step {
-                Step::Sql(sql) | Step::Trusted { sql, .. } => Ok(sql),
-                Step::Sqlite(_) => Err(DbError::new(ErrorKind::Unsupported)),
+            .map(|(index, step)| match step {
+                Step::Sql(sql) => Ok((index, sql)),
+                Step::Trusted(step) => Ok((index, step.sql)),
+                Step::Sqlite(_) => Err((index, DbError::new(ErrorKind::Unsupported))),
             })
             .collect::<Result<Vec<_>, _>>()?;
         if isolated {
-            return Ok(statements.join("\nGO\n"));
+            return Ok(statements
+                .into_iter()
+                .map(|(_, sql)| sql)
+                .collect::<Vec<_>>()
+                .join("\nGO\n"));
+        }
+        if !framed {
+            return Ok(join_sql_script(
+                &statements
+                    .into_iter()
+                    .map(|(_, sql)| sql)
+                    .collect::<Vec<_>>(),
+            ));
         }
         // A newline before the terminator prevents a trailing line comment swallowing it.
         Ok(statements
             .into_iter()
-            .map(|sql| crate::trusted_sql::terminate(&sql, dialect))
+            .map(|(index, sql)| {
+                crate::trusted_sql::terminate(&sql, dialect).map_err(|err| (index, err))
+            })
             .collect::<Result<Vec<_>, _>>()?
             .join("\n"))
     }
@@ -458,8 +490,7 @@ impl SchemaPlan {
     /// # Errors
     /// Returns dialect, validation, or provider execution errors.
     pub async fn execute_on_pool(&self, pool: &dyn Pool) -> Result<(), DbError> {
-        let mut session = pool.acquire_async().await?;
-        self.execute_on_session(&mut *session).await
+        execute_ops_on_pool(pool, &self.ops).await
     }
 
     /// Executes every operation in this plan against `session`.
@@ -495,8 +526,7 @@ impl SchemaPlan {
         &self,
         pool: &dyn crate::local::Pool,
     ) -> Result<(), DbError> {
-        let mut session = pool.acquire_async().await?;
-        self.execute_on_local_session(&mut *session).await
+        local::execute_local_ops_on_pool(pool, &self.ops).await
     }
 
     /// Executes every operation in this plan against a local (`!Send`) `session`.
@@ -529,9 +559,17 @@ impl SchemaPlan {
 }
 
 /// Fluent, driver-free DDL builder producing a [`SchemaPlan`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SchemaBuilder {
     ops: Vec<SchemaOp>,
+}
+
+impl fmt::Debug for SchemaBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchemaBuilder")
+            .field("op_count", &self.ops.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SchemaBuilder {
@@ -1309,16 +1347,7 @@ where
                 .dialect()
                 .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
             match self.target {
-                QueryTarget::Pool(pool) => {
-                    let steps = compile::plan_ops(dialect, &self.ops)?;
-                    if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
-                        && !pool.capabilities().trusted_scripts
-                    {
-                        return Err(DbError::new(ErrorKind::Unsupported));
-                    }
-                    let mut session = pool.acquire_async().await?;
-                    execute_planned_ops_on_session(&mut *session, dialect, &self.ops, steps).await
-                }
+                QueryTarget::Pool(pool) => execute_ops_on_pool(pool, &self.ops).await,
                 QueryTarget::Session(session) => {
                     execute_ops_on_session(session, dialect, &self.ops).await
                 }
@@ -1353,15 +1382,38 @@ async fn execute_ops_on_session(
     execute_planned_ops_on_session(session, dialect, ops, steps).await
 }
 
+async fn execute_ops_on_pool(pool: &dyn Pool, ops: &[SchemaOp]) -> Result<(), DbError> {
+    let dialect = pool
+        .dialect()
+        .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+    let steps = compile::plan_ops(dialect, ops)?;
+    if steps.is_empty() {
+        return Ok(());
+    }
+    if steps.iter().any(|s| {
+        matches!(s, Step::Trusted(_)) || (dialect == Dialect::Mssql && matches!(s, Step::Sql(_)))
+    }) && !pool.capabilities().trusted_scripts
+    {
+        return Err(DbError::new(ErrorKind::Unsupported));
+    }
+    let mut session = pool.acquire_async().await?;
+    execute_planned_ops_on_session(&mut *session, dialect, ops, steps).await
+}
+
 async fn execute_planned_ops_on_session(
     session: &mut dyn Session,
     dialect: Dialect,
     ops: &[SchemaOp],
     steps: Vec<Step>,
 ) -> Result<(), DbError> {
+    if session.dialect() != Some(dialect) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
     for step in &steps {
-        if let Step::Trusted { sql, .. } = step {
-            session.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => session.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => session.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     if steps.is_empty() {
@@ -1389,7 +1441,7 @@ async fn execute_planned_ops_on_session(
             }
         }
         Dialect::Mssql
-            if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+            if steps.iter().any(|s| matches!(s, Step::Trusted(_)))
                 || ops.iter().any(compile::replaces_check) =>
         {
             let mut tx = session.begin_async(TxOptions::default()).await?;
@@ -1424,46 +1476,40 @@ async fn execute_sqlite_ops_on_session(
     } else {
         false
     };
-    if prev_fk {
-        session
-            .execute_async("pragma foreign_keys = off", QueryOptions::new())
-            .await?;
-    }
-
-    let mut tx = session.begin_async(TxOptions::default()).await?;
-    let tx_res: Result<(), DbError> = async {
-        if defer_in_tx && has_rebuild {
-            tx.execute_async("pragma defer_foreign_keys = on", QueryOptions::new())
+    let mut guard = SqliteFkGuard::new(session, prev_fk)?;
+    let result = async {
+        if prev_fk {
+            guard
+                .session
+                .execute_async("pragma foreign_keys = off", QueryOptions::new())
                 .await?;
         }
-        run_steps_in_tx(&mut *tx, dialect, steps).await?;
-        if (defer_in_tx && has_rebuild) || prev_fk {
-            sqlite::check_foreign_keys(&mut *tx).await?;
+        let mut tx = guard.session.begin_async(TxOptions::default()).await?;
+        let result: Result<(), DbError> = async {
+            if defer_in_tx && has_rebuild {
+                tx.execute_async("pragma defer_foreign_keys = on", QueryOptions::new())
+                    .await?;
+            }
+            run_steps_in_tx(&mut *tx, dialect, steps).await?;
+            if (defer_in_tx && has_rebuild) || prev_fk {
+                sqlite::check_foreign_keys(&mut *tx).await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        match result {
+            Ok(()) => tx
+                .commit_async()
+                .await
+                .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
+            Err(err) => match tx.rollback_async().await {
+                Ok(()) => Err(err),
+                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+            },
+        }
     }
     .await;
-
-    match tx_res {
-        Ok(()) => {
-            let commit_res = tx.commit_async().await;
-            if prev_fk {
-                let _ = session
-                    .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                    .await;
-            }
-            commit_res
-        }
-        Err(err) => {
-            let _ = tx.rollback_async().await;
-            if prev_fk {
-                let _ = session
-                    .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                    .await;
-            }
-            Err(err)
-        }
-    }
+    guard.finish(result).await
 }
 
 async fn execute_steps_on_session_sequential(
@@ -1473,9 +1519,9 @@ async fn execute_steps_on_session_sequential(
 ) -> Result<(), DbError> {
     for step in steps {
         match step {
-            Step::Trusted { sql, .. } => {
+            Step::Trusted(step) => {
                 session
-                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
             Step::Sql(sql) => {
@@ -1502,9 +1548,14 @@ async fn execute_ops_on_tx<'s>(
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
     let steps = compile::plan_ops(dialect, ops)?;
+    if steps.is_empty() {
+        return Ok(());
+    }
     for step in &steps {
-        if let Step::Trusted { sql, .. } = step {
-            tx.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     if dialect == Dialect::Sqlite || dialect == Dialect::LibSql || dialect == Dialect::D1 {
@@ -1525,14 +1576,16 @@ async fn run_steps_in_tx<'s>(
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
-        if let Step::Trusted { sql, .. } = step {
-            tx.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     for step in steps {
         match step {
-            Step::Trusted { sql, .. } => {
-                tx.execute_trusted_script_async(sql, QueryOptions::new())
+            Step::Trusted(step) => {
+                tx.execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
             Step::Sql(sql) => {
@@ -1559,12 +1612,61 @@ async fn read_sqlite_fk_pragma(session: &mut dyn Session) -> Result<bool, DbErro
         )
         .await?
     else {
-        return Ok(false);
+        return Err(DbError::new(ErrorKind::Unsupported));
     };
     match row.value_at(0)? {
-        Value::I64(n) => Ok(n == 1),
+        Value::I64(0) => Ok(false),
+        Value::I64(1) => Ok(true),
         Value::Bool(b) => Ok(b),
-        _ => Ok(false),
+        _ => Err(DbError::new(ErrorKind::Unsupported)),
+    }
+}
+
+// Owns the interval before OFF is dispatched through verified restoration. Drop cannot
+// perform async cleanup, so cancellation permanently quarantines the held session.
+struct SqliteFkGuard<'a> {
+    session: &'a mut dyn Session,
+    armed: bool,
+}
+
+impl<'a> SqliteFkGuard<'a> {
+    fn new(session: &'a mut dyn Session, armed: bool) -> Result<Self, DbError> {
+        if armed && !session.supports_schema_session_invalidation() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        Ok(Self { session, armed })
+    }
+
+    async fn finish<T>(&mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        if !self.armed {
+            return result;
+        }
+        let restore = self
+            .session
+            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+            .await;
+        let verified = read_sqlite_fk_pragma(self.session).await;
+        restore.map_err(|err| err.with_kind(ErrorKind::WriteOutcomeUnknown))?;
+        match verified {
+            Ok(true) => {}
+            Ok(false) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+            Err(err) => return Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+        }
+        if !matches!(
+            result.as_ref().err().map(|e| e.kind()),
+            Some(ErrorKind::WriteOutcomeUnknown | ErrorKind::CommitOutcomeUnknown)
+        ) {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for SqliteFkGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.invalidate_schema_session();
+        }
     }
 }
 
@@ -1578,41 +1680,37 @@ where
     match dialect {
         Dialect::Sqlite | Dialect::D1 => {
             let prev_fk = read_sqlite_fk_pragma(session).await?;
-            if prev_fk {
-                session
-                    .execute_async("pragma foreign_keys = off", QueryOptions::new())
-                    .await?;
-            }
-            let mut tx = session.begin_async(TxOptions::default()).await?;
-            let result: Result<T, DbError> = async {
-                let value = work(&mut *tx).await?;
+            let mut guard = SqliteFkGuard::new(session, prev_fk)?;
+            let result = async {
                 if prev_fk {
-                    sqlite::check_foreign_keys(&mut *tx).await?;
+                    guard
+                        .session
+                        .execute_async("pragma foreign_keys = off", QueryOptions::new())
+                        .await?;
                 }
-                Ok(value)
+                let mut tx = guard.session.begin_async(TxOptions::default()).await?;
+                let result: Result<T, DbError> = async {
+                    let value = work(&mut *tx).await?;
+                    if prev_fk {
+                        sqlite::check_foreign_keys(&mut *tx).await?;
+                    }
+                    Ok(value)
+                }
+                .await;
+                match result {
+                    Ok(value) => tx
+                        .commit_async()
+                        .await
+                        .map(|()| value)
+                        .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
+                    Err(err) => match tx.rollback_async().await {
+                        Ok(()) => Err(err),
+                        Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+                    },
+                }
             }
             .await;
-
-            match result {
-                Ok(value) => {
-                    let commit_res = tx.commit_async().await;
-                    if prev_fk {
-                        let _ = session
-                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                            .await;
-                    }
-                    commit_res.map(|()| value)
-                }
-                Err(err) => {
-                    let _ = tx.rollback_async().await;
-                    if prev_fk {
-                        let _ = session
-                            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-                            .await;
-                    }
-                    Err(err)
-                }
-            }
+            guard.finish(result).await
         }
         Dialect::LibSql | Dialect::Postgres => {
             let defer_sql = if dialect == Dialect::LibSql {

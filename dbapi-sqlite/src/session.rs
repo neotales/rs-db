@@ -222,15 +222,37 @@ impl SqliteSession {
         ))
     }
 
-    /// Validates a trusted script and returns the owned SQL and durability flag.
-    fn prepare_script(&self, sql: &str) -> Result<(String, bool), DbError> {
+    /// Validate without allocating; dispatch separately owns its worker command.
+    fn validate_script(&self, sql: &str) -> Result<bool, DbError> {
         neotales_dbapi::trusted_sql::preflight(sql, neotales_dbapi::Dialect::Sqlite)?;
         sql::check_sql(sql)?;
         let durable = self.is_durable();
         if durable {
             sql::check_durable_script(sql)?;
         }
+        Ok(durable)
+    }
+
+    fn prepare_script(&self, sql: &str) -> Result<(String, bool), DbError> {
+        let durable = self.validate_script(sql)?;
         Ok((sql.to_owned(), durable))
+    }
+
+    async fn fetch_rows(
+        &mut self,
+        sql: &str,
+        mut options: QueryOptions,
+        in_transaction: bool,
+    ) -> Result<Vec<Row>, DbError> {
+        let limit = prepare_fetch(&mut options)?;
+        let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
+        let result = self
+            .dispatch_fetch(sql, parameters, limit, durable, in_transaction)
+            .await;
+        if let Err(error) = &result {
+            self.reject(error);
+        }
+        result
     }
 
     async fn dispatch_execute(
@@ -501,8 +523,16 @@ fn check_timeout(options: ExecuteOptions) -> Result<(), DbError> {
 }
 
 impl Session for SqliteSession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        true
+    }
+
+    fn invalidate_schema_session(&mut self) {
+        self.invalidate();
+    }
+
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        self.prepare_script(sql).map(|_| ())
+        self.validate_script(sql).map(|_| ())
     }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
@@ -527,22 +557,20 @@ impl Session for SqliteSession {
     fn fetch_async<'a>(
         &'a mut self,
         sql: &'a str,
-        mut options: QueryOptions,
+        options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
-            let limit = prepare_fetch(&mut options)?;
-            let (sql, parameters, durable) = self.prepare_statement(&options, sql)?;
-            match self
-                .dispatch_fetch(sql, parameters, limit, durable, false)
-                .await
-            {
-                Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
-                Err(error) => {
-                    self.reject(&error);
-                    Err(error)
-                }
-            }
+            let rows = self.fetch_rows(sql, options, false).await?;
+            Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>)
         })
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Box::pin(self.fetch_rows(sql, options, false))
     }
 
     fn execute_trusted_script_async<'a>(
@@ -679,7 +707,7 @@ impl Drop for SqliteTransaction<'_> {
 
 impl<'session> Transaction<'session> for SqliteTransaction<'session> {
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        self.session.prepare_script(sql).map(|_| ())
+        self.session.validate_script(sql).map(|_| ())
     }
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
@@ -707,23 +735,20 @@ impl<'session> Transaction<'session> for SqliteTransaction<'session> {
     fn fetch_async<'a>(
         &'a mut self,
         sql: &'a str,
-        mut options: QueryOptions,
+        options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
-            let limit = prepare_fetch(&mut options)?;
-            let (sql, parameters, durable) = self.session.prepare_statement(&options, sql)?;
-            match self
-                .session
-                .dispatch_fetch(sql, parameters, limit, durable, true)
-                .await
-            {
-                Ok(rows) => Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>),
-                Err(error) => {
-                    self.session.reject(&error);
-                    Err(error)
-                }
-            }
+            let rows = self.session.fetch_rows(sql, options, true).await?;
+            Ok(Box::new(AsyncBufferedReader::new(rows)) as Box<dyn Reader + 'a>)
         })
+    }
+
+    fn fetch_all_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Vec<Row>> {
+        Box::pin(self.session.fetch_rows(sql, options, true))
     }
 
     fn execute_trusted_script_async<'a>(

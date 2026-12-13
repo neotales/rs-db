@@ -60,6 +60,47 @@ fn retry_policy(attempts: u32) -> RetryPolicy {
 }
 
 #[tokio::test]
+async fn session_and_transaction_fetch_all_telemetry_matches_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = provider(&directory.path().join("fetch-parity.sqlite"), 25).await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let db = PolicyPool::new(
+        provider,
+        PoolPolicy::default()
+            .with_telemetry_enabled(true)
+            .with_observer(Some(events_sink(Arc::clone(&events)))),
+    );
+    let mut session = db.acquire_async().await.unwrap();
+    let sql = "SELECT 1 AS x UNION ALL SELECT 2";
+    session
+        .fetch_all_async(sql, QueryOptions::new())
+        .await
+        .unwrap();
+    let mut reader = session.fetch_async(sql, QueryOptions::new()).await.unwrap();
+    while reader.next_row_async().await.unwrap().is_some() {}
+    reader.finish_async().await.unwrap();
+    drop(reader);
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    tx.fetch_all_async(sql, QueryOptions::new()).await.unwrap();
+    let mut reader = tx.fetch_async(sql, QueryOptions::new()).await.unwrap();
+    while reader.next_row_async().await.unwrap().is_some() {}
+    reader.finish_async().await.unwrap();
+    drop(reader);
+    tx.rollback_async().await.unwrap();
+    let events = events.lock().unwrap();
+    let fetches: Vec<_> = events
+        .iter()
+        .filter(|event| event.operation == Operation::Fetch)
+        .collect();
+    assert_eq!(fetches.len(), 4);
+    assert!(
+        fetches
+            .iter()
+            .all(|event| event.outcome == TelemetryOutcome::Success)
+    );
+}
+
+#[tokio::test]
 async fn telemetry_captures_only_opted_in_sql_and_never_values_or_rows() {
     let directory = tempfile::tempdir().unwrap();
     let provider = provider(&directory.path().join("telemetry.sqlite"), 25).await;

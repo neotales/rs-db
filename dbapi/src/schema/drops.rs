@@ -31,6 +31,7 @@ pub struct DropTrigger {
     pub(crate) name: TableRef,
     pub(crate) table: Option<TableRef>,
     pub(crate) if_exists: bool,
+    pub(crate) duplicate_target: bool,
 }
 /// Drops a stored function. PostgreSQL requires an explicit input signature.
 #[derive(Clone)]
@@ -39,6 +40,7 @@ pub struct DropFunction {
     pub(crate) signature: Option<Vec<PgArgType>>,
     pub(crate) if_exists: bool,
     pub(crate) cascade: bool,
+    pub(crate) duplicate_signature: bool,
 }
 
 macro_rules! redacted_debug {
@@ -67,11 +69,13 @@ impl DropTrigger {
             name: name.into_schema_table(),
             table: None,
             if_exists: false,
+            duplicate_target: false,
         }
     }
     /// Names the PostgreSQL trigger's owning table.
     #[must_use]
     pub fn on(mut self, table: impl IntoSchemaTable) -> Self {
+        self.duplicate_target |= self.table.is_some();
         self.table = Some(table.into_schema_table());
         self
     }
@@ -86,7 +90,7 @@ impl DropTrigger {
     /// # Errors
     /// Returns an invalid-argument error for malformed names, or unsupported for unavailable identity/options.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &self.clone().into())
+        super::compile::render_standalone(dialect, self)
     }
 }
 impl DropFunction {
@@ -97,11 +101,13 @@ impl DropFunction {
             signature: None,
             if_exists: false,
             cascade: false,
+            duplicate_signature: false,
         }
     }
     /// Sets the exact PostgreSQL input identity.
     #[must_use]
     pub fn signature(mut self, args: impl IntoIterator<Item = PgArgType>) -> Self {
+        self.duplicate_signature |= self.signature.is_some();
         self.signature = Some(args.into_iter().collect());
         self
     }
@@ -127,7 +133,7 @@ impl DropFunction {
     /// # Errors
     /// Returns an invalid-argument error for malformed names/types, or unsupported for unavailable identity/options.
     pub fn to_sql(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
-        super::compile::render_sql_only(dialect, &self.clone().into())
+        super::compile::render_standalone(dialect, self)
     }
 }
 impl From<DropTrigger> for SchemaOp {

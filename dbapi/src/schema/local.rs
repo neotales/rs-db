@@ -613,17 +613,7 @@ where
                 .dialect()
                 .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
             match self.target {
-                LocalSchemaTarget::Pool(pool) => {
-                    let steps = super::compile::plan_ops(dialect, &self.ops)?;
-                    if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
-                        && !pool.capabilities().trusted_scripts
-                    {
-                        return Err(DbError::new(ErrorKind::Unsupported));
-                    }
-                    let mut session = pool.acquire_async().await?;
-                    execute_planned_local_ops_on_session(&mut *session, dialect, &self.ops, steps)
-                        .await
-                }
+                LocalSchemaTarget::Pool(pool) => execute_local_ops_on_pool(pool, &self.ops).await,
                 LocalSchemaTarget::Session(session) => {
                     execute_local_ops_on_session(session, dialect, &self.ops).await
                 }
@@ -666,15 +656,41 @@ pub(super) async fn execute_local_ops_on_session(
     execute_planned_local_ops_on_session(session, dialect, ops, steps).await
 }
 
+pub(super) async fn execute_local_ops_on_pool(
+    pool: &dyn local::Pool,
+    ops: &[SchemaOp],
+) -> Result<(), DbError> {
+    let dialect = pool
+        .dialect()
+        .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
+    let steps = super::compile::plan_ops(dialect, ops)?;
+    if steps.is_empty() {
+        return Ok(());
+    }
+    if steps.iter().any(|s| {
+        matches!(s, Step::Trusted(_)) || (dialect == Dialect::Mssql && matches!(s, Step::Sql(_)))
+    }) && !pool.capabilities().trusted_scripts
+    {
+        return Err(DbError::new(ErrorKind::Unsupported));
+    }
+    let mut session = pool.acquire_async().await?;
+    execute_planned_local_ops_on_session(&mut *session, dialect, ops, steps).await
+}
+
 async fn execute_planned_local_ops_on_session(
     session: &mut dyn local::Session,
     dialect: Dialect,
     ops: &[SchemaOp],
     steps: Vec<Step>,
 ) -> Result<(), DbError> {
+    if session.dialect() != Some(dialect) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
     for step in &steps {
-        if let Step::Trusted { sql, .. } = step {
-            session.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => session.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => session.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     if steps.is_empty() {
@@ -698,7 +714,7 @@ async fn execute_planned_local_ops_on_session(
             }
         }
         Dialect::Mssql
-            if steps.iter().any(|s| matches!(s, Step::Trusted { .. }))
+            if steps.iter().any(|s| matches!(s, Step::Trusted(_)))
                 || ops.iter().any(super::compile::replaces_check) =>
         {
             let mut tx = session.begin_async(TxOptions::default()).await?;
@@ -741,36 +757,40 @@ async fn execute_local_sqlite_ops_on_session(
     } else {
         false
     };
-    if prev_fk {
-        session
-            .execute_async("pragma foreign_keys = off", QueryOptions::new())
-            .await?;
-    }
-
-    let mut tx = session.begin_async(TxOptions::default()).await?;
-    let tx_res: Result<(), DbError> = async {
-        if defer_in_tx && has_rebuild {
-            tx.execute_async("pragma defer_foreign_keys = on", QueryOptions::new())
+    let mut guard = LocalSqliteFkGuard::new(session, prev_fk)?;
+    let result = async {
+        if prev_fk {
+            guard
+                .session
+                .execute_async("pragma foreign_keys = off", QueryOptions::new())
                 .await?;
         }
-        run_local_steps_in_tx(&mut *tx, dialect, steps).await?;
-        if (defer_in_tx && has_rebuild) || prev_fk {
-            check_local_foreign_keys(&mut *tx).await?;
+        let mut tx = guard.session.begin_async(TxOptions::default()).await?;
+        let result: Result<(), DbError> = async {
+            if defer_in_tx && has_rebuild {
+                tx.execute_async("pragma defer_foreign_keys = on", QueryOptions::new())
+                    .await?;
+            }
+            run_local_steps_in_tx(&mut *tx, dialect, steps).await?;
+            if (defer_in_tx && has_rebuild) || prev_fk {
+                check_local_foreign_keys(&mut *tx).await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        match result {
+            Ok(()) => tx
+                .commit_async()
+                .await
+                .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
+            Err(err) => match tx.rollback_async().await {
+                Ok(()) => Err(err),
+                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+            },
+        }
     }
     .await;
-
-    let res = finish_local_tx(tx, tx_res).await;
-    if prev_fk {
-        let restore = session
-            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-            .await;
-        if res.is_ok() {
-            restore?;
-        }
-    }
-    res
+    guard.finish(result).await
 }
 
 async fn execute_local_steps_sequential(
@@ -780,9 +800,9 @@ async fn execute_local_steps_sequential(
 ) -> Result<(), DbError> {
     for step in steps {
         match step {
-            Step::Trusted { sql, .. } => {
+            Step::Trusted(step) => {
                 session
-                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
             Step::Sql(sql) => {
@@ -809,9 +829,14 @@ pub(super) async fn execute_local_ops_on_tx<'s>(
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
     let steps = super::compile::plan_ops(dialect, ops)?;
+    if steps.is_empty() {
+        return Ok(());
+    }
     for step in &steps {
-        if let Step::Trusted { sql, .. } = step {
-            tx.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     if matches!(dialect, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) {
@@ -832,14 +857,16 @@ async fn run_local_steps_in_tx<'s>(
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
-        if let Step::Trusted { sql, .. } = step {
-            tx.preflight_trusted_script(sql)?;
+        match step {
+            Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
+            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            _ => {}
         }
     }
     for step in steps {
         match step {
-            Step::Trusted { sql, .. } => {
-                tx.execute_trusted_script_async(sql, QueryOptions::new())
+            Step::Trusted(step) => {
+                tx.execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
             Step::Sql(sql) => {
@@ -864,12 +891,59 @@ async fn read_local_sqlite_fk_pragma(session: &mut dyn local::Session) -> Result
         )
         .await?
     else {
-        return Ok(false);
+        return Err(DbError::new(ErrorKind::Unsupported));
     };
     match row.value_at(0)? {
-        Value::I64(n) => Ok(n == 1),
+        Value::I64(0) => Ok(false),
+        Value::I64(1) => Ok(true),
         Value::Bool(b) => Ok(b),
-        _ => Ok(false),
+        _ => Err(DbError::new(ErrorKind::Unsupported)),
+    }
+}
+
+struct LocalSqliteFkGuard<'a> {
+    session: &'a mut dyn local::Session,
+    armed: bool,
+}
+
+impl<'a> LocalSqliteFkGuard<'a> {
+    fn new(session: &'a mut dyn local::Session, armed: bool) -> Result<Self, DbError> {
+        if armed && !session.supports_schema_session_invalidation() {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        Ok(Self { session, armed })
+    }
+
+    async fn finish<T>(&mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        if !self.armed {
+            return result;
+        }
+        let restore = self
+            .session
+            .execute_async("pragma foreign_keys = on", QueryOptions::new())
+            .await;
+        let verified = read_local_sqlite_fk_pragma(self.session).await;
+        restore.map_err(|err| err.with_kind(ErrorKind::WriteOutcomeUnknown))?;
+        match verified {
+            Ok(true) => {}
+            Ok(false) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+            Err(err) => return Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+        }
+        if !matches!(
+            result.as_ref().err().map(|e| e.kind()),
+            Some(ErrorKind::WriteOutcomeUnknown | ErrorKind::CommitOutcomeUnknown)
+        ) {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for LocalSqliteFkGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.invalidate_schema_session();
+        }
     }
 }
 
@@ -931,27 +1005,37 @@ where
     F: for<'tx, 's> AsyncFnOnce(&'tx mut (dyn local::Transaction<'s> + 's)) -> Result<T, DbError>,
 {
     let prev_fk = read_local_sqlite_fk_pragma(session).await?;
-    if prev_fk {
-        session
-            .execute_async("pragma foreign_keys = off", QueryOptions::new())
-            .await?;
-    }
-    let mut tx = session.begin_async(TxOptions::default()).await?;
-    let res: Result<T, DbError> = async {
-        let value = work(&mut *tx).await?;
+    let mut guard = LocalSqliteFkGuard::new(session, prev_fk)?;
+    let result = async {
         if prev_fk {
-            check_local_foreign_keys(&mut *tx).await?;
+            guard
+                .session
+                .execute_async("pragma foreign_keys = off", QueryOptions::new())
+                .await?;
         }
-        Ok(value)
+        let mut tx = guard.session.begin_async(TxOptions::default()).await?;
+        let result: Result<T, DbError> = async {
+            let value = work(&mut *tx).await?;
+            if prev_fk {
+                check_local_foreign_keys(&mut *tx).await?;
+            }
+            Ok(value)
+        }
+        .await;
+        match result {
+            Ok(value) => tx
+                .commit_async()
+                .await
+                .map(|()| value)
+                .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
+            Err(err) => match tx.rollback_async().await {
+                Ok(()) => Err(err),
+                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+            },
+        }
     }
     .await;
-    let out = finish_local_tx_value(tx, res).await;
-    if prev_fk {
-        let _ = session
-            .execute_async("pragma foreign_keys = on", QueryOptions::new())
-            .await;
-    }
-    out
+    guard.finish(result).await
 }
 
 async fn run_local_mysql_without_fk<T, F>(

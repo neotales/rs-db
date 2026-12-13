@@ -110,7 +110,6 @@ pub fn compile(sql: &str, params: &Params<'_>, dialect: Dialect) -> Result<Compi
         out: String::with_capacity(sql.len()),
         parameters: Vec::new(),
         named_indices: BTreeMap::new(),
-        used_names: BTreeSet::new(),
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
@@ -166,7 +165,6 @@ fn compile_fragment(
         out: String::with_capacity(sql.len() + 4),
         parameters: Vec::with_capacity(values.len()),
         named_indices: BTreeMap::new(),
-        used_names: BTreeSet::new(),
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
@@ -174,6 +172,9 @@ fn compile_fragment(
         paren_depth: Some(0),
         start_index,
     };
+    if mode == CompileMode::ViewFragment {
+        compiler.validate_view_prefix()?;
+    }
     compiler.run()?;
     compiler.finish()?;
     Ok((compiler.out, compiler.parameters))
@@ -192,7 +193,6 @@ pub(crate) fn compile_sql_segments(
         out: String::new(),
         parameters: Vec::new(),
         named_indices: BTreeMap::new(),
-        used_names: BTreeSet::new(),
         used_indices: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
@@ -273,8 +273,7 @@ struct Compiler<'a> {
     raw_values: Option<&'a [Value]>,
     out: String,
     parameters: Vec<Parameter>,
-    named_indices: BTreeMap<String, usize>,
-    used_names: BTreeSet<String>,
+    named_indices: BTreeMap<&'a str, usize>,
     used_indices: BTreeSet<usize>,
     next_positional: usize,
     has_code: bool,
@@ -300,26 +299,6 @@ impl Compiler<'_> {
         let mut index = 0;
         while index < self.bytes.len() {
             let byte = self.bytes[index];
-            if self.mode == CompileMode::ViewFragment && !self.has_code {
-                let comment = (byte == b'-'
-                    && self.bytes.get(index + 1) == Some(&b'-')
-                    && self.mysql_dash_starts_comment(index))
-                    || (byte == b'/' && self.bytes.get(index + 1) == Some(&b'*'))
-                    || (byte == b'/'
-                        && self.bytes.get(index + 1) == Some(&b'/')
-                        && self.dialect == Dialect::ClickHouse)
-                    || (byte == b'#' && self.is_mysql_family());
-                if !byte.is_ascii_whitespace() && !comment {
-                    let end = self.bytes[index..]
-                        .iter()
-                        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                        .map_or(self.bytes.len(), |n| index + n);
-                    let word = &self.sql[index..end];
-                    if !word.eq_ignore_ascii_case("select") && !word.eq_ignore_ascii_case("with") {
-                        return Err(invalid());
-                    }
-                }
-            }
             match byte {
                 b'\'' => {
                     let escape = self.string_escape(index, b'\'');
@@ -490,7 +469,7 @@ impl Compiler<'_> {
                     self.parameters = values.to_vec();
                 }
             }
-            Params::Named(values) if values.keys().any(|name| !self.used_names.contains(name)) => {
+            Params::Named(values) if values.len() != self.named_indices.len() => {
                 return Err(invalid());
             }
             Params::Positional(_) | Params::Named(_) => {}
@@ -859,19 +838,17 @@ impl Compiler<'_> {
         let Params::Named(values) = self.params else {
             return Err(invalid());
         };
-        let parameter = values.get(name).ok_or_else(invalid)?;
+        let (canonical, parameter) = values.get_key_value(name).ok_or_else(invalid)?;
         self.has_code = true;
+        let next_index = self.named_indices.len() + 1;
+        let existing = self.named_indices.get(name).copied();
+        let index = existing.unwrap_or(next_index);
         if self.dialect.supports_param_reuse() {
-            let next_index = self.named_indices.len() + 1;
-            let index = if let Some(&existing) = self.named_indices.get(name) {
-                existing
-            } else {
+            if existing.is_none() {
                 check_slots(self.dialect, self.start_index, next_index)?;
-                self.named_indices.insert(name.to_owned(), next_index);
-                next_index
-            };
+            }
             push_indexed_placeholder(&mut self.out, self.dialect, index, parameter)?;
-            if index == next_index {
+            if existing.is_none() {
                 self.parameters.push(parameter.clone());
             }
         } else {
@@ -879,9 +856,9 @@ impl Compiler<'_> {
             self.out.push('?');
             self.parameters.push(parameter.clone());
         }
-        if !self.used_names.contains(name) {
-            self.used_names.insert(name.to_owned());
-        }
+        self.named_indices
+            .entry(canonical.as_str())
+            .or_insert(index);
         Ok(())
     }
 
@@ -958,6 +935,44 @@ impl Compiler<'_> {
             }
         }
         Ok(true)
+    }
+
+    fn validate_view_prefix(&self) -> Result<(), DbError> {
+        let mut index = 0;
+        while index < self.bytes.len() {
+            match self.bytes[index] {
+                byte if byte.is_ascii_whitespace() => index += 1,
+                b'-' if self.bytes.get(index + 1) == Some(&b'-')
+                    && self.mysql_dash_starts_comment(index) =>
+                {
+                    index = self.find_line_comment_end(index);
+                }
+                b'/' if self.bytes.get(index + 1) == Some(&b'*') => {
+                    index = self.scan_block_comment_end(index)?;
+                }
+                b'/' if self.dialect == Dialect::ClickHouse
+                    && self.bytes.get(index + 1) == Some(&b'/') =>
+                {
+                    index = self.find_line_comment_end(index);
+                }
+                b'#' if self.is_mysql_family() => index = self.find_line_comment_end(index),
+                _ => {
+                    let end = self.bytes[index..]
+                        .iter()
+                        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                        .map_or(self.bytes.len(), |n| index + n);
+                    let word = &self.sql[index..end];
+                    return if word.eq_ignore_ascii_case("select")
+                        || word.eq_ignore_ascii_case("with")
+                    {
+                        Ok(())
+                    } else {
+                        Err(invalid())
+                    };
+                }
+            }
+        }
+        Err(invalid())
     }
 
     fn executable_comment(&self, index: usize) -> bool {
@@ -1102,6 +1117,41 @@ mod tests {
 
     fn p_text(value: &str) -> Parameter {
         Parameter::new(DbType::Text, Value::Text(value.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn view_prefix_and_named_slot_regressions() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::ClickHouse] {
+            assert!(compile_view_fragment(" /* comment */ SELECT 'x;?' ", dialect).is_ok());
+            for sql in [
+                "",
+                " /* comment */ ",
+                "selective 1",
+                "; SELECT 1",
+                "SELECT ?",
+            ] {
+                assert!(compile_view_fragment(sql, dialect).is_err(), "{sql}");
+            }
+        }
+        assert!(
+            compile_view_fragment(
+                "# note\nWITH x AS (SELECT 1) SELECT * FROM x",
+                Dialect::MySql
+            )
+            .is_ok()
+        );
+        assert!(compile_view_fragment("/*! SELECT */ SELECT 1", Dialect::MySql).is_err());
+        assert!(compile_view_fragment("// note\nSELECT 1", Dialect::ClickHouse).is_ok());
+        let map = BTreeMap::from([("a".to_owned(), p_i64(1)), ("B".to_owned(), p_i64(2))]);
+        for dialect in [Dialect::Postgres, Dialect::MySql] {
+            let compiled = compile("SELECT @B, @a, @B", &Params::Named(&map), dialect).unwrap();
+            assert_eq!(
+                compiled.parameters().len(),
+                if dialect == Dialect::MySql { 3 } else { 2 }
+            );
+            assert!(compile("SELECT @a", &Params::Named(&map), dialect).is_err());
+            assert!(compile("SELECT @a, @b", &Params::Named(&map), dialect).is_err());
+        }
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub(crate) struct Rebuild {
 pub(crate) enum ConstraintKind {
     Check,
     Foreign,
+    Primary,
 }
 
 /// Catalog trigger bodies cannot be replayed through ordinary single-statement execution.
@@ -640,14 +641,19 @@ impl<'s> Definition<'s> {
             let expected = match kind {
                 ConstraintKind::Check => "check",
                 ConstraintKind::Foreign => "foreign",
+                ConstraintKind::Primary => "primary",
             };
             // Inline constraints are deliberately outside the rebuild target grammar.
             if self.columns.iter().any(|column| {
                 let tokens = words(column).collect::<Vec<_>>();
-                tokens.windows(3).any(|w| {
+                tokens.windows(3).enumerate().any(|(i, w)| {
                     w[0].eq_ignore_ascii_case("constraint")
                         && w[1].eq_ignore_ascii_case(name)
                         && w[2].eq_ignore_ascii_case(expected)
+                        && (!matches!(kind, ConstraintKind::Primary)
+                            || tokens
+                                .get(i + 3)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("key")))
                 })
             }) {
                 return Err(DbError::new(ErrorKind::Unsupported));
@@ -665,6 +671,8 @@ impl<'s> Definition<'s> {
                         && tokens
                             .next()
                             .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                        && (!matches!(kind, ConstraintKind::Primary)
+                            || tokens.next().is_some_and(|s| s.eq_ignore_ascii_case("key")))
                 })
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>();

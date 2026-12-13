@@ -23,6 +23,10 @@ fn schema_boundary_clauses_reject_malformed_sql() {
         "MergeTree(); DROP TABLE t",
         "MergeTree() --",
         "MergeTree() /*x*/",
+        "MergeTree() // x",
+        "MergeTree() SETTINGS index_granularity=1",
+        "MergeTree() ORDER BY id",
+        "MergeTree() AS SELECT 1",
         "MergeTree(\0)",
         "MergeTree(",
         "ReplicatedMergeTree('unclosed)",
@@ -37,6 +41,13 @@ fn schema_boundary_clauses_reject_malformed_sql() {
         "id; DROP TABLE t",
         "id --",
         "id /*x*/",
+        "id // x",
+        "id ORDER BY id",
+        "id SETTINGS index_granularity=1",
+        "id AS SELECT 1",
+        "id PRIMARY KEY id",
+        "id SAMPLE BY id",
+        "id TTL id",
         "id\0",
         "(id",
         "'unclosed",
@@ -51,12 +62,24 @@ fn schema_boundary_clauses_reject_malformed_sql() {
         "MergeTree()",
         "ReplacingMergeTree(updated_at)",
         "ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')",
+        r"ReplicatedMergeTree('escaped\'//quoted', '/* -- */')",
     ] {
         let table = CreateTable::new("t", |t| {
             t.integer("id");
             t.clickhouse_engine(engine);
         });
         assert!(table.to_sql(Dialect::ClickHouse).is_ok(), "{engine}");
+    }
+    for expression in [r"concat('escaped\'//quoted', '/* -- */')", "toYYYYMM(id)"] {
+        assert!(
+            CreateTable::new("t", |t| {
+                t.integer("id");
+                t.clickhouse_partition_by(expression);
+            })
+            .to_sql(Dialect::ClickHouse)
+            .is_ok(),
+            "{expression}"
+        );
     }
     for name in ["bad\0name", "bad\nname", ""] {
         let table = CreateTable::new("t", |t| {

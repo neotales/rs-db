@@ -112,6 +112,34 @@ async fn dropping_a_fetch_future_interrupts_and_poisons_the_session() {
 }
 
 #[tokio::test]
+async fn dropping_fetch_all_interrupts_and_poisons_the_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = provider(
+        &directory.path().join("fetch-all.sqlite"),
+        Duration::from_secs(5),
+    );
+    let mut session = provider.acquire_async().await.unwrap();
+    let mut future = session.fetch_all_async(
+        LONG_ROWS,
+        QueryOptions::new().limit(limit(100_000, 10_000_000)),
+    );
+    assert!(poll_once(&mut future).is_pending());
+    drop(future);
+    assert_eq!(
+        session
+            .fetch_all_async("SELECT 1", QueryOptions::new())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
+    drop(session);
+    wait_for_slot(&provider).await;
+    provider.close();
+    provider.wait_for_cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_a_begin_future_keeps_the_lease_until_the_worker_stops() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("begin.sqlite");

@@ -23,15 +23,124 @@ pub(crate) fn replaces_check(op: &SchemaOp) -> bool {
     matches!(op, SchemaOp::AlterTable(alter) if alter.blueprint.commands.iter().any(|c| matches!(c, Command::ReplaceCheck { .. })))
 }
 
+// These are fragments inside a generated CREATE TABLE, not native SQL submissions.
+// Only quoted content may contain comment markers. ClickHouse quotes use backslash escapes.
+fn validate_clickhouse_clause(raw: &str, engine: bool) -> Result<(), DbError> {
+    let invalid = || DbError::new(ErrorKind::InvalidArgument);
+    let bytes = raw.trim().as_bytes();
+    if bytes.is_empty() {
+        return Err(invalid());
+    }
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut engine_ident = false;
+    let mut engine_finished = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(bytes.get(i..i + 2), Some(b"--" | b"/*" | b"//")) {
+            return Err(invalid());
+        }
+        if c == b'\'' || c == b'"' || c == b'`' {
+            if engine && depth == 0 {
+                return Err(invalid());
+            }
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        return Err(invalid());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == c {
+                    if bytes.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if c == b'(' {
+            if engine && depth == 0 && (!engine_ident || engine_finished) {
+                return Err(invalid());
+            }
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            depth = depth.checked_sub(1).ok_or_else(invalid)?;
+            if engine && depth == 0 {
+                engine_finished = true;
+            }
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if depth == 0 {
+                if engine {
+                    if engine_ident || engine_finished {
+                        return Err(invalid());
+                    }
+                    engine_ident = true;
+                } else if [
+                    b"ORDER".as_slice(),
+                    b"SETTINGS",
+                    b"AS",
+                    b"PRIMARY",
+                    b"SAMPLE",
+                    b"TTL",
+                ]
+                .iter()
+                .any(|keyword| bytes[start..i].eq_ignore_ascii_case(keyword))
+                {
+                    return Err(invalid());
+                }
+            }
+            continue;
+        }
+        if engine && depth == 0 {
+            return Err(invalid());
+        }
+        i += 1;
+    }
+    if depth != 0 || (engine && !engine_ident) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) enum Step {
     Sql(String),
-    Trusted {
-        sql: String,
-        op_index: usize,
-        batch_isolated: bool,
-    },
+    Trusted(Box<TrustedStep>),
     Sqlite(Box<SqliteTask>),
+}
+
+#[derive(Clone)]
+pub(crate) struct TrustedStep {
+    pub(crate) sql: String,
+    pub(crate) op_index: usize,
+    pub(crate) batch_isolated: bool,
 }
 
 impl std::fmt::Debug for Step {
@@ -39,14 +148,10 @@ impl std::fmt::Debug for Step {
         match self {
             Self::Sql(_) => f.write_str("Sql([redacted])"),
             Self::Sqlite(_) => f.write_str("Sqlite([redacted])"),
-            Self::Trusted {
-                op_index,
-                batch_isolated,
-                ..
-            } => f
+            Self::Trusted(step) => f
                 .debug_struct("Trusted")
-                .field("op_index", op_index)
-                .field("batch_isolated", batch_isolated)
+                .field("op_index", &step.op_index)
+                .field("batch_isolated", &step.batch_isolated)
                 .finish_non_exhaustive(),
         }
     }
@@ -62,14 +167,67 @@ pub(crate) fn render_sql_only_with_options(
     options: &super::SchemaCompileOptions,
 ) -> Result<Vec<String>, DbError> {
     let steps = plan_with_options(dialect, op, options)?;
+    sql_from_steps(steps)
+}
+
+fn sql_from_steps(steps: Vec<Step>) -> Result<Vec<String>, DbError> {
     steps
         .into_iter()
         .map(|step| match step {
-            Step::Sql(sql) | Step::Trusted { sql, .. } => Ok(sql),
+            Step::Sql(sql) => Ok(sql),
+            Step::Trusted(step) => Ok(step.sql),
             Step::Sqlite(_) => Err(DbError::new(ErrorKind::Unsupported)),
         })
         .collect()
 }
+
+pub(crate) trait Standalone {
+    fn render_standalone(&self, dialect: Dialect) -> Result<Vec<String>, DbError>;
+}
+
+pub(crate) fn render_standalone<T: Standalone>(
+    dialect: Dialect,
+    value: &T,
+) -> Result<Vec<String>, DbError> {
+    value.render_standalone(dialect)
+}
+
+macro_rules! standalone {
+    ($($ty:ty => $method:ident),+ $(,)?) => {$(
+        impl Standalone for $ty {
+            fn render_standalone(&self, dialect: Dialect) -> Result<Vec<String>, DbError> {
+                let options = super::SchemaCompileOptions::default();
+                let mut compiler = Compiler {
+                    dialect,
+                    options: &options,
+                    temporary_owner: None,
+                    sql_dialect: dialect_for(dialect),
+                    steps: Vec::new(),
+                };
+                compiler.$method(self)?;
+                sql_from_steps(compiler.steps)
+            }
+        }
+    )+};
+}
+
+standalone!(
+    CreateTable => compile_create_table,
+    AlterTable => compile_alter_table,
+    DropTable => compile_drop_table,
+    RenameTable => compile_rename_table,
+    TruncateTable => compile_truncate_table,
+    CreateIndex => compile_create_index,
+    DropIndex => compile_drop_index,
+    RenameIndex => compile_rename_index,
+    CreateView => compile_create_view,
+    DropView => compile_drop_view,
+    CreateSchema => compile_create_schema,
+    DropSchema => compile_drop_schema,
+    EnsureExtension => compile_ensure_extension,
+    super::DropTrigger => compile_drop_trigger,
+    super::DropFunction => compile_drop_function,
+);
 
 pub(crate) fn plan(dialect: Dialect, op: &SchemaOp) -> Result<Vec<Step>, DbError> {
     plan_with_options(dialect, op, &super::SchemaCompileOptions::default())
@@ -80,8 +238,8 @@ pub(crate) fn plan_ops(dialect: Dialect, ops: &[SchemaOp]) -> Result<Vec<Step>, 
     for (index, op) in ops.iter().enumerate() {
         let mut steps = plan(dialect, op)?;
         for step in &mut steps {
-            if let Step::Trusted { op_index, .. } = step {
-                *op_index = index;
+            if let Step::Trusted(step) = step {
+                step.op_index = index;
             }
         }
         result.extend(steps);
@@ -96,7 +254,7 @@ pub(crate) fn plan_with_options(
 ) -> Result<Vec<Step>, DbError> {
     let mut compiler = Compiler {
         dialect,
-        options: options.clone(),
+        options,
         temporary_owner: None,
         sql_dialect: dialect_for(dialect),
         steps: Vec::new(),
@@ -115,15 +273,15 @@ struct IndexEmitCtx<'a> {
     where_clause: &'a str,
 }
 
-struct Compiler {
+struct Compiler<'a> {
     dialect: Dialect,
-    options: super::SchemaCompileOptions,
+    options: &'a super::SchemaCompileOptions,
     temporary_owner: Option<TableRef>,
     sql_dialect: &'static dyn SqlDialect,
     steps: Vec<Step>,
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn sql(&mut self, sql: String) {
         self.steps.push(Step::Sql(sql));
     }
@@ -205,11 +363,11 @@ impl Compiler {
                 .resolve(self.dialect)?
                 .submissions(self.dialect)?
             {
-                self.steps.push(Step::Trusted {
+                self.steps.push(Step::Trusted(Box::new(TrustedStep {
                     sql,
                     op_index: 0,
                     batch_isolated: self.dialect == Dialect::Mssql,
-                });
+                })));
             }
             return Ok(());
         }
@@ -233,6 +391,14 @@ impl Compiler {
             SchemaOp::RawSql(sql) => {
                 if sql.trim().is_empty() || sql.contains('\0') {
                     return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                if self.dialect == Dialect::Mssql {
+                    let batches = crate::sql_server_batches::split_batches(sql)
+                        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+                    if batches.len() != 1 || batches[0] != sql {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                    crate::bind::compile(sql, &crate::bind::Params::Positional(&[]), self.dialect)?;
                 }
                 self.sql(sql.clone());
                 Ok(())
@@ -268,8 +434,7 @@ impl Compiler {
         let primary = collect_primary_columns(bp);
         if !primary.is_empty() {
             ensure_non_empty(&primary)?;
-            let cols = self.join_quoted_columns(&primary);
-            definitions.push(format!("primary key ({cols})"));
+            definitions.push(self.compile_primary_clause(bp, &primary)?);
         }
 
         for cmd in &bp.commands {
@@ -426,9 +591,7 @@ impl Compiler {
             Some(custom) => custom.clone(),
             None => "MergeTree()".to_owned(),
         };
-        if engine.contains("--") || engine.contains("/*") {
-            return Err(DbError::new(ErrorKind::InvalidArgument));
-        }
+        validate_clickhouse_clause(&engine, true)?;
         let (engine, _) = crate::bind::compile_raw_fragment(&engine, &[], Dialect::ClickHouse, 1)?;
 
         let temp_kw = if opts.temporary { "temporary " } else { "" };
@@ -442,9 +605,7 @@ impl Compiler {
             defs.join(", ")
         );
         if let Some(partition_by) = &opts.clickhouse_partition_by {
-            if partition_by.contains("--") || partition_by.contains("/*") {
-                return Err(DbError::new(ErrorKind::InvalidArgument));
-            }
+            validate_clickhouse_clause(partition_by, false)?;
             let (partition_by, _) =
                 crate::bind::compile_raw_fragment(partition_by, &[], Dialect::ClickHouse, 1)?;
             let _ = write!(sql, " partition by {partition_by}");
@@ -670,10 +831,9 @@ impl Compiler {
         let primary = collect_primary_columns(bp);
         if !primary.is_empty() {
             ensure_non_empty(&primary)?;
-            rebuild.constraints.push(format!(
-                "primary key ({})",
-                self.join_quoted_columns(&primary)
-            ));
+            rebuild
+                .constraints
+                .push(self.compile_primary_clause(bp, &primary)?);
         }
         for cmd in &bp.commands {
             if let Command::Foreign(fk) = cmd {
@@ -692,6 +852,15 @@ impl Compiler {
                         .push(self.compile_check_clause(name, condition)?);
                 }
                 Command::DropPrimary => rebuild.drop_primary = true,
+                Command::DropIndex {
+                    kind: IndexKind::Primary,
+                    name,
+                } => {
+                    validate_name(name)?;
+                    rebuild
+                        .dropped
+                        .push((name.clone(), super::sqlite::ConstraintKind::Primary));
+                }
                 Command::ReplaceCheck { name, condition } => {
                     rebuild
                         .constraints
@@ -881,20 +1050,7 @@ impl Compiler {
         let table_sql = self.table_sql(&bp.table)?;
         match cmd {
             Command::Index(idx) if idx.kind == IndexKind::Primary => {
-                let cols: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
-                ensure_non_empty(&cols)?;
-                match self.dialect {
-                    Dialect::Postgres | Dialect::MySql | Dialect::MariaDb | Dialect::Mssql => {
-                        self.sql(format!(
-                            "alter table {table_sql} add primary key ({})",
-                            self.join_quoted_columns(&cols)
-                        ));
-                    }
-                    Dialect::ClickHouse => return Err(DbError::new(ErrorKind::Unsupported)),
-                    Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
-                        unreachable!("SQLite rebuilds table to add primary key")
-                    }
-                }
+                self.compile_add_primary(&table_sql, idx)?;
             }
             Command::Index(idx) => {
                 self.emit_create_index(&bp.table, idx, false)?;
@@ -939,6 +1095,22 @@ impl Compiler {
                 }
             }
             Command::DropPrimary => self.compile_drop_primary_command(&table_sql, bp)?,
+            Command::DropIndex {
+                kind: IndexKind::Primary,
+                name,
+            } => {
+                validate_name(name)?;
+                match self.dialect {
+                    Dialect::Postgres | Dialect::Mssql => self.sql(format!(
+                        "alter table {table_sql} drop constraint {}",
+                        self.quote(name)
+                    )),
+                    Dialect::MySql | Dialect::MariaDb => {
+                        self.sql(format!("alter table {table_sql} drop primary key"));
+                    }
+                    _ => return Err(DbError::new(ErrorKind::Unsupported)),
+                }
+            }
             Command::DropIndex { kind, name } => {
                 self.emit_drop_index(&bp.table, *kind, name, false, false, false)?;
             }
@@ -974,6 +1146,55 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    fn compile_add_primary(
+        &mut self,
+        table_sql: &str,
+        idx: &IndexDefinition,
+    ) -> Result<(), DbError> {
+        let cols: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
+        ensure_non_empty(&cols)?;
+        match self.dialect {
+            Dialect::Postgres | Dialect::MySql | Dialect::MariaDb | Dialect::Mssql => {
+                let constraint = if let Some(name) = &idx.name {
+                    validate_name(name)?;
+                    format!("constraint {} ", self.quote(name))
+                } else {
+                    String::new()
+                };
+                self.sql(format!(
+                    "alter table {table_sql} add {constraint}primary key ({})",
+                    self.join_quoted_columns(&cols)
+                ));
+            }
+            Dialect::ClickHouse => return Err(DbError::new(ErrorKind::Unsupported)),
+            Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+                unreachable!("SQLite rebuilds table to add primary key")
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_primary_clause(
+        &self,
+        bp: &Blueprint,
+        columns: &[String],
+    ) -> Result<String, DbError> {
+        let name = bp.commands.iter().find_map(|command| match command {
+            Command::Index(index) if index.kind == IndexKind::Primary => index.name.as_deref(),
+            _ => None,
+        });
+        let prefix = if let Some(name) = name {
+            validate_name(name)?;
+            format!("constraint {} ", self.quote(name))
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "{prefix}primary key ({})",
+            self.join_quoted_columns(columns)
+        ))
     }
 
     fn compile_drop_columns_command(
@@ -1136,17 +1357,7 @@ impl Compiler {
                 let to_sql = self.table_sql(&rename.to)?;
                 self.sql(format!("rename table {from_sql} to {to_sql}"));
             }
-            Dialect::Postgres => {
-                self.sql(format!(
-                    "alter table {from_sql} rename to {}",
-                    self.quote(rename.to.table.as_str())
-                ));
-                let old_pk =
-                    self.index_in_schema(&from, &format!("{}_pkey", rename.from.table.as_str()))?;
-                let new_pk = self.quote(&format!("{}_pkey", rename.to.table.as_str()));
-                self.sql(format!("alter index if exists {old_pk} rename to {new_pk}"));
-            }
-            Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
+            Dialect::Postgres | Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
                 self.sql(format!(
                     "alter table {from_sql} rename to {}",
                     self.quote(rename.to.table.as_str())
@@ -1217,6 +1428,10 @@ impl Compiler {
     }
 
     fn view_definition(&self, view: &CreateView) -> Result<(String, String), DbError> {
+        if matches!(&view.query.0, super::blueprint::ViewQuery::Select(query) if !query.overrides.is_empty())
+        {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
         if view.or_replace && view.if_not_exists {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
@@ -1339,6 +1554,9 @@ impl Compiler {
     }
 
     fn compile_drop_trigger(&mut self, drop: &super::DropTrigger) -> Result<(), DbError> {
+        if drop.duplicate_target {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
         validate_table_ref(&drop.name)?;
         let guard = if drop.if_exists { "if exists " } else { "" };
         if self.dialect == Dialect::ClickHouse {
@@ -1368,11 +1586,17 @@ impl Compiler {
     }
 
     fn compile_drop_function(&mut self, drop: &super::DropFunction) -> Result<(), DbError> {
+        if drop.duplicate_signature {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
         validate_table_ref(&drop.name)?;
         let mut args = Vec::new();
         if let Some(signature) = &drop.signature {
             for arg in signature {
                 let components = arg.name.split('.').collect::<Vec<_>>();
+                if components.len() > 2 {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
                 for component in &components {
                     validate_name(component)?;
                     let mut chars = component.chars();
@@ -2527,15 +2751,9 @@ impl Compiler {
         let mut checks = std::collections::BTreeMap::new();
         for cmd in &bp.commands {
             let (name, action) = match cmd {
-                Command::Check { name, condition } => {
-                    self.compile_check_clause(name, condition)?;
-                    (name, 1)
-                }
+                Command::Check { name, .. } => (name, 1),
                 Command::DropCheck(name) => (name, 2),
-                Command::ReplaceCheck { name, condition } => {
-                    self.compile_check_clause(name, condition)?;
-                    (name, 3)
-                }
+                Command::ReplaceCheck { name, .. } => (name, 3),
                 _ => continue,
             };
             validate_name(name)?;
@@ -2673,6 +2891,10 @@ fn sqlite_command_rebuilds(cmd: &Command) -> bool {
             | Command::DropForeign(_)
             | Command::DropCheck(_)
             | Command::ReplaceCheck { .. }
+            | Command::DropIndex {
+                kind: IndexKind::Primary,
+                ..
+            }
     ) || matches!(cmd, Command::Index(idx) if idx.kind == IndexKind::Primary)
 }
 
@@ -2703,5 +2925,16 @@ pub(crate) fn requires_non_transactional_postgres(op: &SchemaOp) -> bool {
             .iter()
             .any(|c| matches!(c, Command::Index(idx) if idx.online)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod audit_layout_tests {
+    #[test]
+    fn trusted_payload_does_not_enlarge_step() {
+        assert_eq!(
+            std::mem::size_of::<super::Step>(),
+            std::mem::size_of::<String>()
+        );
     }
 }

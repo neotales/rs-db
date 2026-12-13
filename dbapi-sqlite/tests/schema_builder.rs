@@ -400,6 +400,14 @@ impl local::Pool for LocalSqlitePool<'_> {
 }
 
 impl local::Session for LocalSqliteSession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        self.inner.supports_schema_session_invalidation()
+    }
+
+    fn invalidate_schema_session(&mut self) {
+        self.inner.invalidate_schema_session();
+    }
+
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), neotales_dbapi::DbError> {
         self.inner.preflight_trusted_script(sql)
     }

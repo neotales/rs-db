@@ -1,0 +1,144 @@
+//! Regression coverage for provider dispatch and invalidation paths.
+use neotales_dbapi::{ErrorKind, Pool, QueryOptions, RowLimit, TxOptions};
+use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+
+#[tokio::test]
+async fn direct_fetch_all_matches_reader_in_session_and_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("test.db")))
+        .await
+        .unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    let sql = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000) SELECT x FROM n";
+    let rows = session
+        .fetch_all_async(sql, QueryOptions::new())
+        .await
+        .unwrap();
+    let mut reader = session.fetch_async(sql, QueryOptions::new()).await.unwrap();
+    for row in &rows {
+        let other = reader.next_row_async().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>("x").unwrap(), other.get::<i64>("x").unwrap());
+    }
+    assert!(reader.next_row_async().await.unwrap().is_none());
+    reader.finish_async().await.unwrap();
+    drop(reader);
+    let empty = session
+        .fetch_all_async("SELECT 1 WHERE 0", QueryOptions::new())
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    let options = QueryOptions::new().limit(RowLimit::new(2, 4096).unwrap());
+    let direct = session
+        .fetch_all_async(sql, options.clone())
+        .await
+        .unwrap_err()
+        .kind();
+    let reader = session
+        .fetch_async(sql, options)
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct, reader);
+    let late = "SELECT CASE WHEN x = 2 THEN abs(-9223372036854775808) ELSE x END AS x FROM (SELECT 1 AS x UNION ALL SELECT 2)";
+    let direct = session
+        .fetch_all_async(late, QueryOptions::new())
+        .await
+        .unwrap_err()
+        .kind();
+    let reader = session
+        .fetch_async(late, QueryOptions::new())
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct, reader);
+    let options = QueryOptions::new().limit(RowLimit::new(2000, 8).unwrap());
+    let direct = session
+        .fetch_all_async(sql, options.clone())
+        .await
+        .unwrap_err()
+        .kind();
+    let reader = session
+        .fetch_async(sql, options)
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct, reader);
+    let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
+    assert_eq!(
+        tx.fetch_all_async(sql, QueryOptions::new())
+            .await
+            .unwrap()
+            .len(),
+        1000
+    );
+    let direct = tx
+        .fetch_all_async(late, QueryOptions::new())
+        .await
+        .unwrap_err()
+        .kind();
+    let reader = tx
+        .fetch_async(late, QueryOptions::new())
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct, reader);
+    tx.rollback_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_scripts_are_rechecked_at_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("test.db")))
+        .await
+        .unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    for sql in [
+        "CREATE TABLE should_not_exist(x); PRAGMA foreign_keys=OFF",
+        "CREATE TABLE should_not_exist(x); -- '\r\nCOMMIT",
+        "SELECT load_extension('missing')",
+        "ATTACH 'other' AS other",
+        "DETACH other",
+    ] {
+        assert!(session.preflight_trusted_script(sql).is_err(), "{sql}");
+        assert!(
+            session
+                .execute_trusted_script_async(sql, QueryOptions::new())
+                .await
+                .is_err(),
+            "{sql}"
+        );
+    }
+    let rows = session
+        .fetch_all_async(
+            "SELECT name FROM sqlite_master WHERE name='should_not_exist'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn schema_invalidation_is_permanent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("test.db")))
+        .await
+        .unwrap();
+    let mut session = pool.acquire_async().await.unwrap();
+    assert!(session.supports_schema_session_invalidation());
+    session.invalidate_schema_session();
+    for _ in 0..2 {
+        assert_eq!(
+            session
+                .fetch_all_async("SELECT 1", QueryOptions::new())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Connection
+        );
+    }
+}
