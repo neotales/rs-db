@@ -123,6 +123,7 @@ async fn raw_exec(client: &Client, sql: &str) {
         match event.unwrap_or_else(|err| panic!("raw event failed `{sql}`: {err:?}")) {
             QueryEvent::Data(_) => {}
             QueryEvent::EndOfStream => return,
+            _ => panic!("unsupported query event"),
         }
     }
     panic!("raw ClickHouse SQL ended without EndOfStream: `{sql}`");

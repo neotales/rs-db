@@ -41,7 +41,21 @@ use crate::{
 const PROGRESS_CAPACITY: usize = 100;
 
 /// A native response event. Data is provisional until `EndOfStream`.
+///
+/// The variants are constructors; consumers must reject unknown future events
+/// rather than treating them as a clean end of stream.
+///
+/// ```compile_fail
+/// use klickhouse::QueryEvent;
+/// fn complete(event: QueryEvent) -> bool {
+///     match event {
+///         QueryEvent::Data(_) => false,
+///         QueryEvent::EndOfStream => true,
+///     }
+/// }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum QueryEvent {
     /// One provisional server data block.
     Data(Block),
@@ -50,6 +64,24 @@ pub enum QueryEvent {
 }
 
 /// Candidate parameter types. Null and UInt64 remain unsupported.
+///
+/// Construct parameters with the typed variants (for example
+/// `NativeParameter::Text("value")`); no default or mutable type coercion is
+/// provided. Consumers must reject unsupported future parameter variants.
+///
+/// ```compile_fail
+/// use klickhouse::NativeParameter;
+/// fn inspect(parameter: NativeParameter<'_>) {
+///     match parameter {
+///         NativeParameter::Bool(_) | NativeParameter::Float64(_)
+///         | NativeParameter::Int64(_) | NativeParameter::UInt64(_)
+///         | NativeParameter::Text(_) | NativeParameter::Bytes(_)
+///         | NativeParameter::Null | NativeParameter::NullableInt64Null
+///         | NativeParameter::NullableUInt64Null | NativeParameter::NullableStringNull => {}
+///     }
+/// }
+/// ```
+#[non_exhaustive]
 pub enum NativeParameter<'a> {
     /// A Boolean.
     Bool(bool),

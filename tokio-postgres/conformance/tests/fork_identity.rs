@@ -13,12 +13,7 @@ use tokio_postgres::{BatchCompletion, CommandTag, TransactionStatus};
 
 #[test]
 fn dependency_is_the_quiet_fork() {
-    let completion = BatchCompletion {
-        commands: 1,
-        tag: CommandTag::Commit,
-        status: TransactionStatus::Idle,
-        transaction_control: true,
-    };
+    let completion = BatchCompletion::new(1, CommandTag::Commit, TransactionStatus::Idle, true);
 
     assert_eq!(completion.tag, CommandTag::Commit);
     assert_eq!(completion.status, TransactionStatus::Idle);

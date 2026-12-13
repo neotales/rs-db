@@ -18,6 +18,8 @@ pub async fn compress_block(block: Block, revision: u64) -> Result<(Vec<u8>, usi
     block.write(&mut raw, revision).await?;
     let raw_len = raw.len();
     let mut compressed = Vec::<u8>::with_capacity(raw.len() + (raw.len() / 255) + 16 + 1);
+    // SAFETY: source is a readable `raw` buffer; destination has LZ4's required
+    // maximum compressed capacity and is initialized only up to its returned length.
     let out_len = unsafe {
         lz4::liblz4::LZ4_compress_default(
             raw.as_ptr() as *const c_char,
@@ -34,6 +36,7 @@ pub async fn compress_block(block: Block, revision: u64) -> Result<(Vec<u8>, usi
     if out_len as usize > compressed.capacity() {
         panic!("buffer overflow in compress_block?");
     }
+    // SAFETY: LZ4 reported this many initialized bytes within the capacity above.
     unsafe { compressed.set_len(out_len as usize) };
 
     Ok((compressed, raw_len))
@@ -42,6 +45,8 @@ pub async fn compress_block(block: Block, revision: u64) -> Result<(Vec<u8>, usi
 pub fn decompress_block(data: &[u8], decompressed_size: u32) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(decompressed_size as usize + 1);
 
+    // SAFETY: input is readable; output capacity exceeds the declared decompressed
+    // size, which LZ4 bounds-checks before writing.
     let out_len = unsafe {
         lz4::liblz4::LZ4_decompress_safe(
             data.as_ptr() as *const c_char,
@@ -58,6 +63,7 @@ pub fn decompress_block(data: &[u8], decompressed_size: u32) -> Result<Vec<u8>> 
     if out_len as usize > output.capacity() {
         panic!("buffer overflow in decompress_block?");
     }
+    // SAFETY: LZ4 returned a non-negative initialized byte count within capacity.
     unsafe { output.set_len(out_len as usize) };
 
     Ok(output)
@@ -175,6 +181,10 @@ impl<R: ClickhouseRead + 'static> AsyncRead for DecompressionReader<'_, R> {
         }
 
         while self.position >= self.decompressed.len() {
+            // SAFETY: `self` retains the exclusive borrow's original lifetime in
+            // its type. `take` removes the only alias; the widened reference never
+            // escapes this private future, which is owned and dropped by `self`
+            // before that lifetime ends. Completion restores the original borrow.
             let static_inner: &'static mut R =
                 unsafe { std::mem::transmute(self.inner.take().unwrap()) };
             let mode = self.mode;

@@ -21,6 +21,9 @@ use crate::{
 };
 
 /// A raw Clickhouse type.
+///
+/// Deliberately closed for upstream-compatible exhaustive conversion. Adding a
+/// protocol type is a breaking API change, not an extensible configuration field.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Int8,

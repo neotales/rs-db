@@ -116,6 +116,8 @@ impl<T: ToSql + 'static> ToSql for Vec<T> {
             let type_id = TypeId::of::<T>();
             if type_id == TypeId::of::<u8>() || type_id == TypeId::of::<i8>() {
                 assert_eq!(std::mem::size_of::<T>(), 1);
+                // SAFETY: the TypeId checks establish T is exactly u8 or i8, and
+                // equal-sized Vec element layouts allow transferring the allocation.
                 return Ok(Value::String(unsafe {
                     std::mem::transmute::<Vec<T>, Vec<u8>>(self)
                 }));

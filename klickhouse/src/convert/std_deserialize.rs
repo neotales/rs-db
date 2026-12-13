@@ -205,6 +205,8 @@ impl<T: FromSql + 'static> FromSql for Vec<T> {
                     return Err(unexpected_type(subtype));
                 }
                 assert_eq!(std::mem::size_of::<T>(), 1);
+                // SAFETY: the TypeId checks establish T is exactly u8 or i8, and
+                // equal-sized Vec element layouts allow transferring the allocation.
                 Ok(unsafe { std::mem::transmute::<Vec<u8>, Vec<T>>(x) })
             }
             Value::Array(x) => Ok(x

@@ -20,6 +20,9 @@ use crate::query::typed::SqlSegment;
 use crate::{DbError, DbType, Dialect, ErrorKind, InvalidArgumentReason, Parameter, Value};
 
 /// Caller-supplied parameters for portable SQL compilation.
+///
+/// This is a deliberately closed grammar: use the provided variants rather than relying on
+/// downstream-defined parameter modes.
 #[derive(Clone, Copy)]
 pub enum Params<'a> {
     /// Parameters bound to bare `?` placeholders in source order.

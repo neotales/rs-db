@@ -286,7 +286,9 @@ impl Operation {
         );
         match error {
             Error::FailedStage { stage, .. } => self.error(stage, Role::StageWrite, depth + 1),
-            Error::OperationAndRelease { operation, release } => {
+            Error::OperationAndRelease {
+                operation, release, ..
+            } => {
                 self.error(operation, Role::Operation, depth + 1);
                 self.error(release, Role::Release, depth + 1);
             }
@@ -603,12 +605,10 @@ mod tests {
     #[test]
     fn fixed_schema_retains_nested_kinds_without_backend_arguments() {
         let context = Context::new(Case::RestartHistory);
-        let result: Result<(), Error> = Err(Error::OperationAndRelease {
-            operation: Box::new(Error::LockOutcomeUnknown(DbError::new(
-                ErrorKind::WriteOutcomeUnknown,
-            ))),
-            release: Box::new(Error::Release(DbError::new(ErrorKind::Timeout))),
-        });
+        let result: Result<(), Error> = Err(Error::operation_and_release(
+            Error::LockOutcomeUnknown(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+            Error::Release(DbError::new(ErrorKind::Timeout)),
+        ));
         context.begin(Phase::State).backend(&result);
         assert!(matches!(result, Err(Error::OperationAndRelease { .. })));
         let buffer = context.buffer.lock().unwrap();

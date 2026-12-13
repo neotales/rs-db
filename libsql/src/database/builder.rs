@@ -179,6 +179,8 @@ cfg_core! {
                 let db = if !self.inner.skip_safety_assert {
                     crate::local::Database::open(":memory:", crate::OpenFlags::default())?
                 } else {
+                    // SAFETY: this bypass is enabled only by the unsafe
+                    // `skip_safety_assert` builder method and its caller obligations.
                     unsafe { crate::local::Database::open_raw(":memory:", crate::OpenFlags::default())? }
                 };
 

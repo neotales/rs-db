@@ -83,3 +83,58 @@ fn frozen_enums_allow_conservative_external_matching() {
     assert!(!supported(Dialect::Postgres));
     assert!(!retryable(neotales_dbapi::ErrorKind::Unsupported));
 }
+
+#[test]
+#[cfg(feature = "model")]
+fn relation_budgets_have_defaults_setters_and_open_patterns() {
+    use neotales_dbapi::model::RelationBudget;
+
+    assert_eq!(RelationBudget::default().max_edges, 10_000);
+    let budget = RelationBudget::new()
+        .with_max_edges(12)
+        .with_max_related(13)
+        .with_max_output_items(14);
+    let RelationBudget { max_edges, .. } = budget;
+    assert_eq!(max_edges, 12);
+    assert_eq!(budget.max_related, 13);
+    assert_eq!(budget.max_output_items, 14);
+}
+
+#[test]
+fn extensible_records_have_external_constructors_setters_and_patterns() {
+    use neotales_dbapi::{
+        query::{Cte, JoinClause, JoinKind, OrderBy, Select},
+        schema::{IndexColumn, IndexDirection},
+    };
+
+    let index = IndexColumn::new("id")
+        .direction(IndexDirection::Desc)
+        .prefix(8);
+    let IndexColumn {
+        name, prefix_len, ..
+    } = index;
+    assert_eq!(name, "id");
+    assert_eq!(prefix_len, Some(8));
+
+    let order = OrderBy::desc("id").nulls_last();
+    let OrderBy { nulls, .. } = order;
+    assert!(nulls.is_some());
+
+    let join = JoinClause::new(
+        JoinKind::Inner,
+        neotales_dbapi::query::TableRef::new("items").unwrap(),
+    )
+    .with_on(
+        neotales_dbapi::query::col("items.owner_id").eq(neotales_dbapi::query::col("owners.id")),
+    );
+    let JoinClause { on, .. } = join;
+    assert!(on.is_some());
+
+    let cte = Cte::new(
+        neotales_dbapi::query::Ident::new("recent").unwrap(),
+        Select::new(),
+    )
+    .recursive(true);
+    let Cte { recursive, .. } = cte;
+    assert!(recursive);
+}

@@ -2,6 +2,10 @@ use std::str::FromStr;
 
 use crate::{Error, Result};
 
+/// An owned SQLite storage value.
+///
+/// Deliberately closed to preserve upstream-compatible exhaustive conversions:
+/// SQLite's five storage classes are the complete value grammar.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Value {
@@ -13,6 +17,9 @@ pub enum Value {
 }
 
 /// The possible types a column can be in libsql.
+///
+/// Deliberately closed: these are SQLite's five storage classes, not expandable
+/// configuration options. New classes would require a breaking API change.
 #[derive(Debug, Copy, Clone)]
 pub enum ValueType {
     Integer = 1,
@@ -233,6 +240,8 @@ impl From<libsql_sys::Value> for Value {
                 if v.is_null() {
                     Value::Null
                 } else {
+                    // SAFETY: SQLite supplies NUL-terminated text for the live
+                    // value; the bytes are copied before that value is released.
                     let v = unsafe { std::ffi::CStr::from_ptr(v as *const std::ffi::c_char) };
                     let v = v.to_str().unwrap();
                     Value::Text(v.to_owned())
@@ -245,6 +254,8 @@ impl From<libsql_sys::Value> for Value {
 
                 let mut v = Vec::with_capacity(len as usize);
                 if !blob.is_null() {
+                    // SAFETY: SQLite's non-null blob contains `len` readable bytes;
+                    // the checked non-negative length is copied while value is live.
                     let slice: &[u8] =
                         unsafe { std::slice::from_raw_parts(blob as *const u8, len as usize) };
                     v.extend_from_slice(slice);
@@ -256,6 +267,9 @@ impl From<libsql_sys::Value> for Value {
 }
 
 /// A borrowed version of `Value`.
+///
+/// Deliberately closed with [`Value`] for upstream-compatible exhaustive
+/// conversion over SQLite's five storage classes.
 #[derive(Debug)]
 pub enum ValueRef<'a> {
     Null,
@@ -410,6 +424,10 @@ impl<'a> From<libsql_sys::Value> for ValueRef<'a> {
                 if v.is_null() {
                     ValueRef::Null
                 } else {
+                    // SAFETY: SQLite supplies NUL-terminated text for the live value.
+                    // This legacy conversion additionally requires backing storage
+                    // to outlive 'a. The fork does not expose `core`; restoring it
+                    // requires a lifetime-bound source instead of this owned input.
                     let v = unsafe { std::ffi::CStr::from_ptr(v as *const std::ffi::c_char) };
                     ValueRef::Text(v.to_bytes())
                 }
@@ -420,6 +438,10 @@ impl<'a> From<libsql_sys::Value> for ValueRef<'a> {
                 assert!(len >= 0, "unexpected negative bytes value from sqlite3");
 
                 if len > 0 {
+                    // SAFETY: this requires non-null SQLite storage readable for
+                    // `len` bytes and live for 'a. As with the text branch, this
+                    // disabled legacy `core` conversion must gain a lifetime-bound
+                    // input (and a null check) before `core` can be restored.
                     let slice: &[u8] =
                         unsafe { std::slice::from_raw_parts(blob as *const u8, len as usize) };
                     ValueRef::Blob(slice)

@@ -34,6 +34,9 @@ mod tests;
 /// A raw Clickhouse value.
 /// Types are not strictly/completely preserved (i.e. types `String` and `FixedString` both are value `String`).
 /// Use this if you want dynamically typed queries.
+///
+/// Deliberately closed for upstream-compatible exhaustive conversion. Adding a
+/// value representation requires a breaking API change alongside [`Type`].
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {

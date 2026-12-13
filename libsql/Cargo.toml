@@ -62,8 +62,3 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tracing-subscriber = "0.3"
-
-# These packages are imported forks. Their lint policy is upstream: they do
-# not inherit the workspace groups, and adding pedantic lints here would edit
-# vendored code. An empty table records that intent for Cargo.
-[lints]

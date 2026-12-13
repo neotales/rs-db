@@ -26,12 +26,6 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  # rustc-serialize is reachable only through the optional `with-eui48-0_4`
-  # compatibility feature of the vendored tokio-postgres fork. No crate here
-  # enables that feature. Delete both entries when postgres-types drops eui48
-  # 0.4, or when the fork genuinely needs that feature.
-  { id = "RUSTSEC-2025-0025", reason = "unmaintained rustc-serialize is behind the unused with-eui48-0_4 feature of the tokio-postgres fork" },
-  { id = "RUSTSEC-2022-0004", reason = "rustc-serialize stack overflow is behind the unused with-eui48-0_4 feature of the tokio-postgres fork" },
   # testcontainers 0.28.0 is the newest release and depends on
   # astral-tokio-tar, which Astral deprecated in November 2026. This is a
   # dev-dependency of live lanes. Delete when testcontainers moves off it.

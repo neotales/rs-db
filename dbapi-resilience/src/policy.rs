@@ -15,7 +15,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ResilienceEvent {
-    /// One attempt failed; `will_retry` reflects the classifier decision and retry budget.
+    /// One attempt failed; `will_retry` records retry intent, not a scheduled retry.
     #[non_exhaustive]
     AttemptFailed {
         /// Operation stage where the failure occurred.
@@ -26,7 +26,8 @@ pub enum ResilienceEvent {
         driver: Option<&'static str>,
         /// Sanitized driver code, if reported.
         code: Option<DriverCode>,
-        /// Whether the resilience wrapper is retrying this failure.
+        /// Whether classification and replay safety permit retrying. Cancellation or the
+        /// remaining budget can still prevent a sleep or another dispatch.
         will_retry: bool,
     },
     /// The circuit breaker moved into `Open` after consecutive tripping failures.
@@ -163,9 +164,7 @@ impl DbResiliencePolicy {
             3,
             Delay::decorrelated_jitter(Duration::from_millis(100), Duration::from_secs(2)),
         );
-        let mut policy = Self::new(retry)
-            .total_timeout(Duration::from_secs(15))
-            .retry_fetches_by_default(true);
+        let mut policy = Self::new(retry).total_timeout(Duration::from_secs(15));
         if let Ok(breaker) = DbCircuitBreaker::new(5, Duration::from_secs(10)) {
             policy = policy.breaker(breaker);
         }
@@ -184,7 +183,6 @@ impl DbResiliencePolicy {
         let mut policy = Self::new(retry)
             .rules(DriverRuleSet::azure_sql())
             .total_timeout(Duration::from_secs(30))
-            .retry_fetches_by_default(true)
             .retry_pre_execution_writes(true);
         if let Ok(breaker) = DbCircuitBreaker::new(6, Duration::from_secs(15)) {
             policy = policy.breaker(breaker);
@@ -210,7 +208,6 @@ impl DbResiliencePolicy {
             .acquire_retry(acquire_retry)
             .rules(DriverRuleSet::azure_sql())
             .total_timeout(Duration::from_secs(60))
-            .retry_fetches_by_default(true)
             .retry_pre_execution_writes(true);
         if let Ok(breaker) = DbCircuitBreaker::new(8, Duration::from_secs(20)) {
             policy = policy.breaker(breaker);
@@ -229,7 +226,6 @@ impl DbResiliencePolicy {
         Self::new(retry)
             .rules(DriverRuleSet::sqlite())
             .total_timeout(Duration::from_secs(5))
-            .retry_fetches_by_default(true)
             .retry_pre_execution_writes(true)
     }
 
@@ -282,7 +278,8 @@ impl DbResiliencePolicy {
     }
 
     /// Enables retrying standalone `Pool::fetch_async` operations even without
-    /// `ReplaySafety::ExplicitlyReplaySafe` (default `false`).
+    /// `ReplaySafety::ExplicitlyReplaySafe` (default `false`). Enabling this asserts that
+    /// every fetch submitted through this pool is replay-safe, including `RETURNING` statements.
     #[must_use]
     pub const fn retry_fetches_by_default(mut self, enabled: bool) -> Self {
         self.retry_fetches_by_default = enabled;
@@ -291,7 +288,8 @@ impl DbResiliencePolicy {
 
     /// Enables retrying strictly pre-execution `Busy`/`Unavailable` failures on standalone
     /// `Pool::execute_async` calls even when not marked `ReplaySafety::ExplicitlyReplaySafe`
-    /// (default `false`). Transport/timeout/unknown-outcome errors are still refused.
+    /// (default `false`). Only acquisition `Busy`/`Unavailable` refusals qualify; errors
+    /// after session dispatch are never replayed without an explicit replay-safe assertion.
     #[must_use]
     pub const fn retry_pre_execution_writes(mut self, enabled: bool) -> Self {
         self.retry_pre_execution_writes = enabled;

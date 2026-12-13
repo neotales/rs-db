@@ -584,6 +584,8 @@ impl Database {
                 let db = if !skip_safety_assert {
                     crate::local::Database::open(path, *flags)?
                 } else {
+                    // SAFETY: the builder exposes this bypass only through an unsafe method,
+                    // so the caller guarantees the same safety conditions as `Database::open`.
                     unsafe { crate::local::Database::open_raw(path, *flags)? }
                 };
 
@@ -597,6 +599,7 @@ impl Database {
 
                 #[cfg(feature = "encryption")]
                 if let Some(cfg) = encryption_config {
+                    // SAFETY: `conn` is a live connection returned by `db.connect()`.
                     if unsafe {
                         libsql_sys::connection::set_encryption_cipher(conn.raw, cfg.cipher_id())
                     } == -1
@@ -605,6 +608,7 @@ impl Database {
                             "failed to set encryption cipher".to_string(),
                         ));
                     }
+                    // SAFETY: `conn` is live and the configured key remains borrowed for this call.
                     if unsafe {
                         libsql_sys::connection::set_encryption_key(conn.raw, &cfg.encryption_key)
                     } != crate::ffi::SQLITE_OK
@@ -636,6 +640,7 @@ impl Database {
                 }
                 #[cfg(feature = "encryption")]
                 if let Some(cfg) = encryption_config {
+                    // SAFETY: `conn` is a live connection returned by `db.connect()`.
                     if unsafe {
                         libsql_sys::connection::set_encryption_cipher(conn.raw, cfg.cipher_id())
                     } == -1
@@ -644,6 +649,7 @@ impl Database {
                             "failed to set encryption cipher".to_string(),
                         ));
                     }
+                    // SAFETY: `conn` is live and the configured key remains borrowed for this call.
                     if unsafe {
                         libsql_sys::connection::set_encryption_key(conn.raw, &cfg.encryption_key)
                     } != crate::ffi::SQLITE_OK

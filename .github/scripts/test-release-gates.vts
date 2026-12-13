@@ -1,6 +1,6 @@
 // Offline subprocess fixtures exercise the actual release entrypoints, never uploads.
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { execSync } from "vael:exec";
 import { PACKAGES } from "../../eng/lib/package-preflight.vts";
@@ -218,12 +218,23 @@ jobs:
     count++;
   }
 
-  // Copy the tracked workspace, then overlay only the version tooling under test.
+  // Archive tracked sources, but exercise the candidate manifests and lockfiles,
+  // not HEAD's versions. Otherwise any uncommitted manifest edit fails the final
+  // byte-for-byte round trip even when the version setter preserves it correctly.
+  const locks = ["Cargo.lock", "dbapi-d1/emulator/worker/Cargo.lock", "dbapi-d1/hosted-vetting/Cargo.lock",
+    "tokio-postgres/conformance/Cargo.lock", "eng/readme-doctests/Cargo.lock"];
   const archive = join(dir, "source.tar");
   check("archive fixture", ["git", "archive", "--format=tar", `--output=${archive}`, "HEAD"], 0);
   const copy = join(dir, "copy");
   mkdirSync(copy);
   check("extract fixture", ["tar", "-xf", archive, "-C", copy], 0);
+  for (const pkg of data.packages) {
+    const path = relative(root, pkg.manifest_path);
+    if (isAbsolute(path) || /^\.\.(?:[/\\]|$)/.test(path))
+      throw new Error("workspace manifest must be inside the candidate repository");
+    copyFileSync(pkg.manifest_path, join(copy, path));
+  }
+  for (const path of locks) copyFileSync(join(root, path), join(copy, path));
   copyFileSync(join(root, "eng/version-consistency.vts"), join(copy, "eng/version-consistency.vts"));
   for (const name of ["manifest-version", "verify-sparse-index", "publish-plan"])
     copyFileSync(join(root, `.github/scripts/${name}.vts`), join(copy, `.github/scripts/${name}.vts`));
@@ -447,8 +458,6 @@ if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
   assertVerifiedRows("stdout fallback", verifiedRows(noSummaryResult.text()), PACKAGES);
   count++;
   if (!existsSync(join(noSummaryState, "published"))) throw new Error("publish did not run without summary destination");
-  const locks = ["Cargo.lock", "dbapi-d1/emulator/worker/Cargo.lock", "dbapi-d1/hosted-vetting/Cargo.lock",
-    "tokio-postgres/conformance/Cargo.lock", "eng/readme-doctests/Cargo.lock"];
   const originals = locks.map(path => readFileSync(join(copy, path), "utf8"));
   const manifests = data.packages.map(pkg => pkg.manifest_path.slice(root.length + 1));
   const finalManifest = join(copy, "tokio-postgres/Cargo.toml");

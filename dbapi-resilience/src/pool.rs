@@ -1,8 +1,14 @@
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use neotales_dbapi::{
-    Capabilities, DbError, DbFuture, Dialect, DriverCode, ErrorKind, LimitSetting, Pool,
-    PoolDefaults, QueryOptions, Reader, ReplaySafety, RetrySetting, Session,
+    BufferedReader, Capabilities, DbError, DbFuture, Dialect, DriverCode, ErrorKind, LimitSetting,
+    Pool, PoolDefaults, QueryOptions, Reader, ReplaySafety, RetrySetting, Row, RowLimit, Session,
+    TimeoutSetting,
 };
 use neotales_resilience::{
     BreakerState, Permit, RetryOutcome, RetryPolicy, execute_idempotent_retry,
@@ -16,6 +22,9 @@ use crate::{
 
 /// Object-safe [`Pool`] decorator adding driver-aware retries, circuit breaking, bulkheads,
 /// rate limiting, and Tokio deadline wiring on top of any `neotales_dbapi::Pool`.
+///
+/// Owns checkout and session dispatch instead of calling wrapped pool statement overrides.
+/// Fetches are drained into a bounded detached reader before releasing the session.
 pub struct ResilientPool {
     inner: Arc<dyn Pool>,
     policy: Arc<DbResiliencePolicy>,
@@ -74,6 +83,69 @@ fn resolve_retry_setting(setting: RetrySetting, default: RetryPolicy) -> Option<
     }
 }
 
+// Resolve inherited settings without preempting observation handled by the acquired session.
+fn prepare_session_options(
+    options: &mut QueryOptions,
+    defaults: PoolDefaults,
+    execute: bool,
+) -> Result<RowLimit, DbError> {
+    let limit = options.resolved_limit(defaults);
+    let saved_limit = options.limit;
+    if !execute {
+        options.limit = LimitSetting::Inherit;
+    }
+    let validation = options.validate_execute();
+    options.limit = saved_limit;
+    validation?;
+    let timeout = options.resolved_timeout(defaults);
+    if let Some(value) = timeout {
+        u64::try_from(
+            value
+                .as_millis()
+                .saturating_add(u128::from(value.subsec_nanos() % 1_000_000 != 0)),
+        )
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    }
+    options.timeout = timeout.map_or(TimeoutSetting::Disabled, TimeoutSetting::Set);
+    if !execute {
+        options.limit = LimitSetting::Set(limit);
+    }
+    Ok(limit)
+}
+
+async fn collect_sets(reader: &mut dyn Reader, limit: RowLimit) -> Result<Vec<Vec<Row>>, DbError> {
+    let mut sets = Vec::new();
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    loop {
+        let mut set = Vec::new();
+        while let Some(row) = reader.next_row_async().await? {
+            if rows == limit.rows() || row.len() > limit.max_columns() {
+                return Err(DbError::new(ErrorKind::Overflow));
+            }
+            bytes = bytes
+                .checked_add(row.encoded_bytes()?)
+                .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+            if bytes > limit.bytes() {
+                return Err(DbError::new(ErrorKind::Overflow));
+            }
+            rows = rows
+                .checked_add(1)
+                .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
+            set.push(row);
+        }
+        sets.push(set);
+        if !reader.has_next_set_async().await? {
+            break;
+        }
+        if sets.len() == limit.max_sets() {
+            return Err(DbError::new(ErrorKind::Overflow));
+        }
+    }
+    reader.finish_async().await?;
+    Ok(sets)
+}
+
 impl Pool for ResilientPool {
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
@@ -111,7 +183,7 @@ impl Pool for ResilientPool {
                 retry_policy,
                 RetryContext::Acquire,
                 true,
-                || {
+                |_| {
                     let inner = Arc::clone(&inner);
                     async move { inner.acquire_async().await }
                 },
@@ -138,6 +210,7 @@ impl Pool for ResilientPool {
             // Strip inner dbapi retry flags so the inner pool runs a single attempt per outer loop iteration.
             options.retry = RetrySetting::Off;
             options.retry_runtime = None;
+            prepare_session_options(&mut options, inner.defaults(), true)?;
             let mut options = Some(options);
 
             run_with_resilience(
@@ -146,13 +219,25 @@ impl Pool for ResilientPool {
                 effective_retry.unwrap_or(policy.retry),
                 context,
                 allow_retries,
-                || {
+                |state| {
                     let opts = if allow_retries {
                         options.as_ref().expect("replayable options").clone()
                     } else {
                         options.take().expect("single attempt")
                     };
-                    async move { inner.execute_async(sql, opts).await }
+                    async move {
+                        let mut session = inner.acquire_async().await?;
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .start(Phase::Execute);
+                        let result = session.execute_async(sql, opts).await;
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .finish(result.as_ref().err().copied());
+                        result
+                    }
                 },
             )
             .await
@@ -168,9 +253,6 @@ impl Pool for ResilientPool {
         let policy = &self.policy;
         let driver = self.driver_name();
         Box::pin(async move {
-            if options.limit == LimitSetting::Inherit {
-                options.limit = LimitSetting::Set(inner.defaults().limit);
-            }
             let effective_retry = resolve_retry_setting(options.retry, policy.retry);
             let is_replay_safe = options.replay_safety == ReplaySafety::ExplicitlyReplaySafe
                 || policy.retry_fetches_by_default;
@@ -179,9 +261,11 @@ impl Pool for ResilientPool {
             } else {
                 RetryContext::NonIdempotentWrite
             };
-            let allow_retries = effective_retry.is_some() && is_replay_safe;
+            let allow_retries =
+                effective_retry.is_some() && (is_replay_safe || policy.retry_pre_execution_writes);
             options.retry = RetrySetting::Off;
             options.retry_runtime = None;
+            let limit = prepare_session_options(&mut options, inner.defaults(), false)?;
             let mut options = Some(options);
 
             run_with_resilience(
@@ -190,13 +274,31 @@ impl Pool for ResilientPool {
                 effective_retry.unwrap_or(policy.retry),
                 context,
                 allow_retries,
-                || {
+                |state| {
                     let opts = if allow_retries {
                         options.as_ref().expect("replayable options").clone()
                     } else {
                         options.take().expect("single attempt")
                     };
-                    async move { inner.fetch_async(sql, opts).await }
+                    async move {
+                        let mut session = inner.acquire_async().await?;
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .start(Phase::Fetch);
+                        let result = async {
+                            let mut reader = session.fetch_async(sql, opts).await?;
+                            collect_sets(reader.as_mut(), limit).await
+                        }
+                        .await;
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .finish(result.as_ref().err().copied());
+                        result.map(|sets| {
+                            Box::new(BufferedReader::from_sets(sets)) as Box<dyn Reader>
+                        })
+                    }
                 },
             )
             .await
@@ -222,6 +324,81 @@ pub(crate) fn rejection_error(
 pub(crate) struct Admission {
     pub(crate) breaker_guard: Option<BreakerGuard>,
     pub(crate) _bulkhead_permit: Option<Permit>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Phase {
+    #[default]
+    PreDispatch,
+    Execute,
+    Fetch,
+    Commit,
+}
+
+#[derive(Default)]
+pub(crate) struct AttemptState {
+    phase: Phase,
+    last_unknown: Option<DbError>,
+    dispatched: bool,
+}
+
+impl AttemptState {
+    pub(crate) fn start(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.dispatched = true;
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<DbError>) {
+        self.phase = Phase::PreDispatch;
+        if let Some(error) = error.filter(|error| error.is_outcome_unknown()) {
+            self.last_unknown = Some(error);
+        }
+    }
+
+    pub(crate) fn interrupted(&self, fallback: ErrorKind) -> DbError {
+        if let Some(error) = self.last_unknown {
+            return error;
+        }
+        match self.phase {
+            Phase::Execute | Phase::Fetch => DbError::new(ErrorKind::WriteOutcomeUnknown),
+            Phase::Commit => DbError::new(ErrorKind::CommitOutcomeUnknown),
+            Phase::PreDispatch => DbError::new(fallback),
+        }
+    }
+}
+
+pub(crate) fn retry_permitted(error: DbError, context: RetryContext, dispatched: bool) -> bool {
+    known_error(error)
+        && !error.is_outcome_unknown()
+        && (!matches!(context, RetryContext::NonIdempotentWrite)
+            || (!dispatched && matches!(error.kind(), ErrorKind::Busy | ErrorKind::Unavailable)))
+}
+
+pub(crate) fn known_error(error: DbError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidArgument
+            | ErrorKind::Constraint
+            | ErrorKind::Busy
+            | ErrorKind::Unavailable
+            | ErrorKind::Connection
+            | ErrorKind::Timeout
+            | ErrorKind::WriteOutcomeUnknown
+            | ErrorKind::CommitOutcomeUnknown
+            | ErrorKind::Cancelled
+            | ErrorKind::Unsupported
+            | ErrorKind::Authentication
+            | ErrorKind::Server
+            | ErrorKind::Reentrant
+            | ErrorKind::Decode
+            | ErrorKind::Missing
+            | ErrorKind::NoRows
+            | ErrorKind::TooManyRows
+            | ErrorKind::Ambiguous
+            | ErrorKind::Null
+            | ErrorKind::Overflow
+            | ErrorKind::WrongType
+    )
 }
 
 pub(crate) fn admit_call(
@@ -274,10 +451,10 @@ pub(crate) async fn run_with_resilience<T, Op, Fut>(
     retry_policy: RetryPolicy,
     context: RetryContext,
     allow_retries: bool,
-    operation: Op,
+    mut operation: Op,
 ) -> Result<T, DbError>
 where
-    Op: FnMut() -> Fut,
+    Op: FnMut(Arc<Mutex<AttemptState>>) -> Fut,
     Fut: Future<Output = Result<T, DbError>>,
 {
     let admission = admit_call(policy, driver)?;
@@ -292,15 +469,46 @@ where
     let random = Arc::clone(&policy.runtime.random);
     let cancellation = &policy.runtime.cancellation;
     let timer = policy.runtime.timer(policy.total_timeout);
+    let state = Arc::new(Mutex::new(AttemptState::default()));
+    let attempt_state = Arc::clone(&state);
 
     let outcome = execute_idempotent_retry(
         effective_policy,
         cancellation,
         timer,
-        operation,
+        || {
+            let state = Arc::clone(&attempt_state);
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dispatched = false;
+            let future = operation(Arc::clone(&state));
+            async move {
+                let result = future.await;
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .finish(result.as_ref().err().copied());
+                result
+            }
+        },
         |error| {
-            let disposition = policy.classifier.classify(*error, context);
-            let will_retry = allow_retries && disposition.is_retryable();
+            let dispatched = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dispatched;
+            let classifier_context =
+                if matches!(context, RetryContext::NonIdempotentWrite) && !dispatched {
+                    RetryContext::Acquire
+                } else {
+                    context
+                };
+            let will_retry = allow_retries
+                && retry_permitted(*error, context, dispatched)
+                && policy
+                    .classifier
+                    .classify(*error, classifier_context)
+                    .is_retryable();
             policy.emit(ResilienceEvent::AttemptFailed {
                 context,
                 kind: error.kind(),
@@ -315,7 +523,10 @@ where
     )
     .await;
 
-    settle_admission(policy, admission, context, outcome)
+    let interrupt = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    settle_admission(policy, admission, context, outcome, &interrupt)
 }
 
 pub(crate) fn settle_admission<T>(
@@ -323,6 +534,7 @@ pub(crate) fn settle_admission<T>(
     admission: Admission,
     context: RetryContext,
     outcome: RetryOutcome<T, DbError>,
+    state: &AttemptState,
 ) -> Result<T, DbError> {
     match outcome {
         RetryOutcome::Success { value, .. } => {
@@ -332,11 +544,15 @@ pub(crate) fn settle_admission<T>(
             Ok(value)
         }
         RetryOutcome::Failure { error, .. } => {
-            let disposition = policy.classifier.classify(error, context);
+            let trips = if error.is_outcome_unknown() {
+                true
+            } else if known_error(error) {
+                policy.classifier.classify(error, context).trips_breaker()
+            } else {
+                false
+            };
             if let (Some(breaker), Some(guard)) = (&policy.breaker, admission.breaker_guard) {
-                policy.emit_breaker_transition(
-                    breaker.record_failure(guard, disposition.trips_breaker()),
-                );
+                policy.emit_breaker_transition(breaker.record_failure(guard, trips));
             }
             Err(error)
         }
@@ -344,19 +560,19 @@ pub(crate) fn settle_admission<T>(
             if let (Some(breaker), Some(guard)) = (&policy.breaker, admission.breaker_guard) {
                 breaker.record_cancelled(guard);
             }
-            Err(DbError::new(ErrorKind::Cancelled))
+            Err(state.interrupted(ErrorKind::Cancelled))
         }
         RetryOutcome::TimedOut { .. } => {
             if let (Some(breaker), Some(guard)) = (&policy.breaker, admission.breaker_guard) {
                 policy.emit_breaker_transition(breaker.record_failure(guard, true));
             }
-            Err(DbError::new(ErrorKind::Timeout))
+            Err(state.interrupted(ErrorKind::Timeout))
         }
         _ => {
             // Unknown outcomes cannot establish success or exclude effects (even for fetch).
             // Dropping admission releases both the bulkhead and any probe neutrally.
             drop(admission);
-            Err(DbError::new(ErrorKind::WriteOutcomeUnknown))
+            Err(state.interrupted(ErrorKind::WriteOutcomeUnknown))
         }
     }
 }

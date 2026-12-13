@@ -232,6 +232,25 @@ pub enum HistoryReason {
 }
 
 /// Failure from ClickHouse module-history management. Driver text and SQL are never retained.
+///
+/// Record variants are extensible; construct combined failures with
+/// [`Self::operation_and_release`] or [`Self::failed_stage`].
+///
+/// ```compile_fail
+/// use neotales_migration_clickhouse::Error;
+/// let error = Error::OperationAndRelease {
+///     operation: Box::new(Error::Configuration),
+///     release: Box::new(Error::LockTimeout),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use neotales_dbapi::DbError;
+/// use neotales_migration_clickhouse::{DirtyState, Error};
+/// fn combined(dirty: DirtyState, script: DbError, stage: Error) -> Error {
+///     Error::FailedStage { dirty, script, stage: Box::new(stage) }
+/// }
+/// ```
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -259,6 +278,7 @@ pub enum Error {
     /// A script failed and the stage write also failed. Both sanitized outcomes are retained;
     /// the lock is kept if either outcome is uncertain.
     #[error("migration script failed; stage recording also failed ({stage}): {dirty}")]
+    #[non_exhaustive]
     FailedStage {
         /// Dirty marker state derived from the last confirmed write.
         dirty: DirtyState,
@@ -295,6 +315,7 @@ pub enum Error {
     Release(#[source] DbError),
     /// Both the operation and the subsequent lock release failed.
     #[error("operation failed ({operation}); lock release also failed ({release})")]
+    #[non_exhaustive]
     OperationAndRelease {
         /// The original operation failure.
         #[source]
@@ -305,6 +326,27 @@ pub enum Error {
     /// A ledger or migration operation failed; its outcome may be unknown.
     #[error("database operation failed: {0}")]
     Database(#[source] DbError),
+}
+
+impl Error {
+    /// Retains both sanitized failures after a script and stage write fail.
+    #[must_use]
+    pub fn failed_stage(dirty: DirtyState, script: DbError, stage: Self) -> Self {
+        Self::FailedStage {
+            dirty,
+            script,
+            stage: Box::new(stage),
+        }
+    }
+
+    /// Retains an operation failure and the subsequent lock-release failure.
+    #[must_use]
+    pub fn operation_and_release(operation: Self, release: Self) -> Self {
+        Self::OperationAndRelease {
+            operation: Box::new(operation),
+            release: Box::new(release),
+        }
+    }
 }
 
 pub(crate) struct LedgerState {

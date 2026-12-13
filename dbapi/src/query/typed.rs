@@ -514,6 +514,8 @@ impl<T: IntoSqlParam + crate::StaticDbType> IntoSqlParam for Option<T> {
 }
 
 /// One segment produced by the `sql!` procedural macro.
+///
+/// This is a deliberately closed grammar emitted by the `sql!` macro.
 #[derive(Clone)]
 pub enum SqlSegment {
     /// Static literal SQL text (never interpolated from user values).

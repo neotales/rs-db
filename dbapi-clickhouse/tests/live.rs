@@ -241,6 +241,7 @@ async fn raw_scalar(client: &Client, sql: &str) -> i64 {
                 }
             }
             klickhouse::QueryEvent::EndOfStream => break,
+            _ => panic!("unsupported query event"),
         }
     }
     found.expect("raw scalar row missing")
@@ -455,13 +456,13 @@ async fn observed_no_count_writes(
 
     let events = Arc::new(Mutex::new(Vec::<DbEvent>::new()));
     let sink = Arc::clone(&events);
-    let observed = provider.clone().with_telemetry(ClickHouseTelemetry {
-        telemetry_enabled: true,
-        observer: Some(Arc::new(move |event| {
-            sink.lock().unwrap().push(event.clone());
-        })),
-        ..ClickHouseTelemetry::default()
-    });
+    let observed = provider.clone().with_telemetry(
+        ClickHouseTelemetry::new()
+            .with_telemetry_enabled(true)
+            .with_observer(Some(Arc::new(move |event| {
+                sink.lock().unwrap().push(event.clone());
+            }))),
+    );
     let mut session = observed.acquire_clickhouse().await.unwrap();
     session
         .execute_no_count(
@@ -573,13 +574,13 @@ async fn observed_no_count_writes(
     let sink = Arc::clone(&events);
     let gated_provider = connect(port, password, Duration::from_secs(10))
         .await
-        .with_telemetry(ClickHouseTelemetry {
-            telemetry_enabled: true,
-            observer: Some(Arc::new(move |event| {
-                sink.lock().unwrap().push(event.clone());
-            })),
-            ..ClickHouseTelemetry::default()
-        });
+        .with_telemetry(
+            ClickHouseTelemetry::new()
+                .with_telemetry_enabled(true)
+                .with_observer(Some(Arc::new(move |event| {
+                    sink.lock().unwrap().push(event.clone());
+                }))),
+        );
     let mut session = gated_provider.acquire_clickhouse().await.unwrap();
     let count = events.lock().unwrap().len();
     let write = tokio::spawn(async move {

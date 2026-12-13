@@ -1078,27 +1078,28 @@ async fn observed_writes_and_cancellation(
     use std::sync::{Arc, Mutex};
     let events = Arc::new(Mutex::new(Vec::<DbEvent>::new()));
     let sink = Arc::clone(&events);
-    let observed = provider.clone().with_telemetry(ClickHouseTelemetry {
-        telemetry_enabled: true,
-        sql_capture_enabled: true,
-        sql_hook: Some(Arc::new(|sql| {
-            Some(
-                if sql.contains("nt_observe_ledger_lock") {
-                    "lock"
-                } else if sql.contains("nt_observe_ledger") {
-                    "ledger"
-                } else if sql.contains("nt_observe_app") {
-                    "script"
-                } else {
-                    "other"
-                }
-                .to_owned(),
-            )
-        })),
-        observer: Some(Arc::new(move |event| {
-            sink.lock().unwrap().push(event.clone());
-        })),
-    });
+    let observed = provider.clone().with_telemetry(
+        ClickHouseTelemetry::new()
+            .with_telemetry_enabled(true)
+            .with_sql_capture_enabled(true)
+            .with_sql_hook(Some(Arc::new(|sql| {
+                Some(
+                    if sql.contains("nt_observe_ledger_lock") {
+                        "lock"
+                    } else if sql.contains("nt_observe_ledger") {
+                        "ledger"
+                    } else if sql.contains("nt_observe_app") {
+                        "script"
+                    } else {
+                        "other"
+                    }
+                    .to_owned(),
+                )
+            })))
+            .with_observer(Some(Arc::new(move |event| {
+                sink.lock().unwrap().push(event.clone());
+            }))),
+    );
     let definitions = Migrations::new(vec![migration(
         1,
         "observed",
@@ -1171,15 +1172,13 @@ async fn observed_writes_and_cancellation(
         gated_response_proxy(target, b"CREATE TABLE nt_observe_cancel ").await;
     let sink = Arc::clone(&events);
     let events_before_cancellation = events.lock().unwrap().len();
-    let cancel_provider = connect(port, password)
-        .await
-        .with_telemetry(ClickHouseTelemetry {
-            telemetry_enabled: true,
-            observer: Some(Arc::new(move |event| {
+    let cancel_provider = connect(port, password).await.with_telemetry(
+        ClickHouseTelemetry::new()
+            .with_telemetry_enabled(true)
+            .with_observer(Some(Arc::new(move |event| {
                 sink.lock().unwrap().push(event.clone());
-            })),
-            ..ClickHouseTelemetry::default()
-        });
+            }))),
+    );
     let task = phase::spawn(async move {
         let mut session = phase::acquire(&cancel_provider).await.unwrap();
         session

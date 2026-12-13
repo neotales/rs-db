@@ -222,7 +222,7 @@ where
                     connection_clean: false,
                 };
             }
-            None => {
+            Some(Ok(_)) | None => {
                 return Collected {
                     rows: Err(unknown()),
                     connection_clean: false,

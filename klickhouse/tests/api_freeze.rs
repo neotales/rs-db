@@ -1,5 +1,5 @@
 //! External construction of extensible connection options.
-use klickhouse::ClientOptions;
+use klickhouse::{ClientOptions, NativeParameter, QueryEvent};
 
 #[test]
 fn client_options_have_complete_fluent_construction() {
@@ -12,4 +12,16 @@ fn client_options_have_complete_fluent_construction() {
     let ClientOptions { tcp_nodelay, .. } = &options;
     assert!(!tcp_nodelay);
     assert_eq!(options.username, "reader");
+}
+
+#[test]
+fn protocol_events_and_parameters_have_open_matching_contracts() {
+    let event = QueryEvent::EndOfStream;
+    assert!(matches!(event, QueryEvent::EndOfStream));
+    let parameter = NativeParameter::Text("bound");
+    let text = match parameter {
+        NativeParameter::Text(value) => Some(value),
+        _ => None,
+    };
+    assert_eq!(text, Some("bound"));
 }

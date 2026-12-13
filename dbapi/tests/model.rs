@@ -1022,11 +1022,10 @@ fn cumulative_relation_budgets_and_overlapping_pivot_chunks() {
         ])
         .unwrap()
     };
-    let budget = RelationBudget {
-        max_edges: 2,
-        max_related: 1,
-        max_output_items: 2,
-    };
+    let budget = RelationBudget::new()
+        .with_max_edges(2)
+        .with_max_related(1)
+        .with_max_output_items(2);
     // A shared large record is copied only for unique output edges.
     let large = Row::new(vec![
         ("id".into(), Value::I64(42)),
@@ -1048,10 +1047,7 @@ fn cumulative_relation_budgets_and_overlapping_pivot_chunks() {
             &mut exec,
             &parents,
             BelongsToMany::<Record, Record>::new("edges", "parent", "related"),
-            RelationBudget {
-                max_output_items: output_limit,
-                ..budget
-            },
+            budget.with_max_output_items(output_limit),
         ));
         if output_limit == 1 {
             assert!(matches!(result, Err(ModelError::Db(e)) if e.kind() == ErrorKind::TooManyRows));
@@ -1064,14 +1060,8 @@ fn cumulative_relation_budgets_and_overlapping_pivot_chunks() {
         assert_eq!(exec.params, [500, 1, 1]);
     }
     for budget in [
-        RelationBudget {
-            max_edges: 1,
-            ..RelationBudget::default()
-        },
-        RelationBudget {
-            max_related: 0,
-            ..RelationBudget::default()
-        },
+        RelationBudget::new().with_max_edges(1),
+        RelationBudget::new().with_max_related(0),
     ] {
         let mut exec = Counting {
             batches: [vec![edge(0), edge(1)]].into(),
@@ -1101,18 +1091,9 @@ fn simple_relation_budgets_are_cumulative_across_chunks() {
         })
         .collect::<Vec<_>>();
     for budget in [
-        RelationBudget {
-            max_edges: 1,
-            ..RelationBudget::default()
-        },
-        RelationBudget {
-            max_related: 1,
-            ..RelationBudget::default()
-        },
-        RelationBudget {
-            max_output_items: 1,
-            ..RelationBudget::default()
-        },
+        RelationBudget::new().with_max_edges(1),
+        RelationBudget::new().with_max_related(1),
+        RelationBudget::new().with_max_output_items(1),
     ] {
         for loader in 0..3 {
             let mut exec = Counting {

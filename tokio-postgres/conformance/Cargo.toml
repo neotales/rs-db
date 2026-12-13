@@ -65,7 +65,6 @@ with-uuid-0_8 = ["tokio-postgres/with-uuid-0_8"]
 with-uuid-1 = ["tokio-postgres/with-uuid-1"]
 with-cidr-0_2 = ["tokio-postgres/with-cidr-0_2"]
 with-cidr-0_3 = ["tokio-postgres/with-cidr-0_3"]
-with-eui48-0_4 = ["tokio-postgres/with-eui48-0_4"]
 js = ["tokio-postgres/js"]
 
 [[test]]

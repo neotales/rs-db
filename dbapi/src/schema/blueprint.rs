@@ -200,7 +200,15 @@ pub enum IndexDirection {
 }
 
 /// Single column entry inside an [`IndexDefinition`].
+///
+/// External struct literals are intentionally closed; use [`IndexColumn::new`].
+///
+/// ```compile_fail
+/// use neotales_dbapi::schema::IndexColumn;
+/// let _ = IndexColumn { name: "id".into(), direction: None, prefix_len: None };
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct IndexColumn {
     /// Column name.
     pub name: String,
@@ -230,6 +238,13 @@ impl IndexColumn {
             direction: Some(direction),
             prefix_len: None,
         }
+    }
+
+    /// Sets the explicit sort direction.
+    #[must_use]
+    pub const fn direction(mut self, direction: IndexDirection) -> Self {
+        self.direction = Some(direction);
+        self
     }
 
     /// Index only the first `length` characters or bytes (MySQL/MariaDB).

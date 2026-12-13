@@ -1,7 +1,7 @@
 //! Driver-aware retry policies, error classification, circuit breaking, and transaction replay for
 //! `neotales-dbapi`.
 
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "tokio", doc = include_str!("../README.md"))]
 
 mod breaker;
 mod classifier;

@@ -12,7 +12,13 @@ use std::{
 ///
 /// Defaults to 10,000 in each dimension. These are item, not byte/heap bounds;
 /// The executor's effective per-query fetch defaults also apply. Zero permits only empty results.
+///
+/// ```compile_fail
+/// use neotales_dbapi::model::RelationBudget;
+/// let _ = RelationBudget { max_edges: 1, max_related: 1, max_output_items: 1 };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct RelationBudget {
     /// Maximum child associations or unique pivot edges retained.
     pub max_edges: usize,
@@ -20,6 +26,32 @@ pub struct RelationBudget {
     pub max_related: usize,
     /// Maximum records in the returned map/groups, including cloned shared children.
     pub max_output_items: usize,
+}
+impl RelationBudget {
+    /// Creates a budget with all default limits.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum number of retained edges.
+    #[must_use]
+    pub const fn with_max_edges(mut self, limit: usize) -> Self {
+        self.max_edges = limit;
+        self
+    }
+    /// Sets the maximum number of retained related records.
+    #[must_use]
+    pub const fn with_max_related(mut self, limit: usize) -> Self {
+        self.max_related = limit;
+        self
+    }
+    /// Sets the maximum number of output items.
+    #[must_use]
+    pub const fn with_max_output_items(mut self, limit: usize) -> Self {
+        self.max_output_items = limit;
+        self
+    }
 }
 impl Default for RelationBudget {
     fn default() -> Self {

@@ -521,7 +521,15 @@ pub enum NullsOrder {
 }
 
 /// One `ORDER BY` item.
+///
+/// Construct with [`OrderBy::asc`] or [`OrderBy::desc`].
+///
+/// ```compile_fail
+/// use neotales_dbapi::query::{col, OrderBy, OrderDir};
+/// let _ = OrderBy { expr: col("id"), dir: OrderDir::Asc, nulls: None };
+/// ```
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct OrderBy {
     /// Expression to order by.
     pub expr: Expr,
@@ -602,7 +610,15 @@ pub enum JoinKind {
 }
 
 /// One join clause attached to a [`Select`].
+///
+/// Use [`JoinClause::new`] and the fluent setters to construct a clause.
+///
+/// ```compile_fail
+/// use neotales_dbapi::query::{JoinClause, JoinKind, TableRef};
+/// let _ = JoinClause { kind: JoinKind::Inner, table: TableRef::new("items").unwrap(), on: None };
+/// ```
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct JoinClause {
     /// Join kind.
     pub kind: JoinKind,
@@ -612,8 +628,35 @@ pub struct JoinClause {
     pub on: Option<Expr>,
 }
 
+impl JoinClause {
+    /// Creates a join clause without an `ON` predicate.
+    #[must_use]
+    pub fn new(kind: JoinKind, table: impl Into<TableRef>) -> Self {
+        Self {
+            kind,
+            table: table.into(),
+            on: None,
+        }
+    }
+
+    /// Sets the join predicate.
+    #[must_use]
+    pub fn with_on(mut self, on: impl IntoExpr) -> Self {
+        self.on = Some(on.into_expr());
+        self
+    }
+}
+
 /// Common Table Expression (`WITH ...`).
+///
+/// Use [`Cte::new`] and its setters instead of a struct literal.
+///
+/// ```compile_fail
+/// use neotales_dbapi::query::{Cte, Ident, Select};
+/// let _ = Cte { name: Ident::new("items").unwrap(), recursive: false, query: Box::new(Select::new()) };
+/// ```
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Cte {
     /// CTE name.
     pub name: Ident,
@@ -621,6 +664,25 @@ pub struct Cte {
     pub recursive: bool,
     /// Inner query defining the CTE.
     pub query: Box<Select>,
+}
+
+impl Cte {
+    /// Creates a CTE from a name and its defining query.
+    #[must_use]
+    pub fn new(name: impl Into<Ident>, query: Select) -> Self {
+        Self {
+            name: name.into(),
+            recursive: false,
+            query: Box::new(query),
+        }
+    }
+
+    /// Marks this CTE as recursive.
+    #[must_use]
+    pub const fn recursive(mut self, recursive: bool) -> Self {
+        self.recursive = recursive;
+        self
+    }
 }
 
 /// Row locking clause for `SELECT`.

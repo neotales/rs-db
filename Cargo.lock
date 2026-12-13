@@ -896,15 +896,6 @@ dependencies = [
 
 [[package]]
 name = "eui48"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c4cf866e4d3e5e773691f5f61615a224a7b0b72b7daf994fc56d1b82dab0b6b"
-dependencies = [
- "rustc-serialize",
-]
-
-[[package]]
-name = "eui48"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "887418ac5e8d57c2e66e04bdc2fe15f9a5407be20b54a82c86bd0e368b709701"
@@ -2684,8 +2675,7 @@ dependencies = [
  "chrono",
  "cidr 0.2.3",
  "cidr 0.3.2",
- "eui48 0.4.6",
- "eui48 1.1.0",
+ "eui48",
  "fallible-iterator 0.2.0",
  "geo-types 0.6.2",
  "geo-types 0.7.21",
@@ -3047,12 +3037,6 @@ name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
-
-[[package]]
-name = "rustc-serialize"
-version = "0.3.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe834bc780604f4674073badbad26d7219cadfb4a2275802db12cbae17498401"
 
 [[package]]
 name = "rustc_version"

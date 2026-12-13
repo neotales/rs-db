@@ -14,7 +14,13 @@ use neotales_dbapi::{
 /// with an appropriate redaction hook and a trusted observer. Bound parameter values,
 /// rows, driver messages, and connection details are not passed separately. Captured
 /// SQL literals or arbitrary hook output may nevertheless contain secrets.
+///
+/// ```compile_fail
+/// use neotales_dbapi_clickhouse::ClickHouseTelemetry;
+/// let _ = ClickHouseTelemetry { telemetry_enabled: true, ..Default::default() };
+/// ```
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct ClickHouseTelemetry {
     /// Default for queries whose telemetry setting is inherited.
     pub telemetry_enabled: bool,
@@ -24,6 +30,42 @@ pub struct ClickHouseTelemetry {
     pub sql_hook: Option<SqlCaptureHook>,
     /// Receiver for sanitized events, suitable for tracing or metrics.
     pub observer: Option<DbObserver>,
+}
+
+impl ClickHouseTelemetry {
+    /// Creates telemetry policy with both features disabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets inherited telemetry behavior.
+    #[must_use]
+    pub fn with_telemetry_enabled(mut self, enabled: bool) -> Self {
+        self.telemetry_enabled = enabled;
+        self
+    }
+
+    /// Sets inherited SQL capture behavior.
+    #[must_use]
+    pub fn with_sql_capture_enabled(mut self, enabled: bool) -> Self {
+        self.sql_capture_enabled = enabled;
+        self
+    }
+
+    /// Sets the pool-level SQL capture hook.
+    #[must_use]
+    pub fn with_sql_hook(mut self, hook: Option<SqlCaptureHook>) -> Self {
+        self.sql_hook = hook;
+        self
+    }
+
+    /// Sets the sanitized event observer.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Option<DbObserver>) -> Self {
+        self.observer = observer;
+        self
+    }
 }
 
 impl std::fmt::Debug for ClickHouseTelemetry {

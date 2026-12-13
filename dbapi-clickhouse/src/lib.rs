@@ -296,7 +296,7 @@ impl ClickHouseSession {
                 match events.next().await {
                     Some(Ok(QueryEvent::Data(_))) => {}
                     Some(Ok(QueryEvent::EndOfStream)) => return (Ok(()), true),
-                    Some(Err(_)) | None => return (Err(unknown()), false),
+                    Some(Ok(_) | Err(_)) | None => return (Err(unknown()), false),
                 }
             }
         };
