@@ -178,6 +178,11 @@ impl<P: Pool + ?Sized> ResilientPoolExt for P {
                     }
                     Err(E::from(DbError::new(ErrorKind::Timeout)))
                 }
+                _ => {
+                    // Future outcomes cannot establish transaction success or exclude effects.
+                    drop(admission);
+                    Err(E::from(DbError::new(ErrorKind::WriteOutcomeUnknown)))
+                }
             }
         })
     }

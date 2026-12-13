@@ -285,7 +285,7 @@ where
     let effective_policy = if allow_retries {
         retry_policy
     } else {
-        RetryPolicy::new(1, neotales_retry::Delay::Fixed(Duration::ZERO)).unwrap_or(retry_policy)
+        RetryPolicy::new(1, neotales_retry::Delay::fixed(Duration::ZERO)).unwrap_or(retry_policy)
     };
 
     let sleep = Arc::clone(&policy.runtime.sleep);
@@ -351,6 +351,12 @@ pub(crate) fn settle_admission<T>(
                 policy.emit_breaker_transition(breaker.record_failure(guard, true));
             }
             Err(DbError::new(ErrorKind::Timeout))
+        }
+        _ => {
+            // Unknown outcomes cannot establish success or exclude effects (even for fetch).
+            // Dropping admission releases both the bulkhead and any probe neutrally.
+            drop(admission);
+            Err(DbError::new(ErrorKind::WriteOutcomeUnknown))
         }
     }
 }

@@ -17,6 +17,21 @@ use neotales_dbapi::{
     TxOptions, Value,
 };
 
+#[test]
+fn invalid_retry_policy_covers_attempts_and_delay_bounds() {
+    for (attempts, delay) in [
+        (0, Delay::fixed(Duration::ZERO)),
+        (
+            1,
+            Delay::decorrelated_jitter(Duration::from_secs(2), Duration::from_secs(1)),
+        ),
+    ] {
+        let error = RetryPolicy::new(attempts, delay, false).unwrap_err();
+        assert!(error.to_string().contains("at least one attempt"));
+        assert!(error.to_string().contains("maximum >= base"));
+    }
+}
+
 #[derive(Default)]
 struct Gate {
     ready: AtomicBool,

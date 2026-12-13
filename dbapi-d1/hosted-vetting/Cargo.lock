@@ -333,18 +333,18 @@ dependencies = [
 
 [[package]]
 name = "neotales-resilience"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10970181ef1cf83620cbe851ecdae8a35046a0b45ab3bac6aa75723bc4667425"
+checksum = "330d5b6145160e43485e2316b7bdcd3aa6f89c4427531f8bcea95c79f5c90f93"
 dependencies = [
  "neotales-retry",
 ]
 
 [[package]]
 name = "neotales-retry"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c549f75d1c9fe0494f69cc228db787cd255383cd30a71eecfbf989531c9db"
+checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "num-traits"

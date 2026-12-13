@@ -118,10 +118,7 @@ impl DbResiliencePolicy {
     pub fn standard() -> Self {
         let retry = preset_retry(
             3,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(100),
-                max: Duration::from_secs(2),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(100), Duration::from_secs(2)),
         );
         let mut policy = Self::new(retry)
             .total_timeout(Duration::from_secs(15))
@@ -139,10 +136,7 @@ impl DbResiliencePolicy {
     pub fn azure_sql() -> Self {
         let retry = preset_retry(
             4,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(250),
-                max: Duration::from_secs(5),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(250), Duration::from_secs(5)),
         );
         let mut policy = Self::new(retry)
             .rules(DriverRuleSet::azure_sql())
@@ -163,17 +157,11 @@ impl DbResiliencePolicy {
     pub fn azure_sql_serverless() -> Self {
         let statement_retry = preset_retry(
             4,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(250),
-                max: Duration::from_secs(5),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(250), Duration::from_secs(5)),
         );
         let acquire_retry = preset_retry(
             6,
-            Delay::JitteredExponential {
-                base: Duration::from_secs(1),
-                max: Duration::from_secs(10),
-            },
+            Delay::decorrelated_jitter(Duration::from_secs(1), Duration::from_secs(10)),
         );
         let mut policy = Self::new(statement_retry)
             .acquire_retry(acquire_retry)
@@ -193,10 +181,7 @@ impl DbResiliencePolicy {
     pub fn sqlite_busy() -> Self {
         let retry = preset_retry(
             6,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(20),
-                max: Duration::from_millis(250),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(20), Duration::from_millis(250)),
         );
         Self::new(retry)
             .rules(DriverRuleSet::sqlite())

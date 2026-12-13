@@ -769,7 +769,8 @@ impl RetryPolicy {
     /// candidates by default, but retries still require [`ReplaySafety::ExplicitlyReplaySafe`].
     ///
     /// # Errors
-    /// Returns [`InvalidRetryPolicy`] when `max_attempts` is zero.
+    /// Returns [`InvalidRetryPolicy`] when `max_attempts` is zero or a delay's maximum is
+    /// below its base (the underlying `RetryPolicyError` validation).
     pub fn new(
         max_attempts: u32,
         delay: Delay,
@@ -784,12 +785,12 @@ impl RetryPolicy {
     }
 }
 
-/// Retry configuration was invalid.
+/// Retry configuration has zero attempts or a delay maximum below its base.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidRetryPolicy;
 impl fmt::Display for InvalidRetryPolicy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("retry policy requires at least one attempt")
+        formatter.write_str("retry policy requires at least one attempt and delay maximum >= base")
     }
 }
 impl Error for InvalidRetryPolicy {}
@@ -5142,6 +5143,8 @@ fn retry_result<T>(outcome: RetryOutcome<T, DbError>) -> Result<T, DbError> {
         RetryOutcome::Failure { error, .. } => Err(error),
         RetryOutcome::Cancelled { .. } => Err(DbError::new(ErrorKind::Cancelled)),
         RetryOutcome::TimedOut { .. } => Err(DbError::new(ErrorKind::Timeout)),
+        // A future outcome is not proof that dispatch was effect-free, including RETURNING.
+        _ => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
     }
 }
 

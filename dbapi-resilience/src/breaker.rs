@@ -189,6 +189,10 @@ impl DbCircuitBreaker {
 
     /// Records a failed call; increments the consecutive failure count only when `trips_breaker`
     /// is `true`.
+    ///
+    /// # Panics
+    /// Panics if the monotonic generation is exhausted after `u64::MAX` openings, rather than
+    /// wrapping and allowing stale guards to settle a newer generation.
     #[must_use]
     pub fn record_failure(
         &self,
@@ -198,6 +202,9 @@ impl DbCircuitBreaker {
         if !Arc::ptr_eq(&self.inner, &guard.inner) {
             return None;
         }
+        // Clock implementations are caller code and may reenter this breaker. Sample before
+        // settling the guard or holding the state lock, just as admit() and state() do.
+        let now = self.clock.now();
         guard.settled = true;
         let mut inner = lock(&self.inner);
         if guard.generation != inner.generation {
@@ -211,10 +218,14 @@ impl DbCircuitBreaker {
         }
         inner.consecutive = inner.consecutive.saturating_add(1);
         if guard.probe || inner.consecutive >= self.threshold {
+            let generation = inner
+                .generation
+                .checked_add(1)
+                .expect("circuit breaker generation exhausted");
             let transitioned = inner.phase != Phase::Open;
             inner.phase = Phase::Open;
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.opened_at = Some(self.clock.now());
+            inner.generation = generation;
+            inner.opened_at = Some(now);
             inner.consecutive = 0;
             if transitioned {
                 return Some(BreakerTransition::Opened);
@@ -271,6 +282,19 @@ impl Drop for BreakerGuard {
 mod tests {
     use super::*;
     use crate::ManualClock;
+
+    // Private generation bounds cannot be reached through a practical black-box trace.
+    #[test]
+    fn exhausted_generation_panics_instead_of_reusing_stale_guard_epoch() {
+        let breaker = DbCircuitBreaker::new(1, Duration::ZERO).unwrap();
+        lock(&breaker.inner).generation = u64::MAX;
+        let guard = breaker.admit().unwrap().0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = breaker.record_failure(guard, true);
+        }));
+        assert!(result.is_err());
+        assert_eq!(lock(&breaker.inner).generation, u64::MAX);
+    }
 
     // Private state-machine interval accounting must not depend on late completion order.
     #[test]

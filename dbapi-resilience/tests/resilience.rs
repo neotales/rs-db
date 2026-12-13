@@ -18,7 +18,7 @@ use neotales_dbapi::{
 };
 use neotales_dbapi_resilience::{
     AsyncRuntime, BreakerState, Bulkhead, DbCircuitBreaker, DbResiliencePolicy, Delay,
-    DriverRuleSet, ErrorClassifier, FailureDisposition, ManualClock, ResilienceEvent,
+    DriverRuleSet, ErrorClassifier, FailureDisposition, ManualClock, RateLimiter, ResilienceEvent,
     ResilientPool, ResilientPoolExt, RetryContext, RetryPolicy,
 };
 
@@ -120,7 +120,7 @@ async fn single_attempt_moves_large_payload_while_retry_paths_keep_replayable_co
         for fetch in [false, true] {
             let captured = Arc::new(Mutex::new(Vec::new()));
             let policy =
-                DbResiliencePolicy::new(RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap());
+                DbResiliencePolicy::new(RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap());
             let pool = ResilientPool::new(CaptureOptions(captured.clone()), policy);
             let mut options = QueryOptions::new()
                 .bind_text("x".repeat(1_048_576))
@@ -358,6 +358,380 @@ fn mssql_err(kind: ErrorKind, code: i64) -> DbError {
         .with_numeric_code(code)
 }
 
+fn immediate_policy(attempts: u32) -> DbResiliencePolicy {
+    DbResiliencePolicy::new(RetryPolicy::new(attempts, Delay::fixed(Duration::ZERO)).unwrap())
+        .runtime(AsyncRuntime::immediate_for_tests())
+}
+
+#[tokio::test]
+async fn cancellation_and_deadline_during_backoff_never_dispatch_again() {
+    use std::{
+        future::{Future, poll_fn},
+        sync::atomic::AtomicBool,
+        task::{Context, Poll, Waker},
+    };
+    for timeout in [false, true] {
+        let cancellation = Arc::new(neotales_dbapi_resilience::Cancellation::new());
+        let expired = Arc::new(AtomicBool::new(false));
+        let sleeps = Arc::new(AtomicUsize::new(0));
+        let sleep_count = sleeps.clone();
+        let timer_expired = expired.clone();
+        let runtime = AsyncRuntime::new(
+            move |_| {
+                sleep_count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            },
+            || 0,
+            cancellation.clone(),
+        )
+        .with_timer(move |_| {
+            let expired = timer_expired.clone();
+            Box::pin(poll_fn(move |_| {
+                if expired.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        });
+        let breaker = DbCircuitBreaker::new(1, Duration::from_secs(10)).unwrap();
+        let bulkhead = Bulkhead::new(1, 0);
+        let policy = immediate_policy(3)
+            .runtime(runtime)
+            .total_timeout(Duration::from_secs(10))
+            .breaker(breaker.clone())
+            .bulkhead(bulkhead.clone());
+        let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+        state
+            .lock()
+            .unwrap()
+            .execute_outcomes
+            .push_back(StepOutcome::Err(mssql_err(ErrorKind::Unavailable, 40613)));
+        let pool = mock.with_resilience(policy);
+        let mut future = std::pin::pin!(
+            pool.execute_async("UPDATE t SET x = 1", QueryOptions::new().replay_safe())
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        // Drive through the retry engine's yielding checkpoint into the pending backoff.
+        for _ in 0..10 {
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            if sleeps.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+        }
+        assert_eq!(sleeps.load(Ordering::SeqCst), 1);
+        if timeout {
+            expired.store(true, Ordering::SeqCst);
+        } else {
+            cancellation.cancel();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(1), future)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            if timeout {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::Cancelled
+            }
+        );
+        assert_eq!(
+            state.lock().unwrap().execute_calls.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            breaker.state(),
+            if timeout {
+                BreakerState::Open
+            } else {
+                BreakerState::Closed
+            }
+        );
+        assert!(bulkhead.try_acquire().is_some());
+    }
+}
+
+#[tokio::test]
+async fn bulkhead_and_limiter_refusals_release_probe_without_duplicate_transition() {
+    for rate_limited in [false, true] {
+        let clock = Arc::new(ManualClock::new());
+        let breaker =
+            DbCircuitBreaker::with_clock(1, Duration::from_secs(10), clock.clone()).unwrap();
+        let _ = breaker.record_failure(breaker.admit().unwrap().0, true);
+        clock.advance(Duration::from_secs(10));
+        let bulkhead = Bulkhead::new(1, 0);
+        let held = bulkhead.try_acquire().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let mut policy = immediate_policy(3)
+            .breaker(breaker.clone())
+            .on_event(Arc::new(move |event| captured.lock().unwrap().push(event)));
+        policy = if rate_limited {
+            policy.rate_limiter(RateLimiter::fixed_window(0, Duration::from_secs(10)).unwrap())
+        } else {
+            policy.bulkhead(bulkhead)
+        };
+        let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+        let pool = mock.with_resilience(policy);
+        for _ in 0..2 {
+            assert_eq!(
+                pool.acquire_async().await.err().unwrap().kind(),
+                ErrorKind::Busy
+            );
+        }
+        assert_eq!(
+            state.lock().unwrap().acquire_calls.load(Ordering::Relaxed),
+            0
+        );
+        drop(held);
+        let (probe, transition) = breaker.admit().expect("refusal must release probe");
+        assert_eq!(transition, None);
+        assert_eq!(
+            breaker.record_success(probe),
+            Some(neotales_dbapi_resilience::BreakerTransition::Closed)
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ResilienceEvent::BreakerHalfOpen))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    ResilienceEvent::BulkheadRejected { .. } | ResilienceEvent::RateLimited { .. }
+                ))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_final_settlement_across_pool_and_transaction_retries() {
+    for transaction in [false, true] {
+        for succeeds in [false, true] {
+            let breaker = DbCircuitBreaker::new(2, Duration::from_secs(10)).unwrap();
+            // One preceding failure: settling even one intermediate retry would open this breaker.
+            let _ = breaker.record_failure(breaker.admit().unwrap().0, true);
+            let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+            let outage = mssql_err(ErrorKind::Unavailable, 40613);
+            {
+                let mut s = state.lock().unwrap();
+                let outcomes = if transaction {
+                    &mut s.tx_exec_outcomes
+                } else {
+                    &mut s.execute_outcomes
+                };
+                outcomes.extend([StepOutcome::Err(outage), StepOutcome::Err(outage)]);
+                outcomes.push_back(if succeeds {
+                    StepOutcome::Ok(42)
+                } else {
+                    StepOutcome::Err(outage)
+                });
+            }
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            let policy = immediate_policy(3)
+                .breaker(breaker.clone())
+                .on_event(Arc::new(move |event| captured.lock().unwrap().push(event)));
+            let result = if transaction {
+                mock.run_tx_resilient(&policy, TxOptions::default(), |tx| {
+                    Box::pin(async move {
+                        tx.execute_async("UPDATE t SET x = 1", QueryOptions::new())
+                            .await
+                    })
+                })
+                .await
+            } else {
+                mock.with_resilience(policy)
+                    .execute_async("UPDATE t SET x = 1", QueryOptions::new().replay_safe())
+                    .await
+            };
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(
+                breaker.state(),
+                if succeeds {
+                    BreakerState::Closed
+                } else {
+                    BreakerState::Open
+                }
+            );
+            let s = state.lock().unwrap();
+            let calls = if transaction {
+                &s.tx_exec_calls
+            } else {
+                &s.execute_calls
+            };
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            let events = events.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, ResilienceEvent::BreakerOpened))
+                    .count(),
+                usize::from(!succeeds)
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, ResilienceEvent::AttemptFailed { .. }))
+                    .count(),
+                // The final budget-exhausting error is not passed to the retry classifier.
+                2
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsafe_writes_and_unknown_effects_are_never_retried() {
+    for kind in [
+        ErrorKind::Unavailable,
+        ErrorKind::WriteOutcomeUnknown,
+        ErrorKind::CommitOutcomeUnknown,
+    ] {
+        for replay_safe in [false, true] {
+            if kind == ErrorKind::Unavailable && replay_safe {
+                continue;
+            }
+            let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+            state
+                .lock()
+                .unwrap()
+                .execute_outcomes
+                .push_back(StepOutcome::Err(mssql_err(kind, 40143)));
+            let pool = mock.with_resilience(immediate_policy(3));
+            let options = if replay_safe {
+                QueryOptions::new().replay_safe()
+            } else {
+                QueryOptions::new()
+            };
+            assert_eq!(
+                pool.execute_async("UPDATE t SET x = x + 1", options)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+            assert_eq!(
+                state.lock().unwrap().execute_calls.load(Ordering::Relaxed),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn reentrant_panicking_observer_is_isolated_with_bounded_watchdog() {
+    let (done, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let clock = Arc::new(ManualClock::new());
+            let breaker =
+                DbCircuitBreaker::with_clock(1, Duration::from_secs(10), clock.clone()).unwrap();
+            let observed_breaker = breaker.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            let policy = immediate_policy(1)
+                .breaker(breaker.clone())
+                .on_event(Arc::new(move |event| {
+                    // Reentrant reads and admission would deadlock if callbacks ran under the mutex.
+                    let state = observed_breaker.state();
+                    drop(observed_breaker.admit());
+                    captured.lock().unwrap().push((event, state));
+                    panic!("observer failure must not escape");
+                }));
+            let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+            state
+                .lock()
+                .unwrap()
+                .execute_outcomes
+                .push_back(StepOutcome::Err(mssql_err(ErrorKind::Unavailable, 40613)));
+            let pool = mock.with_resilience(policy);
+            let first = pool
+                .execute_async("UPDATE t SET x = 1", QueryOptions::new())
+                .await
+                .unwrap_err()
+                .kind();
+            let rejected = pool
+                .execute_async("UPDATE t SET x = 1", QueryOptions::new())
+                .await
+                .unwrap_err()
+                .kind();
+            clock.advance(Duration::from_secs(10));
+            let recovered = pool
+                .execute_async("UPDATE t SET x = 1", QueryOptions::new())
+                .await;
+            let captured = events.lock().unwrap().clone();
+            (first, rejected, recovered, breaker.state(), captured)
+        });
+        done.send(result).unwrap();
+    });
+    let (first, rejected, recovered, state, events) = received
+        .recv_timeout(Duration::from_secs(3))
+        .expect("observer deadlocked");
+    assert_eq!(first, ErrorKind::Unavailable);
+    assert_eq!(rejected, ErrorKind::Unavailable);
+    assert_eq!(recovered.unwrap(), 1);
+    assert_eq!(state, BreakerState::Closed);
+    for expected in [
+        ResilienceEvent::BreakerOpened,
+        ResilienceEvent::BreakerHalfOpen,
+        ResilienceEvent::BreakerClosed,
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(event, _)| *event == expected)
+                .count(),
+            1
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(event, _)| matches!(event, ResilienceEvent::BreakerRejected { .. }))
+            .count(),
+        1
+    );
+    // A one-attempt policy has no classifier callback / AttemptFailed event.
+    assert_eq!(events.len(), 4);
+}
+
+#[test]
+fn pool_and_transaction_futures_are_send_static_across_await() {
+    fn send_static<T: Send + 'static>(_: T) {}
+    let (mock, _) = MockPool::new("mssql", Some(Dialect::Mssql));
+    let pool = mock.with_resilience(immediate_policy(3));
+    send_static(async move {
+        std::future::ready(()).await;
+        let _ = pool.acquire_async().await;
+        let _ = pool
+            .execute_async("UPDATE t SET x = 1", QueryOptions::new())
+            .await;
+        let _ = pool.fetch_async("SELECT 1", QueryOptions::new()).await;
+        let _ = pool
+            .run_tx_resilient(&immediate_policy(3), TxOptions::default(), |tx| {
+                Box::pin(async move {
+                    tx.execute_async("UPDATE t SET x = 1", QueryOptions::new())
+                        .await
+                })
+            })
+            .await;
+    });
+}
+
 #[tokio::test]
 async fn azure_sql_serverless_40613_retries_acquire_and_recovers() {
     let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
@@ -512,7 +886,7 @@ async fn polling_expired_state_never_suppresses_half_open_event() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let observer = events.clone();
         let policy =
-            DbResiliencePolicy::new(RetryPolicy::new(1, Delay::Fixed(Duration::ZERO)).unwrap())
+            DbResiliencePolicy::new(RetryPolicy::new(1, Delay::fixed(Duration::ZERO)).unwrap())
                 .breaker(breaker)
                 .on_event(Arc::new(move |event| observer.lock().unwrap().push(event)));
         let (mock, _) = MockPool::new("sqlite", Some(Dialect::Sqlite));
@@ -556,7 +930,7 @@ async fn circuit_breaker_opens_and_recovers_after_break_interval() {
         s.execute_outcomes.push_back(StepOutcome::Ok(7));
     }
 
-    let retry = RetryPolicy::new(1, Delay::Fixed(Duration::ZERO)).unwrap();
+    let retry = RetryPolicy::new(1, Delay::fixed(Duration::ZERO)).unwrap();
     let policy = DbResiliencePolicy::new(retry)
         .runtime(AsyncRuntime::immediate_for_tests())
         .breaker(breaker);
@@ -607,7 +981,7 @@ async fn circuit_breaker_opens_and_recovers_after_break_interval() {
 #[tokio::test]
 async fn bulkhead_rejects_excess_concurrency_with_symbolic_code() {
     let (mock, _) = MockPool::new("sqlite", Some(Dialect::Sqlite));
-    let retry = RetryPolicy::new(1, Delay::Fixed(Duration::ZERO)).unwrap();
+    let retry = RetryPolicy::new(1, Delay::fixed(Duration::ZERO)).unwrap();
     let bulkhead = Bulkhead::new(1, 0);
     // Hold the sole permit externally so the next pool call rejects cleanly.
     let held_permit = bulkhead.try_acquire().expect("first permit");
@@ -690,7 +1064,7 @@ async fn to_dbapi_pool_policy_wires_core_policy_pool_with_tokio_runtime() {
         s.execute_outcomes.push_back(StepOutcome::Ok(9));
     }
 
-    let retry = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).unwrap();
+    let retry = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).unwrap();
     let policy = DbResiliencePolicy::new(retry).total_timeout(Duration::from_secs(5));
     let policy_pool = PolicyPool::new(mock, policy.to_dbapi_pool_policy());
 
@@ -708,7 +1082,7 @@ async fn to_dbapi_pool_policy_wires_core_policy_pool_with_tokio_runtime() {
 #[tokio::test]
 async fn fetch_all_async_routes_through_resilient_fetch_path() {
     let (mock, _) = MockPool::new("mssql", Some(Dialect::Mssql));
-    let retry = RetryPolicy::new(1, Delay::Fixed(Duration::ZERO)).unwrap();
+    let retry = RetryPolicy::new(1, Delay::fixed(Duration::ZERO)).unwrap();
     let breaker = DbCircuitBreaker::new(1, Duration::from_secs(30)).unwrap();
     // Trip the breaker via an open probe failure, then verify fetch_all_async is rejected.
     let (guard, _) = breaker.admit().unwrap();
