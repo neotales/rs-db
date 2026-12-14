@@ -151,6 +151,11 @@ jobs:
           --features experimental-native-migrations
           --all-targets --no-deps -- -D warnings
 
+      - name: Verify SQLx-free workspace dependency graphs
+        run: |
+          eng/check-no-sqlx.sh
+          eng/check-sqlite-no-sqlx.sh
+
       - name: Test
         run: >-
           cargo test
@@ -172,11 +177,6 @@ jobs:
           cargo test -p neotales-dbapi --features blocking
           cargo test -p neotales-dbapi --all-features --all-targets
           cargo test -p neotales-dbapi --all-features --doc
-
-      - name: Verify SQLx-free workspace dependency graphs
-        run: |
-          eng/check-no-sqlx.sh
-          eng/check-sqlite-no-sqlx.sh
 
       - name: Prepare wasm doctest target
         run: rustup target add wasm32-unknown-unknown --toolchain 1.100.0

@@ -36,7 +36,7 @@ env:
 
 jobs:
   gates:
-    name: gates, fmt, and sqlx tree
+    name: gates and fmt
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -72,9 +72,6 @@ jobs:
 
       - name: Hosted vetting offline policy
         run: vjs test eng/live-cloud.test.vts
-
-      - name: Verify SQLx-free workspace dependency graph
-        run: eng/check-no-sqlx.sh
 
   check:
     name: clippy, tests, doctests, rustdoc
@@ -116,6 +113,11 @@ jobs:
           --features experimental-native-migrations
           --all-targets --no-deps -- -D warnings
 
+      - name: Verify SQLx-free workspace dependency graphs
+        run: |
+          eng/check-no-sqlx.sh
+          eng/check-sqlite-no-sqlx.sh
+
       - name: Test without a fixture
         # PostgreSQL live tests are excluded because they connect to a real
         # server; live integration tests are #[ignore]d here and run below.
@@ -130,9 +132,6 @@ jobs:
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           --all-targets
-
-      - name: Verify SQLite SQLx-free dependency graph and --no-default-features build
-        run: eng/check-sqlite-no-sqlx.sh
 
       - name: Blocking adapter and all-features tests
         run: |
