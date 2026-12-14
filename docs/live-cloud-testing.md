@@ -70,6 +70,12 @@ cannot be provided, do not run. No global key or management token for billing
 discovery. Wrangler is locked, locally installed during preparation; no `npx`.
 Its invocation-only `INVOCATION_SECRET` is generated per run and atomically
 deployed, then the temporary secret file is immediately removed.
+Before the authenticated POST, the launcher polls unauthenticated GETs for up to
+30 seconds (at most 15 attempts). Only a JSON `403` with `stage: "refused"`
+establishes edge routing and WASM readiness; this path never accesses D1.
+If readiness fails, `smoke=not_started` permits `db_cleanup=complete` without SQL,
+but the deployed Worker must still be removed. Non-JSON POST responses remain
+`worker-outcome-unknown`, with only phase, revision and HTTP status logged.
 
 ## Permanent sentinel setup
 
@@ -184,7 +190,8 @@ trusted human attestation, **not** a billing discovery API. The issuer independe
 resolves and hashes the approved identity. Runtime compares it with parsed inputs:
 
 - Turso: UTF-8 `turso`, newline, exact lowercase host; no trailing newline.
-  Only a single DNS label under `turso.io`, `libsql://` or `https://`, default TLS
+  Only one or two lowercase DNS labels under `turso.io` (including AWS-region
+  hosts such as `demo-org.aws-us-east-1.turso.io`), `libsql://` or `https://`, default TLS
   port, root path, no userinfo/query/fragment. Native verified TLS only.
 - D1: UTF-8 `d1`, newline, account ID, newline, DB UUID, newline, approved
   workers.dev subdomain label; no trailing newline.

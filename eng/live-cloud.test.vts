@@ -9,7 +9,8 @@ import { execSync } from "vael:exec";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { CONFIRM, SECRET_KEYS, preparePolicy, contextPolicy, identity, tursoHost, approvalPolicy,
   artifactPolicy, cleanupNeeded, cleanupPolicy, dispatchPolicy, budget, resultPolicy, digest, target, snapshotEnv,
-  classifyD1Response, d1CleanupAllowed, finishD1, actionsApprovalPolicy, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
+  classifyD1Response, d1ResponseBody, pollWorkerReady, d1CleanupAllowed, finishD1,
+  actionsApprovalPolicy, type Approval, type Env, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // TMP/TEMP also permit testing with TMPDIR absent without using OS-default scratch.
@@ -58,10 +59,18 @@ test("fixed targets and parsed identity allowlist", () => {
   assert.strictEquals(target("d1"), "d1");
   for (const t of ["both", "", "sqlite", undefined]) refuses(() => target(t));
   assert.strictEquals(tursoHost("libsql://synthetic.turso.io"), "synthetic.turso.io");
+  assert.strictEquals(tursoHost("libsql://demo-org.aws-us-east-1.turso.io"), "demo-org.aws-us-east-1.turso.io");
+  assert.strictEquals(tursoHost("https://demo-org.turso.io"), "demo-org.turso.io");
+  assert.strictEquals(tursoHost("libsql://a.region-1.turso.io:443/"), "a.region-1.turso.io");
+  assert.strictEquals(tursoHost(`https://${"a".repeat(63)}.turso.io`), `${"a".repeat(63)}.turso.io`);
+  refuses(() => tursoHost(`https://${"a".repeat(64)}.turso.io`));
   assert.strictEquals(tursoHost("https://synthetic.turso.io:443/"), "synthetic.turso.io");
   for (const url of ["http://synthetic.turso.io", "https://localhost", "https://synthetic.turso.io?q=x",
     "https://a@synthetic.turso.io", "https://synthetic.turso.io:8443", "https://synthetic.turso.io.evil.invalid",
-    "https://synthetic.turso.io/path", "https://synthetic.turso.io#x"])
+    "https://synthetic.turso.io/path", "https://synthetic.turso.io#x",
+    "libsql://a.b.c.turso.io", "libsql://demo..turso.io", "libsql://-bad.aws-us-east-1.turso.io",
+    "libsql://bad-.turso.io", "https://Demo.turso.io", "libsql://demo.AWS-us-east-1.turso.io",
+    "https://fixture.turso.io/.", "https://fixture.turso.io:0443", "libsql://a.bad-.turso.io"])
     refuses(() => tursoHost(url));
   refuses(() => identity("turso", {}));
   refuses(() => identity("d1", {}));
@@ -193,17 +202,23 @@ test("real entrypoint refuses injected prepare secrets without printing inputs",
   }
 });
 test("real entrypoint no-journal cleanup is a nonmutating no-op", () => {
-  // Refuse to manufacture a test state over an operator-owned journal.
-  for (const vendor of ["turso", "d1"]) {
-    const result = execSync([process.execPath, join(ROOT, "eng/live-cloud.vts")], {
-      cwd: dirname(ROOT), clearEnv: true,
-      env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: TEMP,
-        LIVE_CLOUD_TARGET: vendor, LIVE_CLOUD_PHASE: "cleanup" },
-      stdout: "piped", stderr: "piped",
-    });
-    assert.ok(result.success, "no journal means no cloud dispatch");
-    assert.ok(result.text().includes('"cleanup":"no-op"'));
-  }
+  // Never inspect or mutate an operator-owned staging directory.
+  const dir = mkdtempSync(join(TEMP, "no-journal-"));
+  try {
+    mkdirSync(join(dir, "eng/lib"), { recursive: true });
+    for (const file of ["live-cloud.vts", "lib/live-cloud.vts", "lib/live-cloud-files.vts"])
+      copyFileSync(join(ROOT, "eng", file), join(dir, "eng", file));
+    for (const vendor of ["turso", "d1"]) {
+      const result = execSync([process.execPath, join(dir, "eng/live-cloud.vts")], {
+        cwd: dir, clearEnv: true,
+        env: { PATH: process.env.PATH, CARGO_BUILD_JOBS: "2", TMPDIR: TEMP,
+          LIVE_CLOUD_TARGET: vendor, LIVE_CLOUD_PHASE: "cleanup" },
+        stdout: "piped", stderr: "piped",
+      });
+      assert.ok(result.success, "no journal means no cloud dispatch");
+      assert.ok(result.text().includes('"cleanup":"no-op"'));
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test("real launcher stages a compiled Turso subprocess and quarantines its offline handoff refusal", () => {
   const dir = mkdtempSync(join(TEMP, "launcher-subprocess-"));
@@ -310,7 +325,7 @@ test("wrappers accept only fixed target and three phases without tracing", () =>
 });
 
 test("D1 lost response quarantines DB independently of Worker removal", async () => {
-  for (const smoke of ["unknown", "not_started"] as const) {
+  for (const smoke of ["unknown"] as const) {
     const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
       resourceOwned: true, cleanupAttempted: true, cleanup: "pending", smoke, primaryError: "deadline" };
     assert.strictEquals(d1CleanupAllowed(j), false);
@@ -325,6 +340,82 @@ test("D1 lost response quarantines DB independently of Worker removal", async ()
     assert.strictEquals(j.state, "quarantine");
     assert.strictEquals(j.primaryError, "deadline");
     assert.strictEquals(d1CleanupAllowed({ ...j, smoke: "terminal" }), false);
+  }
+});
+test("D1 readiness failure removes the Worker without SQL cleanup or DB quarantine", async () => {
+  for (const removalFails of [false, true]) {
+    const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
+      resourceOwned: true, cleanupAttempted: true, cleanup: "pending", smoke: "not_started",
+      primaryError: "worker-not-ready" };
+    const effects: string[] = [];
+    assert.strictEquals(await finishD1(j, false,
+      async () => { effects.push("sql-cleanup"); },
+      async () => { effects.push("worker-remove"); if (removalFails) throw new Error("private"); }),
+    !removalFails);
+    assert.strictEquals(effects.join(","), "worker-remove");
+    assert.strictEquals(j.db_cleanup, "complete");
+    assert.strictEquals(j.worker_cleanup, removalFails ? "failed" : "removed");
+    assert.strictEquals(j.cleanup, removalFails ? "failed" : "complete");
+    assert.strictEquals(j.smoke, "not_started");
+    assert.strictEquals(j.primaryError, "worker-not-ready");
+  }
+});
+test("D1 non-JSON responses have only safe diagnostics and remain unknown", () => {
+  for (const phase of ["run", "cleanup"]) {
+    const diagnostics: unknown[] = [];
+    let error = "";
+    try {
+      d1ResponseBody({ status: 502, json() { throw new SyntaxError("private body/URL/header"); } },
+        phase, expected.sha, value => diagnostics.push(value));
+    } catch (caught) { error = caught.message; }
+    assert.strictEquals(error, "worker-outcome-unknown");
+    assert.strictEquals(JSON.stringify(diagnostics),
+      JSON.stringify([{ stage: phase, revision: expected.sha.slice(0, 12), http_status: 502 }]));
+  }
+  const j: Journal = { target: "d1", sha: expected.sha, run: expected.run, state: "intent",
+    resourceOwned: true, cleanupAttempted: false, cleanup: "pending", smoke: "unknown" };
+  for (const body of [null, [], "private edge error", 42, {}, { stage: "refused" }]) {
+    const parsed = d1ResponseBody({ status: 403, json: () => body }, "run", expected.sha,
+      () => { throw new Error("valid JSON is not a parse failure"); });
+    assert.strictEquals(classifyD1Response(j, 403, parsed, "run"), "unknown");
+    assert.strictEquals(d1CleanupAllowed(j), false);
+  }
+});
+test("D1 readiness retries edge failures and requires exactly a JSON 403 refusal", async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  await pollWorkerReady(async () => {
+    calls++;
+    if (calls === 1) throw new Error("private network diagnostic");
+    return { status: calls === 3 ? 200 : 403, json() {
+      if (calls === 2) throw new SyntaxError("private HTML");
+      return calls === 4 ? null : { stage: calls === 5 ? "quarantine" : "refused" };
+    } };
+  }, async ms => { delays.push(ms); }, expected.sha,
+  () => { throw new Error("must not diagnose transient failures"); });
+  assert.strictEquals(calls, 6);
+  assert.strictEquals(delays.join(","), "2000,2000,2000,2000,2000");
+});
+test("D1 readiness exhaustion is bounded and emits no response content", async () => {
+  for (const networkFails of [false, true]) {
+    let calls = 0;
+    let pauses = 0;
+    let error = "";
+    const diagnostics: unknown[] = [];
+    try {
+      await pollWorkerReady(async () => {
+        calls++;
+        if (networkFails) throw new Error("private network URL");
+        return { status: 503, json() { throw new SyntaxError("private HTML"); } };
+      }, async () => { pauses++; }, expected.sha, value => diagnostics.push(value));
+    } catch (caught) { error = caught.message; }
+    assert.strictEquals(error, "worker-not-ready");
+    assert.strictEquals(calls, 15);
+    assert.strictEquals(pauses, 14);
+    assert.strictEquals(JSON.stringify(diagnostics), JSON.stringify([{
+      stage: "worker-not-ready", revision: expected.sha.slice(0, 12),
+      http_status: networkFails ? null : 503,
+    }]));
   }
 });
 test("Worker uncertain binding write through launcher classifier deletes ONLY the Worker", async () => {

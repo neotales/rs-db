@@ -1672,6 +1672,12 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        // Hosted Turso's regional names have no special depth restrictions.
+        assert!(
+            LibsqlConfig::remote("libsql://demo-org.aws-us-east-1.turso.io", "token")
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

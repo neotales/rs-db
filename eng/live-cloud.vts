@@ -5,11 +5,13 @@ import { randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
+import { setTimeout as pause } from "node:timers/promises";
 import { execSync } from "vael:exec";
 import { fetch, type FetchOptions, type FetchResponse } from "vael:fetch";
 import { hashFile, claimLock, atomicJournal, unixIdentity, unixOwner } from "./lib/live-cloud-files.vts";
 import { target, snapshotEnv, preparePolicy, contextPolicy, identity, approvalPolicy, artifactPolicy,
-  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, classifyD1Response, actionsApprovalPolicy, type Journal } from "./lib/live-cloud.vts";
+  requirePolicy, digest, cleanupPolicy, dispatchPolicy, finishD1, classifyD1Response,
+  d1ResponseBody, pollWorkerReady, actionsApprovalPolicy, type Journal } from "./lib/live-cloud.vts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const env = snapshotEnv(process.env);
@@ -26,7 +28,7 @@ function errorClass(error: unknown): string {
   const safe = ["artifact-hash", "artifact-integrity", "artifact-link", "artifact-selection",
     "test-selection", "worker-size", "wrangler-contract", "bindgen-version", "run-id",
     "subprocess", "probe-handoff", "probe-authorization", "deadline", "probe-result", "probe-marker", "probe-budget", "worker-probe",
-    "worker-result", "worker-terminal", "worker-outcome-unknown", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
+    "worker-result", "worker-terminal", "worker-outcome-unknown", "worker-not-ready", "worker-preexists", "worker-delete", "worker-absence", "no-replay",
     "approval", "approval-binding", "approval-expiry", "spend-policy", "scope", "endpoint",
     "prepare-secrets", "outstanding-run", "dirty-revision", "confirmation", "manual-context",
     "operator-terminal", "cleanup-quarantine", "probe-quarantine", "approved-revision", "run-binding"];
@@ -136,6 +138,8 @@ function prepare(): void {
     const preparedConfig = JSON.parse(readFileSync(join(STAGE, "wrangler.json"), "utf8"));
     preparedConfig.main = "bundle/index.js";
     write(join(STAGE, "wrangler.json"), preparedConfig);
+    // Pinned Wrangler follows explicit .wasm imports even with --no-bundle;
+    // its default CompiledWasm rule needs no find_additional_modules override.
     command(["node", cli, "deploy", "--dry-run", "--no-bundle", "--config", "wrangler.json"], STAGE);
     const sizes = readdirSync(join(STAGE, "bundle")).reduce((n, name) =>
       n + lstatSync(join(STAGE, "bundle", name)).size, 0);
@@ -148,10 +152,16 @@ function prepare(): void {
 }
 
 async function http(url: string, options: FetchOptions): Promise<FetchResponse> {
-  return fetch(url, { ...options, maxRedirects: 0, timeoutMs: 10000, maxResponseBytes: 8192 });
+  return fetch(url, { ...options, maxRedirects: 0, timeoutMs: options.timeoutMs ?? 10000, maxResponseBytes: 8192 });
 }
 function scriptName(run: string): string {
   return `rs-db-vet-${digest(run).slice(0, 24)}`;
+}
+async function waitForWorkerReady(m: Manifest): Promise<void> {
+  await pollWorkerReady(() => http(
+    `https://${scriptName(m.run)}.${env.VET_WORKERS_SUBDOMAIN}.workers.dev/`,
+    { method: "GET", timeoutMs: 1000 }),
+  pause, m.sha, value => console.log(JSON.stringify(value)));
 }
 // Script-only management operation. Never call `wrangler delete`: it can delete
 // associated resources. No force flag, no database management endpoint.
@@ -171,7 +181,7 @@ async function invokeWorker(m: Manifest, secret: string, phase: string, j: Journ
         "x-vet-sha": m.sha, "x-vet-phase": phase },
     });
   } catch { throw new Error("worker-outcome-unknown"); }
-  const body = response.json<Record<string, unknown>>();
+  const body = d1ResponseBody(response, phase, m.sha, value => console.log(JSON.stringify(value)));
   const outcome = classifyD1Response(j, response.status, body, phase);
   requirePolicy(outcome !== "unknown", "worker-outcome-unknown");
   requirePolicy(outcome === "complete", "worker-terminal");
@@ -235,13 +245,11 @@ async function execute(): Promise<void> {
       if (vendor === "turso") turso(m, "cleanup", 20000);
       else {
         // Invocation credentials are intentionally not retained after process exit.
-        // Remove the owned Worker, but require independent DB reconciliation.
-        j!.state = "quarantine";
-        j!.db_cleanup = "unverified_quarantined";
-        j!.worker_cleanup = "failed";
-        await removeWorker(m.run);
-        j!.worker_cleanup = "removed";
-        throw new Error("database-reconciliation");
+        // Remove the owned Worker; only not_started proves no DB reconciliation
+        // is needed without the original invocation credentials.
+        const clean = await finishD1(j!, false,
+          async () => { throw new Error("database-reconciliation"); }, () => removeWorker(m.run));
+        requirePolicy(clean, "cleanup-quarantine");
       }
       j!.cleanup = "complete";
     } catch { j!.cleanup = "failed"; }
@@ -286,6 +294,7 @@ async function execute(): Promise<void> {
         if (existsSync(secrets)) unlinkSync(secrets);
         if (existsSync(cfg)) unlinkSync(cfg);
       }
+      await waitForWorkerReady(m);
       j.smoke = "unknown"; write(JOURNAL, j);
       await invokeWorker(m, invocation, "run", j);
     }

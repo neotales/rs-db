@@ -36,7 +36,7 @@ export function tursoHost(value: string): string {
   requirePolicy(/^(libsql|https):\/\/[a-z0-9.-]+(?::443)?\/?$/.test(value), "endpoint");
   const url = new URL(value.replace(/^libsql:/, "https:"));
   requirePolicy(url.hostname.endsWith(".turso.io")
-    && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.turso\.io$/.test(url.hostname), "endpoint");
+    && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?\.turso\.io$/.test(url.hostname), "endpoint");
   return url.hostname;
 }
 export function identity(target: Target, env: Env): string {
@@ -93,11 +93,48 @@ export interface Journal {
   smoke?: "not_started" | "unknown" | "terminal" | "complete";
   settled?: { run: string; sha: string };
 }
+export interface WorkerResponse { status: number; json: () => unknown }
+export interface WorkerDiagnostic { stage: string; revision: string; http_status: number | null }
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+}
+/** Never forward edge error pages or JSON parser diagnostics to the operator. */
+export function d1ResponseBody(response: WorkerResponse, phase: string, revision: string,
+  diagnostic: (value: WorkerDiagnostic) => void): Record<string, unknown> {
+  try { return record(response.json()); }
+  catch {
+    diagnostic({ stage: phase, revision: revision.slice(0, 12), http_status: response.status });
+    throw new Error("worker-outcome-unknown");
+  }
+}
+/** An unauthenticated refusal proves module initialization without touching D1.
+ * Probe requests must themselves be bounded (the launcher uses a 1s timeout).
+ */
+export async function pollWorkerReady(probe: () => Promise<WorkerResponse>,
+  pause: (ms: number) => Promise<void>, revision: string,
+  diagnostic: (value: WorkerDiagnostic) => void): Promise<void> {
+  const deadline = Date.now() + 30000;
+  let status: number | null = null;
+  for (let attempt = 0; attempt < 15 && Date.now() < deadline; attempt++) {
+    status = null;
+    try {
+      const response = await probe();
+      status = response.status;
+      if (status === 403 && record(response.json()).stage === "refused") return;
+    } catch { /* Network and non-JSON edge failures are propagation, not SQL outcomes. */ }
+    const remaining = deadline - Date.now();
+    if (attempt < 14 && remaining > 0) await pause(Math.min(2000, remaining));
+  }
+  diagnostic({ stage: "worker-not-ready", revision: revision.slice(0, 12), http_status: status });
+  throw new Error("worker-not-ready");
+}
 /** Only positive, run-bound settlement evidence permits another SQL request.
  * Handler unwinding (including WriteOutcomeUnknown) is not database settlement.
  */
 export function classifyD1Response(journal: Journal, status: number,
-  body: Record<string, unknown>, phase: string): "complete" | "terminal" | "unknown" {
+  value: unknown, phase: string): "complete" | "terminal" | "unknown" {
+  const body = record(value);
   const settled = body.stage === phase && body.run_id === journal.run
     && body.revision === journal.sha && body.db_settled === true;
   const complete = settled && status >= 200 && status < 300 && body.complete === true
@@ -126,6 +163,9 @@ export function d1CleanupResult(journal: Journal, fixtureClean: boolean, workerR
 /** Effect ordering is shared by the real launcher and credential-free refusal tests. */
 export async function finishD1(journal: Journal, fixtureClean: boolean,
   cleanupDb: () => Promise<void>, removeWorker: () => Promise<void>): Promise<boolean> {
+  // Durable not_started precedes every authenticated POST. Readiness GETs never
+  // touch D1, even if routing or WASM initialization fails.
+  if (journal.smoke === "not_started") fixtureClean = true;
   if (!fixtureClean && d1CleanupAllowed(journal)) {
     try { await cleanupDb(); fixtureClean = true; } catch { /* retain primary failure */ }
   }

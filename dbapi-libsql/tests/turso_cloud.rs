@@ -15,17 +15,35 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 fn host(value: &str) -> Result<String> {
     if !(value.starts_with("libsql://") || value.starts_with("https://"))
-        || value.bytes().any(|b| b.is_ascii_whitespace())
+        || value
+            .bytes()
+            .any(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b":/.-".contains(&b)))
     {
         return Err("endpoint");
     }
     let url = url::Url::parse(value).map_err(|_| "endpoint")?;
     let host = url.host_str().ok_or("endpoint")?;
+    // URL parsing normalizes dot paths and some ports; authorize the original
+    // spelling too, matching the launcher's root-only, optional :443 grammar.
+    let authority = value
+        .strip_prefix("libsql://")
+        .or_else(|| value.strip_prefix("https://"))
+        .ok_or("endpoint")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.strip_suffix(":443").unwrap_or(authority) != host {
+        return Err("endpoint");
+    }
     let prefix = host.strip_suffix(".turso.io").ok_or("endpoint")?;
-    if prefix.is_empty()
-        || !prefix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    let labels: Vec<_> = prefix.split('.').collect();
+    if !(1..=2).contains(&labels.len())
+        || !labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -532,9 +550,20 @@ async fn turso_cloud_smoke() {
 
 #[test]
 fn url_allowlist() {
+    assert!(host("libsql://demo-org.aws-us-east-1.turso.io").is_ok());
+    assert!(host("https://demo-org.turso.io").is_ok());
+    assert!(host("libsql://a.region-1.turso.io:443/").is_ok());
+    assert!(host(&format!("https://{}.turso.io", "a".repeat(63))).is_ok());
+    assert!(host(&format!("https://{}.turso.io", "a".repeat(64))).is_err());
     assert!(host("libsql://fixture.turso.io").is_ok());
     assert!(host("https://fixture.turso.io:443").is_ok());
     for value in [
+        "libsql://a.b.c.turso.io",
+        "libsql://demo..turso.io",
+        "libsql://-bad.aws-us-east-1.turso.io",
+        "libsql://bad-.turso.io",
+        "https://Demo.turso.io",
+        "libsql://demo.AWS-us-east-1.turso.io",
         "http://fixture.turso.io",
         "https://localhost",
         "https://fixture.turso.io:8443",
@@ -542,6 +571,9 @@ fn url_allowlist() {
         "https://fixture.turso.io?q=x",
         "https://fixture.turso.io/#x",
         "https://fixture.turso.io/path",
+        "https://fixture.turso.io/.",
+        "https://fixture.turso.io:0443",
+        "libsql://a.bad-.turso.io",
         "https://fixture.turso.io.evil.invalid",
         "https://fixture.turso.io@evil.invalid",
     ] {

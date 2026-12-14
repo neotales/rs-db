@@ -43,7 +43,11 @@ test('real WASM authorization refuses before missing binding access', async () =
       assert.equal(response.status, 403);
       assert.deepEqual(await response.json(), { stage: 'refused' });
     }
-    assert.equal((await request(mf, {}, 'GET')).status, 403);
+    // Readiness uses no invocation headers and there is deliberately no DB.
+    // A refusal here proves the real WASM initialized before authorization.
+    const ready = await mf.dispatchFetch('http://localhost/', { method: 'GET' });
+    assert.equal(ready.status, 403);
+    assert.deepEqual(await ready.json(), { stage: 'refused' });
   } finally { await mf.dispose(); }
   const expired = await fixture({ expired: true, missing: true });
   try { assert.equal((await request(expired)).status, 403); }
