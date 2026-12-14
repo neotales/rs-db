@@ -5,6 +5,16 @@ import { parseYaml, type Node } from "./lib/yaml12.vts";
 
 const root = resolve(".");
 const external = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+const workflowEvents = new Set([
+  "branch_protection_rule", "check_run", "check_suite", "create", "delete",
+  "deployment", "deployment_status", "discussion", "discussion_comment", "fork",
+  "gollum", "issue_comment", "issues", "label", "merge_group", "milestone",
+  "page_build", "public", "pull_request", "pull_request_comment",
+  "pull_request_review", "pull_request_review_comment", "pull_request_target",
+  "push", "registry_package", "release", "repository_dispatch", "schedule",
+  "status", "watch", "workflow_call", "workflow_dispatch", "workflow_run",
+]);
 
 function collect(dir: string, accept: (path: string) => boolean, files: string[]): void {
   const stat = lstatSync(dir);
@@ -243,6 +253,14 @@ function checkFile(file: string): number {
     if (!on || on.kind === "scalar" && !on.value.trim() ||
         on.kind === "map" && !on.entries.length || on.kind === "seq" && !on.items.length)
       throw new Error("workflow on must be nonempty");
+    const events = on.kind === "scalar" ? [on.value] :
+      on.kind === "map" ? on.entries.map(entry => entry.key) :
+        on.items.map(item => {
+          if (item.kind !== "scalar") throw new Error("workflow on sequence must contain event strings");
+          return item.value;
+        });
+    for (const event of events)
+      if (!workflowEvents.has(event)) throw new Error(`unsupported workflow event: ${event}`);
     const jobs = field(tree, "jobs");
     if (!jobs || jobs.kind !== "map" || !jobs.entries.length) throw new Error("workflow jobs must be a nonempty mapping");
     for (const entry of jobs.entries) {
@@ -250,7 +268,8 @@ function checkFile(file: string): number {
       const uses = field(entry.value, "uses");
       const jobSteps = field(entry.value, "steps");
       if (uses) {
-        if (uses.kind !== "scalar" || jobSteps) throw new Error("reusable job must have scalar uses and no steps");
+        if (uses.kind !== "scalar" || jobSteps || field(entry.value, "runs-on"))
+          throw new Error("reusable job must have scalar uses and no steps or runs-on");
       } else {
         const runner = field(entry.value, "runs-on");
         const validRunnerObject = runner?.kind === "map" && runner.entries.length > 0 &&

@@ -62,6 +62,15 @@ jobs:
   const valid = workflow(pin);
   fixture("valid workflow control", valid, 0);
   fixture("missing trigger", valid.replace("on: push\n", ""), 1);
+  fixture("unknown scalar trigger", valid.replace("on: push", "on: bogus_event"), 1);
+  fixture("unknown sequence trigger", valid.replace("on: push", "on: [push, bogus_event]"), 1);
+  fixture("unknown mapping trigger", valid.replace("on: push", "on:\n  push:\n  bogus_event:"), 1);
+  fixture("valid sequence triggers", valid.replace("on: push", "on: [push, workflow_dispatch]"), 0);
+  fixture("non-string sequence trigger", valid.replace("on: push", "on:\n  - push\n  - bogus_event: invalid"), 1);
+  fixture("reusable job with runs-on", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    runs-on: ubuntu-latest\n`, 1);
+  fixture("reusable job with steps", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    steps:\n      - run: echo invalid\n`, 1);
   fixture("missing runner", valid.replace("    runs-on: ubuntu-latest\n", ""), 1);
   fixture("group-only runner", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      group: hosted"), 0);
   fixture("labels-only runner scalar", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      labels: linux"), 0);
