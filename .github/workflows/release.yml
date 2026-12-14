@@ -1,8 +1,8 @@
 name: release
 
-# Publishing is driven by a tag, never by a branch. The tag must equal `v` plus
-# the version in every publishable manifest, so the thing that ran is a thing
-# that can be named.
+# Publishing is driven by a tag, never by a branch or workflow_dispatch. The tag
+# must equal `v` plus the version in every publishable manifest, so what ran is a
+# thing that can be named.
 #
 # Trusted publishing: the publish job asks crates.io for a short-lived token
 # over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
@@ -30,14 +30,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  # Runs on both triggers. On workflow_dispatch this job is the whole release:
-  # checks and dry runs, never a real publish.
-  check:
-    name: pre-publish checks
+  # Runs on both triggers. On workflow_dispatch the pre-publish check jobs are
+  # the whole release: checks and dry runs, never a real publish.
+  audit-and-gates:
+    name: audit, gates, and package preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,16 +47,25 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release
+          cache-key: release-audit
 
       - uses: ./.github/actions/setup-vjs
+
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: both
 
       - name: Configure temporary directory
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
-      - name: Check all action pins and release gate fixtures
+      - name: Check all action pins, MSRV, version consistency, publish plan, and release gate fixtures
         run: |
           vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs eng/version-consistency.vts
+          vjs test eng/package-preflight.test.vts
+          vjs test eng/live-cloud.test.vts
+          vjs .github/scripts/publish-plan.vts
           vjs .github/scripts/test-release-gates.vts
 
       - name: Format
@@ -71,8 +82,49 @@ jobs:
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           -- --check
 
-      - name: Version consistency
-        run: vjs eng/version-consistency.vts
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
+      # `cargo audit` reads no config file; keep this `--ignore` list
+      # synchronized with `deny.toml` and `audit.yml` and drop entries once resolved.
+      - name: Check all five lockfiles against the advisory database
+        run: |
+          set -euo pipefail
+          for lockfile in \
+            Cargo.lock \
+            dbapi-d1/emulator/worker/Cargo.lock \
+            dbapi-d1/hosted-vetting/Cargo.lock \
+            tokio-postgres/conformance/Cargo.lock \
+            eng/readme-doctests/Cargo.lock; do
+            cargo audit --file "$lockfile" \
+              --deny yanked \
+              --ignore RUSTSEC-2026-0440 \
+              --ignore RUSTSEC-2026-0543 \
+              --ignore RUSTSEC-2026-0555
+          done
+
+      # A crate whose internal dependency is not on crates.io yet cannot be
+      # packaged for upload. That exact resolution error is expected before the
+      # first upload and on a releasing commit. The classifier accepts only a
+      # workspace sibling at the shared version; an unpublished external crate,
+      # a wrong requirement, or a build/tarball failure fails this step.
+      - name: Package without publishing
+        env:
+          CARGO_TERM_COLOR: never
+        run: vjs eng/package-preflight.vts
+
+  check-workspace:
+    name: workspace clippy, tests, doctests, and docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-workspace
 
       - name: Clippy
         run: >-
@@ -86,6 +138,17 @@ jobs:
           -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql
           -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb
           -p neotales-migration-mssql -p neotales-migration-clickhouse
+          --all-targets --no-deps -- -D warnings
+
+      - name: Clippy dbapi all-features
+        run: >-
+          cargo clippy -p neotales-dbapi --all-features
+          --all-targets --no-deps -- -D warnings
+
+      - name: Clippy the experimental migration feature
+        run: >-
+          cargo clippy -p neotales-migration-clickhouse
+          --features experimental-native-migrations
           --all-targets --no-deps -- -D warnings
 
       - name: Test
@@ -104,37 +167,103 @@ jobs:
       - name: Postgres library tests
         run: cargo test -p neotales-dbapi-postgres --lib
 
+      - name: Blocking adapter and all-features tests
+        run: |
+          cargo test -p neotales-dbapi --features blocking
+          cargo test -p neotales-dbapi --all-features --all-targets
+          cargo test -p neotales-dbapi --all-features --doc
+
+      - name: Verify SQLx-free workspace dependency graphs
+        run: |
+          eng/check-no-sqlx.sh
+          eng/check-sqlite-no-sqlx.sh
+
       - name: Prepare wasm doctest target
         run: rustup target add wasm32-unknown-unknown --toolchain 1.100.0
 
       - name: Doc tests
         run: eng/test-doctests.sh all
 
-      # A crate whose internal dependency is not on crates.io yet cannot be
-      # packaged for upload. That exact resolution error is expected before the
-      # first upload and on a releasing commit. The classifier accepts only a
-      # workspace sibling at the shared version; an unpublished external crate,
-      # a wrong requirement, or a build/tarball failure fails this step.
-      - name: Verify the package preflight classifier
-        run: vjs test eng/package-preflight.test.vts
-
-      - name: Package without publishing
+      - name: Documentation
         env:
-          CARGO_TERM_COLOR: never
-        run: vjs eng/package-preflight.vts
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc \
+            -p neotales-dbapi -p neotales-dbapi-resilience -p neotales-dbapi-macros -p neotales-dbapi-tls -p neotales-mysql-wire \
+            -p neotales-dbapi-d1 -p neotales-dbapi-sqlite \
+            -p neotales-dbapi-libsql -p neotales-dbapi-mysql -p neotales-dbapi-mariadb \
+            -p neotales-dbapi-mssql -p neotales-dbapi-clickhouse \
+            -p neotales-dbapi-postgres \
+            -p neotales-klickhouse -p neotales-libsql -p neotales-tokio-postgres \
+            -p neotales-migration -p neotales-migration-sqlite -p neotales-migration-libsql \
+            -p neotales-migration-postgres -p neotales-migration-mysql -p neotales-migration-mariadb \
+            -p neotales-migration-mssql -p neotales-migration-clickhouse \
+            --no-deps
+          cargo doc -p neotales-dbapi --all-features --no-deps
+
+  check-d1-wasm:
+    name: d1 wasm compile and codec tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-d1-wasm
+
+      - uses: ./.github/actions/setup-vjs
+
+      - name: D1 wasm compile and codec tests
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          cargo install --locked --version 0.2.130 wasm-bindgen-cli
+          cargo check -p neotales-dbapi -p neotales-dbapi-d1
+          cargo check -p neotales-dbapi -p neotales-dbapi-d1 --all-features
+          cargo check --target wasm32-unknown-unknown -p neotales-dbapi -p neotales-dbapi-d1
+          vjs test eng/check-d1-wasm-blocking.test.vts
+          vjs eng/check-d1-wasm-blocking.vts
+          eng/test-dbapi-d1.sh
 
   version:
     name: tag matches the crate version
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
       - name: Configure temporary directory
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Verify the annotated tag points at this commit on the dev lineage
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_type=$(git cat-file -t "refs/tags/$TAG")
+          if [ "$tag_type" != "tag" ]; then
+            echo "::error::refs/tags/$TAG is a $tag_type, not an annotated tag"
+            exit 1
+          fi
+          tagged_commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::refs/tags/$TAG points at $tagged_commit, not $GITHUB_SHA"
+            exit 1
+          fi
+          git fetch --no-tags origin dev
+          git merge-base --is-ancestor "${GITHUB_SHA}" "origin/dev"
 
       - name: Compare the tag with every publishable manifest
         env:
@@ -144,7 +273,7 @@ jobs:
   publish:
     name: publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    needs: [version, audit-and-gates, check-workspace, check-d1-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # No GitHub environment, deliberately. The trusted publisher stored on
@@ -156,11 +285,15 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # No cache restore or save in this job: it holds the OIDC permission,
+      # and a restored build cache must never feed the publish build.
       - uses: ./.github/actions/setup-rust
         with:
           cache: "false"
@@ -211,9 +344,13 @@ jobs:
           }
 
           verify_index() {
-            local code result
-            code=$(curl -sS --connect-timeout 15 --max-time 60 -o "$scratch/index" -w '%{http_code}' \
-              "https://index.crates.io/ne/ot/$package") || return 1
+            local fetch_status=0 code result
+            code=$(curl --proto '=https' --tlsv1.2 -sS --connect-timeout 15 --max-time 60 -o "$scratch/index" -w '%{http_code}' \
+              "https://index.crates.io/ne/ot/$package") || fetch_status=$?
+            if [ "$fetch_status" -ne 0 ]; then
+              echo "::error::sparse-index fetch failed for $package"
+              return 1
+            fi
             case "$code" in
               200) ;;
               404) : > "$scratch/index" ;;
@@ -283,7 +420,7 @@ jobs:
             esac
             for attempt in $(seq 1 20); do
               set +e
-              output=$(CARGO_TERM_COLOR=never cargo publish -p "$package" --locked 2>&1)
+              output=$(CARGO_TERM_COLOR=never cargo publish -p "$package" --locked --no-verify 2>&1)
               status=$?
               set -e
               printf '%s\n' "$output"

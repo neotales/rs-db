@@ -31,19 +31,22 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  check:
-    name: fmt, clippy, tests, doctests, rustdoc
+  gates:
+    name: gates, fmt, and sqlx tree
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: ci
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -69,6 +72,27 @@ jobs:
 
       - name: Hosted vetting offline policy
         run: vjs test eng/live-cloud.test.vts
+
+      - name: D1 wasm blocking policy
+        run: |
+          vjs test eng/check-d1-wasm-blocking.test.vts
+          vjs eng/check-d1-wasm-blocking.vts
+
+      - name: Verify SQLx-free workspace dependency graph
+        run: eng/check-no-sqlx.sh
+
+  check:
+    name: clippy, tests, doctests, rustdoc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-workspace
 
       - name: Clippy
         # Default features. The forks' optional upstream type features are an
@@ -112,9 +136,6 @@ jobs:
           -p neotales-migration-mssql -p neotales-migration-clickhouse
           --all-targets
 
-      - name: Verify SQLx-free workspace dependency graph
-        run: eng/check-no-sqlx.sh
-
       - name: Verify SQLite SQLx-free dependency graph and --no-default-features build
         run: eng/check-sqlite-no-sqlx.sh
 
@@ -124,16 +145,8 @@ jobs:
           cargo test -p neotales-dbapi --all-features --all-targets
           cargo test -p neotales-dbapi --all-features --doc
 
-      - name: D1 wasm compile and codec tests
-        run: |
-          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
-          cargo install --locked --version 0.2.130 wasm-bindgen-cli
-          cargo check -p neotales-dbapi -p neotales-dbapi-d1
-          cargo check -p neotales-dbapi -p neotales-dbapi-d1 --all-features
-          cargo check --target wasm32-unknown-unknown -p neotales-dbapi -p neotales-dbapi-d1
-          vjs test eng/check-d1-wasm-blocking.test.vts
-          vjs eng/check-d1-wasm-blocking.vts
-          eng/test-dbapi-d1.sh
+      - name: Prepare wasm doctest target
+        run: rustup target add wasm32-unknown-unknown --toolchain 1.100.0
 
       - name: Doc tests
         run: eng/test-doctests.sh all
@@ -154,6 +167,32 @@ jobs:
             -p neotales-migration-mssql -p neotales-migration-clickhouse \
             --no-deps
           cargo doc -p neotales-dbapi --all-features --no-deps
+
+  d1-wasm:
+    name: d1 wasm compile and codec tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-d1-wasm
+
+      - uses: ./.github/actions/setup-vjs
+
+      - name: D1 wasm compile and codec tests
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          cargo install --locked --version 0.2.130 wasm-bindgen-cli
+          cargo check -p neotales-dbapi -p neotales-dbapi-d1
+          cargo check -p neotales-dbapi -p neotales-dbapi-d1 --all-features
+          cargo check --target wasm32-unknown-unknown -p neotales-dbapi -p neotales-dbapi-d1
+          vjs test eng/check-d1-wasm-blocking.test.vts
+          vjs eng/check-d1-wasm-blocking.vts
+          eng/test-dbapi-d1.sh
 
   d1-binding:
     name: D1 real local binding (network none)
@@ -340,8 +379,9 @@ jobs:
           cache-key: live
       - name: Fixture-free fork tests
         run: cargo test -p neotales-dbapi-libsql -p neotales-libsql --all-targets
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --version 0.20.2 --locked
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: deny
       - name: Unsuppressed provider advisories
         run: cargo deny --manifest-path dbapi-libsql/Cargo.toml --config dbapi-libsql/deny.toml --locked check advisories
       - name: Unsuppressed fork test advisories

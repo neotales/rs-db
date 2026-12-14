@@ -16,12 +16,14 @@ on:
       - "**/Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
+      - ".github/actions/setup-audit-tools/action.yml"
   pull_request:
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
+      - ".github/actions/setup-audit-tools/action.yml"
   workflow_dispatch:
 
 permissions:
@@ -42,16 +44,19 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: audit-deny
+          cache: "false"
 
-      - name: Install cargo-deny 0.20.2
-        run: cargo install cargo-deny --version 0.20.2 --locked
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: deny
 
       - name: Check advisories, licences, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   audit:
     name: cargo audit
@@ -59,17 +64,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: audit-cargo-audit
+          cache: "false"
 
       # Pin the audit tool, not `latest`: a toolchain that changes without a
       # diff can turn the scheduled run red on its own. 0.22.x is the line that
       # loads advisories carrying CVSS 4.0 fields. 0.21.2 exits before scanning
       # on those, so the whole audit is dead rather than red.
-      - name: Install cargo-audit 0.22.2
-        run: cargo install cargo-audit --version 0.22.2 --locked
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: audit
 
       # `cargo audit` reads no config file. Applicable deny.toml exceptions
       # are repeated here as `--ignore`. The list is deliberately short:
@@ -90,6 +98,7 @@ jobs:
             tokio-postgres/conformance/Cargo.lock \
             eng/readme-doctests/Cargo.lock; do
             cargo audit --file "$lockfile" \
+              --deny yanked \
               --ignore RUSTSEC-2026-0440 \
               --ignore RUSTSEC-2026-0543 \
               --ignore RUSTSEC-2026-0555

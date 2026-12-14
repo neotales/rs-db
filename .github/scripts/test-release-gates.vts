@@ -1,9 +1,268 @@
 // Offline subprocess fixtures exercise the actual release entrypoints, never uploads.
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, chmodSync, existsSync, symlinkSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { execSync } from "vael:exec";
 import { PACKAGES } from "../../eng/lib/package-preflight.vts";
+import { parseYaml, type Node } from "./lib/yaml12.vts";
+
+function mapGet(node: Node | undefined, key: string): Node | undefined {
+  return node?.kind === "map" ? node.entries.find(entry => entry.key === key)?.value : undefined;
+}
+function scalarValue(node: Node | undefined): string | undefined {
+  return node?.kind === "scalar" ? node.value : undefined;
+}
+function seqItems(node: Node | undefined): Node[] {
+  return node?.kind === "seq" ? node.items : [];
+}
+
+const STRICT_GUARD = "github.event_name=='push'&&startsWith(github.ref,'refs/tags/v')";
+function canonGuard(value: string): string {
+  return value.replace(/"/g, "'").replace(/\s+/g, "");
+}
+function envRecord(node: Node | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (node?.kind === "map") {
+    for (const entry of node.entries) {
+      const v = scalarValue(entry.value);
+      if (v !== undefined) out[entry.key] = v;
+    }
+  }
+  return out;
+}
+function needsList(job: Node): string[] {
+  const needs = mapGet(job, "needs");
+  if (!needs) return [];
+  if (needs.kind === "scalar") return needs.value.split(",").map(s => s.trim()).filter(Boolean);
+  return seqItems(needs).map(item => scalarValue(item) ?? "").filter(Boolean);
+}
+function runLines(job: Node): { step: Node; text: string }[] {
+  return seqItems(mapGet(job, "steps")).map(step => ({ step, text: scalarValue(mapGet(step, "run")) ?? "" }));
+}
+function isPublishInvocation(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.startsWith("#") || t.startsWith("echo ")) return false;
+  return /(?:^|[\s;|&("]|\$\()cargo\s+publish\b/.test(t) && !t.includes("::error::cargo publish");
+}
+function isRealPublishLine(line: string): boolean {
+  return isPublishInvocation(line) && !line.includes("--dry-run");
+}
+
+function validateReleasePolicy(tree: Node): string[] {
+  const errors: string[] = [];
+  const err = (m: string) => errors.push(m);
+  if (tree.kind !== "map") return ["release workflow root must be a mapping"];
+  const topPerms = mapGet(tree, "permissions");
+  if (scalarValue(mapGet(topPerms, "contents")) !== "read") err("top-level permissions.contents must be read");
+  if (topPerms?.kind === "map" && topPerms.entries.some(e => e.key === "id-token")) {
+    err("top-level permissions must not grant id-token");
+  }
+  const on = mapGet(tree, "on");
+  if (on?.kind !== "map") {
+    err("release trigger must be a mapping");
+  } else {
+    const push = mapGet(on, "push");
+    const tags = push ? seqItems(mapGet(push, "tags")).map(i => scalarValue(i)) : [];
+    if (!tags.includes("v*")) err("release trigger must include push tags v*");
+    if (!on.entries.some(e => e.key === "workflow_dispatch")) err("release trigger must include workflow_dispatch");
+  }
+  const jobs = mapGet(tree, "jobs");
+  if (jobs?.kind !== "map") return [...errors, "release jobs must be a mapping"];
+  const expectedJobs = ["audit-and-gates", "check-d1-wasm", "check-workspace", "publish", "version"];
+  const ids = jobs.entries.map(e => e.key).sort();
+  if (ids.join(",") !== expectedJobs.join(",")) {
+    err(`release jobs must be exactly ${expectedJobs.join(",")}, found ${ids.join(",")}`);
+  }
+  const jobOf = (id: string) => jobs.entries.find(e => e.key === id)?.value;
+  for (const entry of jobs.entries) {
+    const id = entry.key, job = entry.value;
+    if (job.kind !== "map") { err(`job ${id} must be a mapping`); continue; }
+    const perms = mapGet(job, "permissions");
+    const idToken = perms ? scalarValue(mapGet(perms, "id-token")) : undefined;
+    if (idToken !== undefined && idToken !== "write") err(`job ${id} id-token must be write when granted`);
+    const lines: string[] = [];
+    for (const r of runLines(job)) for (const line of r.text.split("\n")) lines.push(line);
+    const realPublish = lines.some(isRealPublishLine);
+    const privileged = idToken === "write" || realPublish;
+    if (privileged) {
+      if (id !== "publish") err(`only publish may hold id-token: write or run a real cargo publish (${id} does)`);
+      if (canonGuard(scalarValue(mapGet(job, "if")) ?? "") !== STRICT_GUARD) {
+        err(`privileged job ${id} must use the strict push+tag guard`);
+      }
+      const needs = needsList(job).sort();
+      if (needs.join(",") !== "audit-and-gates,check-d1-wasm,check-workspace,version") {
+        err(`privileged job ${id} must need exactly audit-and-gates,check-d1-wasm,check-workspace,version`);
+      }
+    }
+    for (const step of seqItems(mapGet(job, "steps"))) {
+      const uses = scalarValue(mapGet(step, "uses")) ?? "";
+      if (uses.startsWith("actions/checkout@")) {
+        if (scalarValue(mapGet(mapGet(step, "with"), "persist-credentials")) !== "false") {
+          err(`job ${id} checkout must set persist-credentials: false`);
+        }
+      }
+      if (uses === "./.github/actions/setup-rust" && (id === "publish" || id === "version")) {
+        if (scalarValue(mapGet(mapGet(step, "with"), "cache")) !== "false") {
+          err(`${id} setup-rust must set cache: "false"`);
+        }
+      }
+    }
+  }
+
+  const auditJob = jobOf("audit-and-gates");
+  if (auditJob?.kind === "map") {
+    if (mapGet(auditJob, "if")) err("audit-and-gates job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(auditJob, "permissions"), "id-token")) err("audit-and-gates job must not grant id-token");
+    const steps = seqItems(mapGet(auditJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-audit-tools")) {
+      err("audit-and-gates job must use ./.github/actions/setup-audit-tools");
+    }
+    const texts = runLines(auditJob);
+    const all = texts.map(t => t.text).join("\n");
+    if (!/vjs\s+\.github\/scripts\/check-action-pins\.vts/.test(all)) err("audit-and-gates must run check-action-pins.vts");
+    if (!/vjs\s+\.github\/scripts\/check-msrv\.vts/.test(all)) err("audit-and-gates must run check-msrv.vts");
+    if (!/vjs\s+eng\/version-consistency\.vts/.test(all)) err("audit-and-gates must run eng/version-consistency.vts");
+    if (!/vjs\s+test\s+eng\/package-preflight\.test\.vts/.test(all)) err("audit-and-gates must run eng/package-preflight.test.vts");
+    if (!/vjs\s+test\s+eng\/live-cloud\.test\.vts/.test(all)) err("audit-and-gates must run eng/live-cloud.test.vts");
+    if (!/vjs\s+\.github\/scripts\/publish-plan\.vts/.test(all)) err("audit-and-gates must run publish-plan.vts");
+    if (!/vjs\s+\.github\/scripts\/test-release-gates\.vts/.test(all)) err("audit-and-gates must run test-release-gates.vts");
+    if (!/cargo\s+fmt\b/.test(all)) err("audit-and-gates must run cargo fmt");
+    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all)) {
+      err("audit-and-gates must run locked cargo deny check");
+    }
+    if (!/cargo\s+audit\b/.test(all)) err("audit-and-gates must run cargo audit");
+    if (!/--deny\s+yanked/.test(all)) err("audit-and-gates must run cargo audit --deny yanked");
+    const preflightStep = texts.find(t => /vjs\s+eng\/package-preflight\.vts/.test(t.text));
+    if (!preflightStep) err("audit-and-gates must run vjs eng/package-preflight.vts");
+    else {
+      const stepEnv = envRecord(mapGet(preflightStep.step, "env"));
+      const jobEnv = envRecord(mapGet(auditJob, "env"));
+      if ((stepEnv.CARGO_TERM_COLOR ?? jobEnv.CARGO_TERM_COLOR) !== "never") {
+        err("audit-and-gates package-preflight must set CARGO_TERM_COLOR=never");
+      }
+    }
+  } else err("missing audit-and-gates job");
+
+  const workspaceJob = jobOf("check-workspace");
+  if (workspaceJob?.kind === "map") {
+    if (mapGet(workspaceJob, "if")) err("check-workspace job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(workspaceJob, "permissions"), "id-token")) err("check-workspace job must not grant id-token");
+    const steps = seqItems(mapGet(workspaceJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("check-workspace job must use ./.github/actions/setup-rust");
+    }
+    const all = runLines(workspaceJob).map(t => t.text).join("\n");
+    if (!/cargo\s+clippy\b/.test(all)) err("check-workspace must run cargo clippy");
+    if (!/cargo\s+test\b/.test(all)) err("check-workspace must run cargo test");
+    if (!/eng\/test-doctests\.sh/.test(all)) err("check-workspace must run eng/test-doctests.sh");
+    if (!/cargo\s+doc\b/.test(all)) err("check-workspace must run cargo doc");
+  } else err("missing check-workspace job");
+
+  const d1Job = jobOf("check-d1-wasm");
+  if (d1Job?.kind === "map") {
+    if (mapGet(d1Job, "if")) err("check-d1-wasm job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(d1Job, "permissions"), "id-token")) err("check-d1-wasm job must not grant id-token");
+    const steps = seqItems(mapGet(d1Job, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("check-d1-wasm job must use ./.github/actions/setup-rust");
+    }
+    const all = runLines(d1Job).map(t => t.text).join("\n");
+    if (!/wasm32-unknown-unknown/.test(all)) err("check-d1-wasm must target wasm32-unknown-unknown");
+    if (!/eng\/test-dbapi-d1\.sh/.test(all)) err("check-d1-wasm must run eng/test-dbapi-d1.sh");
+    if (!/eng\/check-d1-wasm-blocking\.vts/.test(all)) err("check-d1-wasm must run eng/check-d1-wasm-blocking.vts");
+  } else err("missing check-d1-wasm job");
+
+  const versionJob = jobOf("version");
+  if (versionJob?.kind === "map") {
+    if (canonGuard(scalarValue(mapGet(versionJob, "if")) ?? "") !== STRICT_GUARD) {
+      err("version job must use the strict push+tag guard");
+    }
+    const steps = seqItems(mapGet(versionJob, "steps"));
+    const checkout = steps.find(s => (scalarValue(mapGet(s, "uses")) ?? "").startsWith("actions/checkout@"));
+    if (!checkout) err("version job must check out");
+    else if (scalarValue(mapGet(mapGet(checkout, "with"), "fetch-depth")) !== "0") {
+      err("version job checkout must set fetch-depth: 0");
+    }
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("version job must use the pinned local setup-rust action");
+    }
+    const lineage = steps.filter(s => (scalarValue(mapGet(s, "run")) ?? "").includes("git merge-base --is-ancestor"));
+    if (!lineage.length) err("version job must verify dev ancestry");
+    for (const step of lineage) {
+      const run = scalarValue(mapGet(step, "run")) ?? "";
+      if (!run.includes("git fetch --no-tags origin dev")) err("version lineage step must fetch origin dev");
+      if (!run.includes("origin/dev")) err("version lineage step must test ancestry against origin/dev");
+      if (!run.includes("git cat-file -t") || !run.includes("refs/tags/$TAG")) {
+        err("version job must check the tag object type with git cat-file -t");
+      }
+      if (!run.includes('"$tag_type" != "tag"')) err("version job must require an annotated tag (type tag)");
+      if (!run.includes('refs/tags/$TAG^{commit}')) err("version job must peel refs/tags/$TAG^{commit}");
+      if (!run.includes('"$tagged_commit" != "$GITHUB_SHA"')) {
+        err("version job must require the peeled tag commit to equal GITHUB_SHA");
+      }
+      if (envRecord(mapGet(step, "env")).TAG !== "${{ github.ref_name }}") {
+        err("version lineage step must receive TAG from github.ref_name");
+      }
+    }
+    const tagStep = steps.find(s => (scalarValue(mapGet(s, "run")) ?? "").includes("check-release-tag.vts"));
+    if (!tagStep) err("version job must run check-release-tag.vts");
+    else if (envRecord(mapGet(tagStep, "env")).TAG !== "${{ github.ref_name }}") {
+      err("version tag step must receive TAG from github.ref_name");
+    }
+  } else err("missing version job");
+
+  const publishJob = jobOf("publish");
+  if (publishJob?.kind === "map") {
+    if (canonGuard(scalarValue(mapGet(publishJob, "if")) ?? "") !== STRICT_GUARD) {
+      err("publish job must use the strict push+tag guard");
+    }
+    if (needsList(publishJob).sort().join(",") !== "audit-and-gates,check-d1-wasm,check-workspace,version") {
+      err("publish job must need version, audit-and-gates, check-workspace, and check-d1-wasm");
+    }
+    if (mapGet(publishJob, "environment")) err("publish job must not set a GitHub environment");
+    if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "id-token")) !== "write") {
+      err("publish job must grant id-token: write");
+    }
+    if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "contents")) !== "read") {
+      err("publish job permissions.contents must be read");
+    }
+    if (envRecord(mapGet(publishJob, "env")).CARGO_TERM_COLOR !== "never") {
+      err("publish job must set CARGO_TERM_COLOR=never");
+    }
+    const steps = seqItems(mapGet(publishJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("publish job must use the pinned local setup-rust action");
+    }
+    const authIdx = steps.findIndex(s => (scalarValue(mapGet(s, "uses")) ?? "").startsWith("rust-lang/crates-io-auth-action@"));
+    if (authIdx < 0) err("publish job must exchange OIDC via crates-io-auth-action");
+    let real = 0, dry = 0, sparseNeOt = false;
+    steps.forEach((step, idx) => {
+      const run = scalarValue(mapGet(step, "run")) ?? "";
+      if (run.includes("https://index.crates.io/ne/ot/$package")) sparseNeOt = true;
+      for (const line of run.split("\n")) {
+        if (isPublishInvocation(line)) {
+          if (line.includes("--dry-run")) dry++;
+          else {
+            real++;
+            if (idx < authIdx) err("real cargo publish must come after the OIDC auth step");
+            if (!line.includes("--locked")) err("real cargo publish must use --locked");
+            if (!line.includes("--no-verify")) err("real cargo publish must use --no-verify");
+            if (!line.includes("CARGO_TERM_COLOR=never")) err("real cargo publish must set CARGO_TERM_COLOR=never");
+          }
+        }
+        if (/cargo\s+package\b/.test(line)) {
+          if (!line.includes("--locked")) err("publish-job cargo package must use --locked");
+          if (!line.includes("--no-verify")) err("publish-job cargo package must use --no-verify");
+          if (!line.includes("CARGO_TERM_COLOR=never")) err("publish-job cargo package must set CARGO_TERM_COLOR=never");
+        }
+      }
+    });
+    if (!sparseNeOt) err("publish job must probe https://index.crates.io/ne/ot/$package");
+    if (real !== 1) err(`publish job must contain exactly one real cargo publish, found ${real}`);
+    if (dry !== 0) err("publish job must not contain a dry-run publish");
+  } else err("missing publish job");
+  return errors;
+}
 
 const root = resolve(".");
 const temp = process.env.TMPDIR || process.env.RUNNER_TEMP || join(root, "target", "release-gates-tmp");
@@ -29,14 +288,33 @@ function fixture(label: string, text: string, expected = 1): void {
 }
 try {
   check("real repo pins", ["vjs", ".github/scripts/check-action-pins.vts"], 0);
-  const realYaml = command(["find", ".github", "-type", "f"]);
-  if (!realYaml.success || realYaml.text().trim().split("\n").filter(path => /\.ya?ml$/.test(path)).length !== 7)
-    throw new Error("expected seven real workflow/composite YAML files");
-  const usesLines = command(["grep", "-R", "-h", "uses:", ".github"]);
-  const externalRefs = usesLines.text().split("\n").filter(line =>
-    /uses:\s*[^./\s][^\s]*@[0-9a-f]{40}\s+#/.test(line));
-  if (!usesLines.success || externalRefs.length !== 30)
-    throw new Error("expected 30 real external action references");
+  const realFiles: string[] = [];
+  for (const name of readdirSync(join(root, ".github/workflows")).sort()) {
+    if (/\.ya?ml$/.test(name)) realFiles.push(join(root, ".github/workflows", name));
+  }
+  for (const name of readdirSync(join(root, ".github/actions")).sort()) {
+    if (existsSync(join(root, ".github/actions", name, "action.yml"))) {
+      realFiles.push(join(root, ".github/actions", name, "action.yml"));
+    }
+  }
+  if (realFiles.length !== 8) {
+    throw new Error(`expected 8 workflow/composite YAML files, got ${realFiles.length}`);
+  }
+  let realPins = 0;
+  const countUses = (node: Node): void => {
+    if (node.kind === "scalar") return;
+    if (node.kind === "seq") { node.items.forEach(countUses); return; }
+    for (const e of node.entries) {
+      if (e.key === "uses" && e.value.kind === "scalar") {
+        const v = e.value.value;
+        if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/.test(v) ||
+            /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/.test(v)) realPins++;
+      }
+      countUses(e.value);
+    }
+  };
+  for (const f of realFiles) countUses(parseYaml(readFileSync(f, "utf8")));
+  if (realPins !== 34) throw new Error(`expected 34 external action references, got ${realPins}`);
   count++;
   const workflow = (steps: string) => `name: fixture
 on: push
@@ -271,9 +549,67 @@ jobs:
   count++;
 
   const release = readFileSync(".github/workflows/release.yml", "utf8");
-  const guard = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
-  if (release.split(guard).length !== 3 || !release.includes('cache: "false"') ||
-      !release.includes("needs: [check, version]")) throw new Error("release guards regressed");
+  const releaseTree = parseYaml(release);
+  const realErrors = validateReleasePolicy(releaseTree);
+  if (realErrors.length) throw new Error(`release policy failed:\n${realErrors.join("\n")}`);
+  count++;
+
+  const strictGuardText = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+  const policyFails = (label: string, mutated: string) => {
+    if (mutated === release) throw new Error(`${label}: mutation had no effect`);
+    if (!validateReleasePolicy(parseYaml(mutated)).length) throw new Error(`${label}: mutation was not rejected`);
+    count++;
+  };
+  policyFails("guard weakened to tag-only",
+    release.replaceAll(strictGuardText, "startsWith(github.ref, 'refs/tags/v')"));
+  policyFails("guard weakened to push-only",
+    release.replaceAll(strictGuardText, "github.event_name == 'push'"));
+  policyFails("publish needs dropped version",
+    release.replace("needs: [version, audit-and-gates, check-workspace, check-d1-wasm]", "needs: [audit-and-gates, check-workspace, check-d1-wasm]"));
+  policyFails("publish needs dropped audit-and-gates",
+    release.replace("needs: [version, audit-and-gates, check-workspace, check-d1-wasm]", "needs: [version, check-workspace, check-d1-wasm]"));
+  policyFails("publish needs dropped check-workspace",
+    release.replace("needs: [version, audit-and-gates, check-workspace, check-d1-wasm]", "needs: [version, audit-and-gates, check-d1-wasm]"));
+  policyFails("publish needs dropped check-d1-wasm",
+    release.replace("needs: [version, audit-and-gates, check-workspace, check-d1-wasm]", "needs: [version, audit-and-gates, check-workspace]"));
+  policyFails("id-token downgraded", release.replace("id-token: write", "id-token: read"));
+  policyFails("publish cache enabled",
+    release.replace(
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "false"\n\n      - uses: ./.github/actions/setup-vjs\n\n      - name: Exchange the OIDC token',
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "true"\n\n      - uses: ./.github/actions/setup-vjs\n\n      - name: Exchange the OIDC token',
+    ));
+  policyFails("setup-audit-tools removed",
+    release.replace("- uses: ./.github/actions/setup-audit-tools", "- run: echo skip"));
+  policyFails("persist-credentials enabled",
+    release.replace("persist-credentials: false", "persist-credentials: true"));
+  policyFails("real publish unlocked",
+    release.replace('cargo publish -p "$package" --locked --no-verify', 'cargo publish -p "$package" --no-verify'));
+  policyFails("real publish omits no-verify",
+    release.replace('cargo publish -p "$package" --locked --no-verify', 'cargo publish -p "$package" --locked'));
+  policyFails("dev ancestry fetch removed", release.replace("git fetch --no-tags origin dev", "true # no fetch"));
+  policyFails("annotated tag check removed", release.replace("git cat-file -t", "git cat-file -p"));
+  policyFails("deny gate removed", release.replace("cargo deny --locked check", "true # skip deny"));
+  policyFails("audit deny yanked removed", release.replace("--deny yanked", ""));
+  policyFails("sparse-index prefix mutated",
+    release.replace("https://index.crates.io/ne/ot/$package", "https://index.crates.io/va/el/$package"));
+  policyFails("push tag trigger widened", release.replace('tags: ["v*"]', 'tags: ["*"]'));
+
+  const clone = (): any => JSON.parse(JSON.stringify(releaseTree));
+  for (const preJobId of ["audit-and-gates", "check-workspace", "check-d1-wasm"]) {
+    const tree = clone();
+    const jobsNode = mapGet(tree, "jobs")!;
+    const targetNode = jobsNode.entries.find((e: any) => e.key === preJobId)!.value;
+    targetNode.entries.push({
+      key: "permissions",
+      value: {
+        kind: "map", line: 1,
+        entries: [{ key: "id-token", value: { kind: "scalar", value: "write", line: 1, comment: "" }, line: 1 }],
+      },
+      line: 1,
+    });
+    if (!validateReleasePolicy(tree).length) throw new Error(`AST mutation: ${preJobId} id-token write not rejected`);
+    count++;
+  }
   for (const [event, ref, expected] of [
     ["push", "refs/heads/dev", false], ["workflow_dispatch", "refs/tags/v0.1.0", false],
     ["push", "refs/tags/v0.1.0", true],
@@ -304,6 +640,18 @@ jobs:
     "check-action-pins", "test-release-gates"])
     copyFileSync(join(root, `.github/scripts/${name}.vts`), join(copy, `.github/scripts/${name}.vts`));
   copyFileSync(join(root, ".github/scripts/lib/yaml12.vts"), join(copy, ".github/scripts/lib/yaml12.vts"));
+  for (const name of readdirSync(join(root, ".github/workflows"))) {
+    if (/\.ya?ml$/.test(name)) {
+      copyFileSync(join(root, ".github/workflows", name), join(copy, ".github/workflows", name));
+    }
+  }
+  for (const name of readdirSync(join(root, ".github/actions"))) {
+    const srcAction = join(root, ".github/actions", name, "action.yml");
+    if (existsSync(srcAction)) {
+      mkdirSync(join(copy, ".github/actions", name), { recursive: true });
+      copyFileSync(srcAction, join(copy, ".github/actions", name, "action.yml"));
+    }
+  }
   mkdirSync(join(copy, "eng/lib"), { recursive: true });
   for (const name of ["package-preflight", "toml"])
     copyFileSync(join(root, `eng/lib/${name}.vts`), join(copy, `eng/lib/${name}.vts`));
