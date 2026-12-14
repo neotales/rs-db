@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-14
+
+### Fixed
+
+- Allow `ABORT` in SQLite-family (`Sqlite`, `LibSql`, `D1`) `trusted_sql::preflight`
+  so `RAISE(ABORT, ...)` triggers and `ON CONFLICT ABORT` DDL clauses pass
+  validation, while keeping `ABORT` rejected on non-SQLite dialects and
+  keeping `COMMIT`, `ROLLBACK`, and `SAVEPOINT` blocked across all dialects.
+
 ## [0.1.0] - 2026-12-14
 
 This release graduates all 24 workspace crates from `0.0.0-alpha.5` to the
@@ -96,4 +105,5 @@ This release graduates all 24 workspace crates from `0.0.0-alpha.5` to the
   implement effect-free `preflight_trusted_script` and, where supporting
   FK-off rebuilds, the documented session-invalidation hooks.
 
+[0.1.1]: https://github.com/neotales/rs-db/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/neotales/rs-db/compare/v0.0.0-alpha.5...v0.1.0

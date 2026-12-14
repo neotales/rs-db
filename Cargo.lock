@@ -1892,7 +1892,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "futures-core",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-clickhouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-d1"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-core",
  "neotales-dbapi",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-libsql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mariadb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mysql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-resilience"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "neotales-dbapi",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "log",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "neotales-dbapi",
  "rcgen",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-klickhouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bb8",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-libsql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-clickhouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "neotales-dbapi",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-libsql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "neotales-dbapi",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mariadb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "neotales-dbapi",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mysql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "neotales-dbapi",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-postgres",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-mysql-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2280,7 +2280,7 @@ checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "neotales-tokio-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "byteorder",

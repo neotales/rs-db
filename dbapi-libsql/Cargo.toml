@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-libsql"
 description = "Remote libSQL/Turso provider for neotales-dbapi"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,16 +21,16 @@ name = "turso_cloud"
 required-features = ["cloud-vetting"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.1.0" }
-libsql = { package = "neotales-libsql", path = "../libsql", version = "=0.1.0", default-features = false, features = ["remote", "tls"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.1" }
+libsql = { package = "neotales-libsql", path = "../libsql", version = "=0.1.1", default-features = false, features = ["remote", "tls"] }
 tokio.workspace = true
 tracing = "0.1"
 url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.0" }
-neotales-dbapi = { path = "../dbapi", version = "=0.1.0", features = ["model-macros"] }
+neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.1" }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.1", features = ["model-macros"] }
 base64 = "0.23"
 ring = "0.17"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }

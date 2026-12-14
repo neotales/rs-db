@@ -1,7 +1,7 @@
 [package]
 name = "neotales-dbapi-mssql"
 description = "SQL Server provider for neotales-dbapi backed by pure-Rust tiberius"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ keywords = ["database", "sql", "mssql", "asynchronous"]
 categories = ["database", "asynchronous"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.1.0", features = ["pool"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.1", features = ["pool"] }
 futures-util.workspace = true
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
@@ -25,7 +25,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-neotales-dbapi = { path = "../dbapi", version = "=0.1.0", features = ["model-macros"] }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.1", features = ["model-macros"] }
 getrandom.workspace = true
 testcontainers = "=0.28.0"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
