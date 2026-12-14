@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 dependencies = [
  "futures-core",
  "neotales-dbapi-macros",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-macros"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
