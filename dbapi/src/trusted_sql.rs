@@ -439,7 +439,6 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 if [
                     "COMMIT",
                     "ROLLBACK",
-                    "ABORT",
                     "SAVEPOINT",
                     "DELIMITER",
                     "SET_CONFIG",
@@ -448,6 +447,11 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 .iter()
                 .any(|w| is(w))
                 {
+                    return Err(invalid());
+                }
+                // `ABORT` is PostgreSQL transaction control, whereas SQLite-family dialects only
+                // use it in `RAISE(ABORT, ...)` triggers and `ON CONFLICT ABORT` DDL clauses.
+                if !is_sqlite_family(dialect) && is("ABORT") {
                     return Err(invalid());
                 }
                 if !is_sqlite_family(dialect) && is("LOAD_EXTENSION") {
@@ -748,5 +752,46 @@ mod tests {
         assert!(preflight(r"SELECT `a\`b`", Dialect::ClickHouse).is_ok());
         assert!(preflight(r"SELECT `a\`b`; COMMIT", Dialect::ClickHouse).is_err());
         assert!(preflight(r"SELECT `a\`", Dialect::ClickHouse).is_err());
+    }
+
+    #[test]
+    fn sqlite_family_abort_clauses_pass_while_tx_control_remains_blocked() {
+        for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+            for sql in [
+                "CREATE TRIGGER auth_audit_no_update BEFORE UPDATE ON auth_audit BEGIN SELECT RAISE(ABORT,'append-only'); END;",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT ABORT);",
+            ] {
+                assert!(preflight(sql, dialect).is_ok(), "{dialect:?}: {sql}");
+            }
+            for sql in [
+                "COMMIT",
+                "ROLLBACK",
+                "SAVEPOINT",
+                "SELECT 1; COMMIT",
+                "SELECT 1; ROLLBACK",
+                "SELECT 1; SAVEPOINT sp",
+            ] {
+                assert_eq!(
+                    preflight(sql, dialect).unwrap_err().kind(),
+                    ErrorKind::InvalidArgument,
+                    "{dialect:?}: {sql}"
+                );
+            }
+        }
+        for dialect in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::MariaDb,
+            Dialect::Mssql,
+            Dialect::ClickHouse,
+        ] {
+            for sql in ["ABORT", "SELECT 1; ABORT WORK", "ABORT TRANSACTION"] {
+                assert_eq!(
+                    preflight(sql, dialect).unwrap_err().kind(),
+                    ErrorKind::InvalidArgument,
+                    "{dialect:?}: {sql}"
+                );
+            }
+        }
     }
 }

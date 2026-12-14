@@ -127,3 +127,83 @@ async fn verify_driver_trigger(path: &str) {
         }
     }
 }
+
+#[tokio::test]
+async fn append_only_raise_abort_trigger_migrates_and_blocks_update() {
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+        .await
+        .unwrap();
+    let trigger_migration = SchemaMigration::for_dialect(1, "auth_audit", |driver, b| {
+        assert!(driver.is_sqlite());
+        Ok(b.create("auth_audit", |t| {
+            t.id();
+            t.text("event");
+        })
+        .dialect_sql(DialectSql::new().sqlite(
+            "CREATE TRIGGER auth_audit_no_update BEFORE UPDATE ON auth_audit BEGIN SELECT RAISE(ABORT, 'append-only'); END;",
+        )))
+    })
+    .with_down_for_dialect(|_, b| {
+        Ok(b.op(DropTrigger::new("auth_audit_no_update"))
+            .drop("auth_audit"))
+    })
+    .compile(SchemaDialect::Sqlite)
+    .unwrap();
+    let conflict_migration = Migration::new(
+        2,
+        "conflict_abort",
+        "CREATE TABLE conflict_abort_items (id INTEGER PRIMARY KEY ON CONFLICT ABORT, label TEXT NOT NULL);",
+        Some("DROP TABLE conflict_abort_items;".to_owned()),
+    )
+    .unwrap();
+    let migrations = Migrations::new(vec![trigger_migration, conflict_migration]).unwrap();
+    let backend = SqliteBackend::new("_driver_history", 500).unwrap();
+    backend
+        .up(
+            &pool,
+            "auth_audit",
+            &migrations,
+            "append-only-v1",
+            &["auth_audit", "auth_audit_no_update", "conflict_abort_items"],
+        )
+        .await
+        .unwrap();
+
+    let mut session = pool.acquire_async().await.unwrap();
+    session
+        .execute_async(
+            "INSERT INTO auth_audit (id, event) VALUES (1, 'created')",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    let update_err = session
+        .execute_async(
+            "UPDATE auth_audit SET event = 'tampered' WHERE id = 1",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(update_err.kind(), neotales_dbapi::ErrorKind::Constraint);
+    let row = session
+        .fetch_one_async(
+            "SELECT event FROM auth_audit WHERE id = 1",
+            QueryOptions::new().limit(RowLimit::ONE),
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.read_at::<String>(0).unwrap(), "created");
+    drop(session);
+
+    backend
+        .down(
+            &pool,
+            "auth_audit",
+            &migrations,
+            "append-only-v1",
+            2,
+            &["auth_audit", "auth_audit_no_update", "conflict_abort_items"],
+        )
+        .await
+        .unwrap();
+}
