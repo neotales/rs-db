@@ -178,9 +178,11 @@ test("reserves, timeout, uncertain writes and failed teardown fail closed", () =
 });
 test("automated CI and release cannot reach hosted jobs or cloud secrets", () => {
   for (const name of ["ci", "release"]) {
-    const text = read(`.github/workflows/${name}.yml`).replace("vjs test eng/live-cloud.test.vts", "");
+    const text = read(`.github/workflows/${name}.yml`)
+      .replace("vjs test eng/live-cloud.test.vts", "")
+      .replace("dbapi-d1/hosted-vetting/Cargo.lock", "");
     assert.ok(!/live-(?:cloud|turso|d1)|hosted-vetting|rs-db-vet-|TURSO_DATABASE_URL|TURSO_AUTH_TOKEN|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|D1_DATABASE_ID/i.test(text));
-    // The only exception is the explicitly offline test filename.
+    // The only exceptions are the explicitly offline test filename and the read-only lockfile audited by cargo audit.
   }
   assert.ok(read(".github/workflows/ci.yml").includes("vjs eng/d1-hosted-offline.vts"));
   const offline = read("eng/d1-hosted-offline.vts");
