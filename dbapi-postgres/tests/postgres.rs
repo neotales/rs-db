@@ -79,10 +79,14 @@ async fn public_types_nulls_bounds_and_native_positions() {
     let pool = pool(2);
     let erased: &dyn Pool = &pool;
     let mut session = erased.acquire_async().await.unwrap();
-    session
-        .execute_trusted_script_async("-- empty script is a completed no-op", options())
-        .await
-        .unwrap();
+    assert_eq!(
+        session
+            .execute_trusted_script_async("-- empty script is rejected", options())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
     let values = [
         Parameter::new(DbType::Bool, Value::Bool(true)).unwrap(),
         integer(i64::MIN),
@@ -162,12 +166,12 @@ async fn public_types_nulls_bounds_and_native_positions() {
         (
             "SELECT '界'::text AS \"é\" FROM generate_series(1,2)",
             RowLimit::new(2, 9).unwrap(),
-            ErrorKind::Overflow,
+            ErrorKind::WriteOutcomeUnknown,
         ),
         (
             "SELECT 1::bigint AS n FROM generate_series(1,2)",
             RowLimit::new(1, 100).unwrap(),
-            ErrorKind::Overflow,
+            ErrorKind::WriteOutcomeUnknown,
         ),
         (
             "SELECT 'NaN'::float8",
@@ -193,10 +197,20 @@ async fn public_session_drop_resets_and_reuses_same_connection() {
     let pool = pool(1);
     let mut session = (&pool as &dyn Pool).acquire_async().await.unwrap();
     let original = pid(&mut *session).await;
-    session.execute_trusted_script_async(
-        "CREATE TEMP TABLE public_reset(v bigint); SET application_name='public_reset'; SELECT pg_advisory_lock(75823391)",
-        options(),
-    ).await.unwrap();
+    session
+        .execute_async("CREATE TEMP TABLE public_reset(v bigint)", options())
+        .await
+        .unwrap();
+    session
+        .execute_async("SELECT pg_advisory_lock(75823391)", options())
+        .await
+        .unwrap();
+    // Session directives are forbidden in trusted scripts. This explicit
+    // diagnostic statement sets up the session state reset must clear.
+    session
+        .execute_async("SET application_name='public_reset'", options())
+        .await
+        .unwrap();
     drop(session);
     pool.wait_for_cleanup().await.unwrap();
     let mut session = pool.acquire_async().await.unwrap();
@@ -624,14 +638,14 @@ async fn public_sql_bind_notice_error_and_cleanup_never_log_or_change_callers_lo
         .await
         .unwrap();
     let mut tx = session.begin_async(TxOptions::default()).await.unwrap();
-    tx.execute_trusted_script_async(
+    tx.execute_async(
         "DO $$ BEGIN RAISE WARNING 'public_notice_canary'; END $$",
         options(),
     )
     .await
     .unwrap();
     let error = tx
-        .execute_trusted_script_async(
+        .execute_async(
             "DO $$ BEGIN RAISE EXCEPTION 'public_error_canary'; END $$",
             options(),
         )
@@ -759,10 +773,7 @@ async fn public_sqlstate_categories_and_unknown_write_are_preserved() {
         let sql = format!(
             "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE='{code}', MESSAGE='public_sqlstate_canary'; END $$"
         );
-        let error = session
-            .execute_trusted_script_async(&sql, options())
-            .await
-            .unwrap_err();
+        let error = session.execute_async(&sql, options()).await.unwrap_err();
         assert_eq!(error.kind(), expected);
         assert!(std::error::Error::source(&error).is_none());
         assert!(!format!("{error:?} {error}").contains("public_sqlstate_canary"));

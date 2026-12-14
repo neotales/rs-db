@@ -388,7 +388,10 @@ async fn transaction_row_limit_failure_discards_and_cannot_commit() {
         .await
         .unwrap_err()
         .kind(),
-        ErrorKind::Overflow
+        // The row cap interrupts a dispatched statement before authoritative
+        // completion. Even SELECT may call writing functions; no prefix-based
+        // read-only inference can turn that into a confirmed local overflow.
+        ErrorKind::WriteOutcomeUnknown
     );
     assert_eq!(tx.commit().await.unwrap_err().kind(), ErrorKind::Connection);
     capacity(&pool).await;

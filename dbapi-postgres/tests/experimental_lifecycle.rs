@@ -1,4 +1,7 @@
 //! Faults at the wire boundary exercise production cleanup, with no pool hooks.
+#[path = "support/initializer.rs"]
+mod initializer;
+
 use std::{sync::Arc, time::Duration};
 
 use neotales_dbapi_postgres::experimental::{Config, Error, Pool, Profile};
@@ -10,6 +13,10 @@ use tokio::{
 };
 
 fn pool(port: u16) -> Pool {
+    pool_with_deadline(port, Duration::from_millis(700))
+}
+
+fn pool_with_deadline(port: u16, deadline: Duration) -> Pool {
     let mut config = Config::new();
     config
         .host("127.0.0.1")
@@ -19,7 +26,7 @@ fn pool(port: u16) -> Pool {
     Pool::loopback_plaintext_for_tests(
         config,
         1,
-        Profile::normal(Duration::from_millis(700), Duration::from_millis(100)).unwrap(),
+        Profile::normal(deadline, Duration::from_millis(100)).unwrap(),
     )
     .unwrap()
 }
@@ -65,7 +72,12 @@ async fn startup_deadline_drops_socket_and_restores_capacity() {
 #[tokio::test]
 async fn rejected_initializer_drops_worker_without_test_injection() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let pool = pool(listener.local_addr().unwrap().port());
+    // This tests rejection, not the startup deadline. Allow slow CI scheduling
+    // without weakening the short deadline used by the timeout test.
+    let pool = pool_with_deadline(
+        listener.local_addr().unwrap().port(),
+        Duration::from_secs(10),
+    );
     let peer = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         startup(&mut socket).await;
@@ -76,16 +88,7 @@ async fn rejected_initializer_drops_worker_without_test_injection() {
             ])
             .await
             .unwrap();
-        let mut received = Vec::new();
-        let mut buffer = [0; 4096];
-        while !received
-            .windows(b"set_config".len())
-            .any(|b| b == b"set_config")
-        {
-            let n = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(n, 0);
-            received.extend_from_slice(&buffer[..n]);
-        }
+        initializer::read_initializer(&mut socket).await;
         let message = b"SERROR\0CXX000\0Minitializer_server_canary\0\0";
         socket.write_u8(b'E').await.unwrap();
         socket
@@ -94,7 +97,8 @@ async fn rejected_initializer_drops_worker_without_test_injection() {
             .unwrap();
         socket.write_all(message).await.unwrap();
         socket.write_all(&[b'Z', 0, 0, 0, 5, b'I']).await.unwrap();
-        // The driver may have already queued Sync; drain it before checking EOF.
+        let mut buffer = [0; 4096];
+        // Drain any driver cleanup messages before checking EOF.
         while socket.read(&mut buffer).await.unwrap() != 0 {}
     });
     let error = pool.acquire().await.unwrap_err();

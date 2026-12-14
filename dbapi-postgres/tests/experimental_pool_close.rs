@@ -1,4 +1,7 @@
 //! Regressions for shutdown while an acquisition is initializing.
+#[path = "support/initializer.rs"]
+mod initializer;
+
 use neotales_dbapi_postgres::experimental as pool;
 
 use std::{
@@ -71,16 +74,8 @@ async fn close_interrupts_fresh_connection_initializer() {
             ])
             .await
             .unwrap();
-        let mut bytes = Vec::new();
+        initializer::read_initializer(&mut socket).await;
         let mut buffer = [0u8; 1024];
-        while !bytes
-            .windows(b"set_config".len())
-            .any(|b| b == b"set_config")
-        {
-            let n = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(n, 0);
-            bytes.extend_from_slice(&buffer[..n]);
-        }
         blocked_tx.send(()).unwrap();
         loop {
             if socket.read(&mut buffer).await.unwrap() == 0 {

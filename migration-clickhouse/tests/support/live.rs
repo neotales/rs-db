@@ -567,13 +567,34 @@ async fn run_sql(provider: &ClickHousePoolProvider, sql: &str) {
         .filter(|part| !part.is_empty())
     {
         session
-            .fetch_all_async(
-                statement,
-                QueryOptions::new().limit(RowLimit::new(1, 1024).unwrap()),
-            )
+            .execute_no_count(statement, QueryOptions::new())
             .await
             .unwrap();
     }
+}
+
+// ALTER and OPTIMIZE are intentionally outside the provider's CREATE/DROP/INSERT
+// allowlist. Only fixture administration uses the container's native CLI; never
+// widen the production SQL guard just to construct drift or force a merge.
+fn run_admin_sql(container: &ContainerAsync<GenericImage>, sql: &str) {
+    let operation = phase::begin(Phase::FixtureExecute);
+    let output = Command::new("docker")
+        .args([
+            "exec",
+            container.id(),
+            "sh",
+            "-c",
+            "exec clickhouse-client --password \"$CLICKHOUSE_PASSWORD\" --query \"$1\"",
+            "fixture-admin",
+            sql,
+        ])
+        .output()
+        .expect("fixture administration");
+    assert!(
+        output.status.success(),
+        "fixture administration failed; details withheld"
+    );
+    operation.ok();
 }
 
 async fn scalar(provider: &ClickHousePoolProvider, sql: &str) -> i64 {
@@ -871,7 +892,7 @@ async fn enabled_contract() {
     stage!(Untracked, untracked_objects_are_rejected(&provider));
     stage!(Unowned, unowned_lookalikes_are_rejected(&provider));
     stage!(PartialLedger, partial_ledgers_are_rejected(&provider));
-    stage!(SchemaDrift, schema_drift_is_rejected(&provider));
+    stage!(SchemaDrift, schema_drift_is_rejected(&provider, &container));
     stage!(
         EngineDrift,
         engine_and_key_drift_is_rejected_before_migration(&provider)
@@ -2269,7 +2290,10 @@ async fn partial_ledgers_are_rejected(provider: &ClickHousePoolProvider) {
     run_sql(provider, "DROP TABLE nt_partial").await;
 }
 
-async fn schema_drift_is_rejected(provider: &ClickHousePoolProvider) {
+async fn schema_drift_is_rejected(
+    provider: &ClickHousePoolProvider,
+    container: &ContainerAsync<GenericImage>,
+) {
     let backend = backend_for("nt_drift", Duration::from_secs(5));
     run_sql(
         provider,
@@ -2280,7 +2304,7 @@ async fn schema_drift_is_rejected(provider: &ClickHousePoolProvider) {
         .initialize_module(provider, "app", "binding-v1", &[])
         .await
         .unwrap();
-    run_sql(provider, "ALTER TABLE nt_drift ADD COLUMN extra String").await;
+    run_admin_sql(container, "ALTER TABLE nt_drift ADD COLUMN extra String");
     let error = backend.state(provider, "app").await.unwrap_err();
     assert!(
         matches!(error, Error::History(HistoryReason::IncompatibleLedger)),
@@ -3209,7 +3233,7 @@ async fn server_restart_after_down_tombstone(
         tombstone_revision,
         "the non-FINAL maximum remains available to the revision allocator"
     );
-    run_sql(&provider, "OPTIMIZE TABLE nt_restart_down FINAL").await;
+    run_admin_sql(container, "OPTIMIZE TABLE nt_restart_down FINAL");
     assert_eq!(
         scalar(&provider, "SELECT toInt64(maxIf(revision, is_deleted=1)) AS value FROM nt_restart_down WHERE module='app'").await,
         tombstone_revision,

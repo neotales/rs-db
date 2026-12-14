@@ -588,7 +588,8 @@ async fn aggregate_limits_exact_boundaries_and_strict_result_types() {
     ] {
         let mut lease = fresh().await;
         let error = lease.fetch(sql, &[], limit).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Overflow);
+        // Streaming bounds stop after dispatch, before authoritative completion.
+        assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
         assert_eq!(lease.recycle().await, Err(Error::Poisoned));
     }
     for (sql, limit) in [

@@ -73,6 +73,10 @@ require withholding capacity indefinitely or an independent, authoritative
 server-side admission/termination mechanism. This pool implements neither.
 
 The old test-only reset pause and initializer injection have been removed.
+`initializer.rs` consumes the first initializer's complete Parse/Describe/Sync
+frames for synthetic rejection and fresh-connection shutdown tests. That query
+checks `standard_conforming_strings`; waiting for the later `set_config` without
+answering this preparation deadlocks until the acquisition deadline.
 `experimental_lifecycle.rs` uses wire peers/proxies to reject initialization or
 withhold `DISCARD ALL` after rollback, testing reset cancellation, deadline, and
 close wakeups against the compiled implementation. It does not simulate every
