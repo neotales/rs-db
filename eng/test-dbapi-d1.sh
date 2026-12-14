@@ -4,7 +4,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-host_output=$(cargo test -p neotales-dbapi-d1 --all-targets 2>&1)
+if host_output=$(cargo test -p neotales-dbapi-d1 --all-targets 2>&1); then
+  :
+else
+  status=$?
+  printf '%s\n' "$host_output" >&2
+  exit "$status"
+fi
 printf '%s\n' "$host_output"
 grep -Fq 'test codec::tests::json_numbers_outside_javascript_safe_integer_range_are_rejected ... ok' \
   <<<"$host_output"
@@ -31,10 +37,16 @@ grep -Fq 'test paging::tests::an_exact_row_budget_with_a_continuation_fails_clos
 grep -Fq 'test paging::tests::a_materializer_error_is_terminal_and_not_retried ... ok' \
   <<<"$host_output"
 
-wasm_output=$(
+if wasm_output=$(
   CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
     cargo test --target wasm32-unknown-unknown -p neotales-dbapi-d1 2>&1
-)
+); then
+  :
+else
+  status=$?
+  printf '%s\n' "$wasm_output" >&2
+  exit "$status"
+fi
 printf '%s\n' "$wasm_output"
 grep -Fq 'test codec::tests::actual_js_number_representation_is_checked_before_conversion ... ok' \
   <<<"$wasm_output"
