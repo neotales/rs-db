@@ -106,6 +106,7 @@ impl Error {
 }
 
 #[cfg(feature = "core")]
+#[allow(unsafe_code)] // SAFETY: callers provide live SQLite handles, as documented at each site below.
 pub(crate) fn error_from_handle(raw: *mut libsql_sys::ffi::sqlite3) -> String {
     // SAFETY: callers pass the live SQLite handle associated with the failing operation.
     let errmsg = unsafe { libsql_sys::ffi::sqlite3_errmsg(raw) };
@@ -113,12 +114,14 @@ pub(crate) fn error_from_handle(raw: *mut libsql_sys::ffi::sqlite3) -> String {
 }
 
 #[cfg(feature = "core")]
+#[allow(unsafe_code)] // SAFETY: caller supplies a live SQLite database handle.
 pub(crate) fn extended_error_code(raw: *mut libsql_sys::ffi::sqlite3) -> std::ffi::c_int {
     // SAFETY: callers pass a live SQLite database handle.
     unsafe { libsql_sys::ffi::sqlite3_extended_errcode(raw) }
 }
 
 #[cfg(feature = "core")]
+#[allow(unsafe_code)] // SAFETY: SQLite guarantees static text for every result code.
 pub fn error_from_code(code: i32) -> String {
     // SAFETY: sqlite3_errstr accepts any result code and returns static text.
     let errmsg = unsafe { libsql_sys::ffi::sqlite3_errstr(code) };
@@ -126,7 +129,7 @@ pub fn error_from_code(code: i32) -> String {
 }
 
 #[cfg(feature = "core")]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)] // SAFETY: SQLite provides a valid NUL-terminated message pointer.
 pub fn sqlite_errmsg_to_string(errmsg: *const std::ffi::c_char) -> String {
     // SAFETY: callers provide SQLite's valid, NUL-terminated error message pointer.
     let errmsg = unsafe { std::ffi::CStr::from_ptr(errmsg) }.to_bytes();

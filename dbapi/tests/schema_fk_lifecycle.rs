@@ -10,9 +10,11 @@ enum Fault {
     None,
     Begin,
     Work,
+    WorkInvalidates,
     Rollback,
     RollbackPending,
     Commit,
+    CommitInvalidates,
     Restore,
     Pending,
     OffPending,
@@ -180,6 +182,10 @@ macro_rules! suite {
                         ) {
                             return Err(DbError::new(ErrorKind::Constraint));
                         }
+                        if fault == Fault::WorkInvalidates {
+                            self.0.lock().unwrap().invalid = true;
+                            return Err(DbError::new(ErrorKind::Constraint).with_numeric_code(76));
+                        }
                         Ok(0)
                     })
                 }
@@ -236,6 +242,10 @@ macro_rules! suite {
                         if self.0.lock().unwrap().fault == Fault::CommitPending {
                             pending::<()>().await;
                         }
+                        if self.0.lock().unwrap().fault == Fault::CommitInvalidates {
+                            self.0.lock().unwrap().invalid = true;
+                            return Err(DbError::new(ErrorKind::Connection).with_numeric_code(72));
+                        }
                         if self.0.lock().unwrap().fault == Fault::Commit {
                             return Err(DbError::new(ErrorKind::Connection).with_numeric_code(72));
                         }
@@ -264,9 +274,11 @@ macro_rules! suite {
                         Fault::None,
                         Fault::Begin,
                         Fault::Work,
+                        Fault::WorkInvalidates,
                         Fault::Rollback,
                         Fault::RollbackPending,
                         Fault::Commit,
+                        Fault::CommitInvalidates,
                         Fault::Restore,
                         Fault::Pending,
                         Fault::OffPending,
@@ -326,7 +338,7 @@ macro_rules! suite {
                             } else {
                                 assert!(result.is_err(), "{fault:?}");
                             }
-                            if fault == Fault::Commit {
+                            if matches!(fault, Fault::Commit | Fault::CommitInvalidates) {
                                 assert_eq!(
                                     result.unwrap_err().kind(),
                                     ErrorKind::CommitOutcomeUnknown
@@ -341,7 +353,7 @@ macro_rules! suite {
                             if fault == Fault::Restore {
                                 assert_eq!(result.unwrap_err().numeric_code(), Some(71));
                             }
-                            if fault == Fault::Commit {
+                            if matches!(fault, Fault::Commit | Fault::CommitInvalidates) {
                                 assert_eq!(result.unwrap_err().numeric_code(), Some(72));
                             }
                             if fault == Fault::Rollback {
@@ -349,6 +361,10 @@ macro_rules! suite {
                             }
                             if fault == Fault::OffFailure {
                                 assert_eq!(result.unwrap_err().numeric_code(), Some(74));
+                            }
+                            if fault == Fault::WorkInvalidates {
+                                assert_eq!(result.unwrap_err().kind(), ErrorKind::Constraint);
+                                assert_eq!(result.unwrap_err().numeric_code(), Some(76));
                             }
                             if fault == Fault::VerifyFailure {
                                 assert_eq!(result.unwrap_err().numeric_code(), Some(75));
@@ -374,6 +390,8 @@ macro_rules! suite {
                                 | Fault::Restore
                                 | Fault::Rollback
                                 | Fault::Commit
+                                | Fault::CommitInvalidates
+                                | Fault::WorkInvalidates
                                 | Fault::VerifyFailure
                                 | Fault::VerifyFalse
                         ) {

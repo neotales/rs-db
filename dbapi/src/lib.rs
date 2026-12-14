@@ -1638,7 +1638,14 @@ fn resolve_provider_timeout(
 
 // A bare pool has no observer or retry runtime. Reject requests requiring those
 // facilities rather than silently dropping them at the provider boundary.
-fn reject_unhandled_pool_options(options: &QueryOptions) -> Result<(), DbError> {
+/// Rejects pool policy options that an unwrapped provider cannot honor.
+///
+/// This hidden helper is shared with provider crates implementing specialized pool operations.
+///
+/// # Errors
+/// Returns `Unsupported` when telemetry, SQL capture, a hook, or retry policy is requested.
+#[doc(hidden)]
+pub fn reject_unhandled_pool_options(options: &QueryOptions) -> Result<(), DbError> {
     options.validate_parameters()?;
     if options.telemetry == QuerySetting::On
         || options.sql_capture == QuerySetting::On

@@ -1035,6 +1035,154 @@ async fn rollback_unknown_overrides_retryable_closure_error() {
 }
 
 #[tokio::test]
+async fn connection_failure_on_rollback_is_unresolved() {
+    let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+    state
+        .lock()
+        .unwrap()
+        .rollback_outcomes
+        .push_back(Err(DbError::new(ErrorKind::Connection)));
+    let breaker = DbCircuitBreaker::new(1, Duration::from_secs(10)).unwrap();
+    let policy = immediate_policy(3)
+        .classifier(Arc::new(AlwaysRetry))
+        .breaker(breaker.clone());
+    let error = mock
+        .run_tx_resilient(&policy, TxOptions::default(), |_| {
+            Box::pin(async { Err::<(), _>(DbError::new(ErrorKind::Busy)) })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WriteOutcomeUnknown);
+    let state = state.lock().unwrap();
+    assert_eq!(state.acquire_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.rollback_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(breaker.state(), BreakerState::Open);
+}
+
+#[derive(Debug)]
+struct HiddenError(DbError);
+
+impl From<DbError> for HiddenError {
+    fn from(error: DbError) -> Self {
+        Self(error)
+    }
+}
+
+#[derive(Debug)]
+struct NoClassification;
+
+impl ErrorClassifier for NoClassification {
+    fn classify(&self, _: DbError, _: RetryContext) -> FailureDisposition {
+        panic!("recorded uncertainty must bypass the classifier");
+    }
+}
+
+#[tokio::test]
+async fn unresolved_transaction_is_not_replayed_when_extractor_hides_core_error() {
+    for rollback_failure in [false, true] {
+        let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+        if rollback_failure {
+            state
+                .lock()
+                .unwrap()
+                .rollback_outcomes
+                .push_back(Err(DbError::new(ErrorKind::Connection)));
+        } else {
+            state
+                .lock()
+                .unwrap()
+                .commit_outcomes
+                .push_back(Err(DbError::new(ErrorKind::CommitOutcomeUnknown)));
+        }
+        let breaker = DbCircuitBreaker::new(1, Duration::from_secs(10)).unwrap();
+        let bulkhead = Bulkhead::new(1, 0);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let policy = immediate_policy(3)
+            .classifier(Arc::new(NoClassification))
+            .breaker(breaker.clone())
+            .bulkhead(bulkhead.clone())
+            .on_event(Arc::new(move |event| captured.lock().unwrap().push(event)));
+        let error = mock
+            .run_tx_resilient_with(
+                &policy,
+                TxOptions::default(),
+                |_| Some(DbError::new(ErrorKind::Busy)),
+                |_| {
+                    Box::pin(async move {
+                        if rollback_failure {
+                            Err::<(), _>(HiddenError(DbError::new(ErrorKind::Busy)))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.0.kind(),
+            if rollback_failure {
+                ErrorKind::WriteOutcomeUnknown
+            } else {
+                ErrorKind::CommitOutcomeUnknown
+            }
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.acquire_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(s.tx_begin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            s.rollback_calls.load(Ordering::Relaxed),
+            usize::from(rollback_failure)
+        );
+        assert_eq!(
+            s.commit_calls.load(Ordering::Relaxed),
+            usize::from(!rollback_failure)
+        );
+        drop(s);
+        assert_eq!(breaker.state(), BreakerState::Open);
+        assert!(bulkhead.try_acquire().is_some());
+        let events = events.lock().unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ResilienceEvent::AttemptFailed {
+                    kind, will_retry, ..
+                } => Some((*kind, *will_retry)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures, [(error.0.kind(), false)]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ResilienceEvent::BreakerOpened))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmed_rollback_preserves_application_error() {
+    let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));
+    let error = mock
+        .run_tx_resilient_with(
+            &immediate_policy(1),
+            TxOptions::default(),
+            |_| None,
+            |_| Box::pin(async { Err::<(), _>(HiddenError(DbError::new(ErrorKind::Constraint))) }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.0.kind(), ErrorKind::Constraint);
+    assert_eq!(
+        state.lock().unwrap().rollback_calls.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
 async fn inner_policy_session_handles_explicit_telemetry_and_capture() {
     use neotales_dbapi::{PolicyPool, PoolPolicy, QuerySetting};
     let (mock, state) = MockPool::new("mssql", Some(Dialect::Mssql));

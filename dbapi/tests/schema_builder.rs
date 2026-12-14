@@ -692,7 +692,7 @@ fn wp1_schema_defaults_resolve_each_object_and_reverse() {
         );
     }
     let untouched = SchemaBuilder::new()
-        .raw("CREATE TABLE raw (id int)")
+        .dialect_sql(neotales_dbapi::schema::DialectSql::new().mssql("CREATE TABLE raw (id int)"))
         .op(CreateTable::new("scratch", |t| {
             t.integer("id");
             t.index("id");
@@ -746,7 +746,7 @@ fn wp1_mssql_guard_and_default_teardown_are_qualified_and_fixed() {
         2
     );
     assert!(
-        explicit.contains("N'[dbo].[t]', N'first';\nalter table [dbo].[t] drop column [first]")
+        explicit.contains("N'[dbo].[t]', N'first'\nGO\nalter table [dbo].[t] drop column [first]")
     );
 }
 

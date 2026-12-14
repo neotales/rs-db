@@ -592,24 +592,10 @@ impl LibsqlSession {
     }
 }
 
-// Match SQLite's durable-script defense, including conservative matches in strings/comments.
+// Keep libSQL's provider-specific directive policy token-aware and independent at dispatch.
 fn validate_trusted_script(sql: &str) -> Result<(), DbError> {
     neotales_dbapi::trusted_sql::preflight(sql, Dialect::LibSql)?;
-    if [
-        b"pragma".as_slice(),
-        b"attach",
-        b"detach",
-        b"load_extension",
-    ]
-    .iter()
-    .any(|keyword| {
-        sql.as_bytes()
-            .windows(keyword.len())
-            .any(|window| window.eq_ignore_ascii_case(keyword))
-    }) {
-        return Err(invalid());
-    }
-    Ok(())
+    neotales_dbapi::trusted_sql::reject_sqlite_directives(sql)
 }
 
 impl Session for LibsqlSession {
@@ -1520,14 +1506,27 @@ mod tests {
         drop(session);
         pool.wait_for_cleanup_async().await.unwrap();
     }
-    // Public configuration contract: reject malformed HTTP auth before connecting.
+    // Public trusted-script policy: executable directive tokens are refused.
     #[test]
     fn trusted_scripts_reject_sqlite_policy_keywords() {
         for sql in [
-            "SELECT 'pragma'",
-            "SELECT 'ATTACH'",
-            "SELECT 'detach'",
-            "SELECT 'load_extension'",
+            "SELECT 'pragma; attach; detach; load_extension'",
+            "SELECT pragma_value, attach_count, detach_name, load_extension_status FROM t",
+            "SELECT 1 AS load_extension",
+            "SELECT load_extension FROM t",
+            "SELECT 1 AS cafépragma, my$pragma FROM t",
+            "-- PRAGMA foreign_keys=OFF\nSELECT 1",
+            "/* ATTACH x */ SELECT 1",
+        ] {
+            assert!(super::validate_trusted_script(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "PRAGMA foreign_keys=OFF",
+            "ATTACH 'other' AS other",
+            "DETACH other",
+            "SELECT load_extension('missing')",
+            "SELECT load_extension /* comment */ ('missing')",
+            "SELECT \"load_extension\" ('missing')",
         ] {
             assert!(super::validate_trusted_script(sql).is_err(), "{sql}");
         }
@@ -1543,6 +1542,10 @@ mod tests {
             "ATTACH 'other' AS other",
             "DETACH other",
             "SELECT load_extension('missing')",
+            "SELECT load_extension /* comment */ ('missing')",
+            "SELECT \"load_extension\"('missing')",
+            "SELECT `load_extension`('missing')",
+            "SELECT [load_extension]('missing')",
             "SELECT 1; -- '\r\nCOMMIT",
         ] {
             assert!(session.preflight_trusted_script(sql).is_err(), "{sql}");
@@ -1553,6 +1556,14 @@ mod tests {
                     .is_err(),
                 "{sql}"
             );
+        }
+        for sql in [
+            "SELECT 'pragma; attach; detach; load_extension'",
+            "SELECT pragma_value, attach_count, detach_name, load_extension_status FROM t",
+            "-- PRAGMA foreign_keys=OFF\nSELECT 1",
+            "/* ATTACH x */ SELECT 1",
+        ] {
+            assert!(session.preflight_trusted_script(sql).is_ok(), "{sql}");
         }
     }
 

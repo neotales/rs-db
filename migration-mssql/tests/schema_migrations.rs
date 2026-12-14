@@ -254,10 +254,40 @@ async fn live_mssql_blueprint_migrations_up_and_down() {
     pool.close().await;
 }
 
+async fn verify_schema_batch_routing(pool: &MssqlPoolProvider) {
+    // Compare identical generated SQL through the ordinary RPC and batch routes.
+    // Failed SQL Server requests discard their lease, so use a fresh session.
+    let mut ordinary = pool.acquire_async().await.unwrap();
+    let error = ordinary
+        .execute_async("create schema [route_probe]", QueryOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.numeric_code(), Some(156));
+    drop(ordinary);
+    let mut batch = pool.acquire_async().await.unwrap();
+    batch
+        .execute_trusted_script_async("create schema [route_probe]", QueryOptions::new())
+        .await
+        .unwrap();
+    batch
+        .execute_trusted_script_async("drop schema [route_probe]", QueryOptions::new())
+        .await
+        .unwrap();
+    drop(batch);
+    for _ in 0..2 {
+        pool.schema()
+            .op(neotales_dbapi::schema::CreateSchema::new("guarded_probe").if_not_exists())
+            .await
+            .unwrap();
+    }
+    pool.schema().drop_schema("guarded_probe").await.unwrap();
+}
+
 async fn verify_wp1_defaults_and_guarded_indexes(pool: &MssqlPoolProvider) {
     use neotales_dbapi::query::Ident;
     use neotales_migration::{Migration, Migrations, SchemaCompileOptions};
 
+    verify_schema_batch_routing(pool).await;
     pool.schema().create_schema("wp1").await.unwrap();
     let mut session = pool.acquire_async().await.unwrap();
     session.execute_trusted_script_async(

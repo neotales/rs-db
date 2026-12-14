@@ -230,6 +230,7 @@ where
 
 #[cfg(feature = "core")]
 impl From<libsql_sys::Value> for Value {
+    #[allow(unsafe_code)] // SAFETY: SQLite text/blob pointers are consumed while their owning value remains live.
     fn from(value: libsql_sys::Value) -> Value {
         match value.value_type().into() {
             ValueType::Null => Value::Null,
@@ -414,6 +415,7 @@ where
 
 #[cfg(feature = "core")]
 impl<'a> From<libsql_sys::Value> for ValueRef<'a> {
+    #[allow(unsafe_code)] // SAFETY: legacy borrowed conversion is cfg-gated and its lifetime constraints are documented at each site.
     fn from(value: libsql_sys::Value) -> ValueRef<'a> {
         match value.value_type().into() {
             ValueType::Null => ValueRef::Null,

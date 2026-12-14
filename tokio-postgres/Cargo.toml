@@ -64,6 +64,8 @@ with-jiff-0_1 = ["postgres-types/with-jiff-0_1"]
 with-jiff-0_2 = ["postgres-types/with-jiff-0_2"]
 with-serde_json-1 = ["postgres-types/with-serde_json-1"]
 with-smol_str-01 = ["postgres-types/with-smol_str-01"]
+# Retained for the pinned upstream conformance/tests/test/types/mod.rs feature matrix.
+# Remove with the harness feature and refresh locks when that upstream reference is retired.
 with-time-0_2 = ["postgres-types/with-time-0_2"]
 with-time-0_3 = ["postgres-types/with-time-0_3"]
 with-uuid-0_8 = ["postgres-types/with-uuid-0_8"]

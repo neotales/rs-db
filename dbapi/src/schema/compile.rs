@@ -130,8 +130,11 @@ fn validate_clickhouse_clause(raw: &str, engine: bool) -> Result<(), DbError> {
 }
 
 #[derive(Clone)]
+#[allow(clippy::box_collection)] // Cold variants must not enlarge the ordinary 24-byte step.
 pub(crate) enum Step {
     Sql(String),
+    Raw(Box<String>),
+    Batch(Box<String>),
     Trusted(Box<TrustedStep>),
     Sqlite(Box<SqliteTask>),
 }
@@ -147,6 +150,8 @@ impl std::fmt::Debug for Step {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sql(_) => f.write_str("Sql([redacted])"),
+            Self::Raw(_) => f.write_str("Raw([redacted])"),
+            Self::Batch(_) => f.write_str("Batch([redacted])"),
             Self::Sqlite(_) => f.write_str("Sqlite([redacted])"),
             Self::Trusted(step) => f
                 .debug_struct("Trusted")
@@ -175,6 +180,7 @@ fn sql_from_steps(steps: Vec<Step>) -> Result<Vec<String>, DbError> {
         .into_iter()
         .map(|step| match step {
             Step::Sql(sql) => Ok(sql),
+            Step::Raw(sql) | Step::Batch(sql) => Ok(*sql),
             Step::Trusted(step) => Ok(step.sql),
             Step::Sqlite(_) => Err(DbError::new(ErrorKind::Unsupported)),
         })
@@ -286,6 +292,10 @@ impl Compiler<'_> {
         self.steps.push(Step::Sql(sql));
     }
 
+    fn batch(&mut self, sql: String) {
+        self.steps.push(Step::Batch(Box::new(sql)));
+    }
+
     fn sqlite(&mut self, task: SqliteTask) {
         self.steps.push(Step::Sqlite(Box::new(task)));
     }
@@ -393,14 +403,11 @@ impl Compiler<'_> {
                     return Err(DbError::new(ErrorKind::InvalidArgument));
                 }
                 if self.dialect == Dialect::Mssql {
-                    let batches = crate::sql_server_batches::split_batches(sql)
-                        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
-                    if batches.len() != 1 || batches[0] != sql {
-                        return Err(DbError::new(ErrorKind::InvalidArgument));
-                    }
-                    crate::bind::compile(sql, &crate::bind::Params::Positional(&[]), self.dialect)?;
+                    // Lexing cannot prove a single T-SQL statement: separators are
+                    // optional. Require an explicit DialectSql trust boundary.
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
                 }
-                self.sql(sql.clone());
+                self.steps.push(Step::Raw(Box::new(sql.clone())));
                 Ok(())
             }
         }
@@ -477,7 +484,11 @@ impl Compiler<'_> {
         sql.push(')');
 
         self.append_create_table_suffixes(&mut sql, opts)?;
-        self.sql(sql);
+        if self.dialect == Dialect::Mssql && opts.if_not_exists {
+            self.batch(sql);
+        } else {
+            self.sql(sql);
+        }
         self.emit_post_create_statements(bp, &table_sql)
     }
 
@@ -1185,15 +1196,14 @@ impl Compiler<'_> {
             Command::Index(index) if index.kind == IndexKind::Primary => index.name.as_deref(),
             _ => None,
         });
-        let prefix = if let Some(name) = name {
-            validate_name(name)?;
-            format!("constraint {} ", self.quote(name))
-        } else {
-            String::new()
+        let cols = self.join_quoted_columns(columns);
+        let Some(name) = name else {
+            return Ok(format!("primary key ({cols})"));
         };
+        validate_name(name)?;
         Ok(format!(
-            "{prefix}primary key ({})",
-            self.join_quoted_columns(columns)
+            "constraint {} primary key ({cols})",
+            self.quote(name)
         ))
     }
 
@@ -1209,7 +1219,7 @@ impl Compiler<'_> {
                 validate_name(column)?;
                 let object = self.unicode_text(table_sql)?;
                 let literal = self.unicode_text(column)?;
-                self.sql(format!("{}{object}, {literal}", super::DROP_DEFAULT_PREFIX));
+                self.batch(format!("{}{object}, {literal}", super::DROP_DEFAULT_PREFIX));
                 let if_exists = if drop.if_exists { "if exists " } else { "" };
                 self.sql(format!(
                     "alter table {table_sql} drop column {if_exists}{}",
@@ -1446,7 +1456,6 @@ impl Compiler<'_> {
                 }
             }
             if let super::blueprint::ViewQuery::Select(query) = &view.query.0
-                && query.overrides.is_empty()
                 && !query.items.is_empty()
                 && query
                     .items
@@ -1533,7 +1542,7 @@ impl Compiler<'_> {
                 } else {
                     "create view"
                 };
-                self.sql(format!("{kw} {view_sql} as {select_sql}"));
+                self.batch(format!("{kw} {view_sql} as {select_sql}"));
             }
             Dialect::ClickHouse => {
                 if view.materialized {
@@ -1685,12 +1694,9 @@ impl Compiler<'_> {
             }
             Dialect::Mssql => {
                 if schema.if_not_exists {
-                    let lit = self.ddl_text(schema.name.as_str())?;
-                    self.sql(format!(
-                        "if not exists (select 1 from sys.schemas where name = {lit}) exec('create schema ' + quotename({lit}))"
-                    ));
+                    self.batch(super::guarded_create_schema(schema.name.as_str()));
                 } else {
-                    self.sql(format!("create schema {name_q}"));
+                    self.batch(format!("create schema {name_q}"));
                 }
             }
             Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => {
@@ -1854,7 +1860,11 @@ impl Compiler<'_> {
             Dialect::ClickHouse => unreachable!(),
         };
         self.push_mysql_algorithm(&mut sql, false, index.lock);
-        self.sql(sql);
+        if self.dialect == Dialect::Mssql && index.if_not_exists {
+            self.batch(sql);
+        } else {
+            self.sql(sql);
+        }
         Ok(())
     }
 
@@ -2748,7 +2758,8 @@ impl Compiler<'_> {
     }
 
     fn validate_blueprint(&self, bp: &Blueprint) -> Result<(), DbError> {
-        let mut checks = std::collections::BTreeMap::new();
+        let mut first_check = None;
+        let mut checks = None;
         for cmd in &bp.commands {
             let (name, action) = match cmd {
                 Command::Check { name, .. } => (name, 1),
@@ -2757,6 +2768,13 @@ impl Compiler<'_> {
                 _ => continue,
             };
             validate_name(name)?;
+            let Some((first_name, first_action)): Option<(&String, i32)> = first_check else {
+                first_check = Some((name, action));
+                continue;
+            };
+            let checks = checks.get_or_insert_with(|| {
+                std::collections::BTreeMap::from([(first_name.to_ascii_lowercase(), first_action)])
+            });
             let key = name.to_ascii_lowercase();
             // The only repeated target permitted is an explicit drop followed by add.
             if let Some(previous) = checks.insert(key, action)
@@ -2924,6 +2942,45 @@ pub(crate) fn requires_non_transactional_postgres(op: &SchemaOp) -> bool {
             .commands
             .iter()
             .any(|c| matches!(c, Command::Index(idx) if idx.online)),
+        _ => false,
+    }
+}
+
+// An alter blueprint can contain online indexes and ordinary DDL in one op.
+// Classify its typed commands rather than inspecting rendered SQL.
+pub(crate) fn postgres_online_only(op: &SchemaOp) -> bool {
+    match op {
+        SchemaOp::CreateIndex(create) => create.index.online,
+        SchemaOp::DropIndex(drop) => drop.concurrently,
+        SchemaOp::AlterTable(alter) => {
+            alter.blueprint.columns.is_empty()
+                && !alter.blueprint.commands.is_empty()
+                && alter
+                    .blueprint
+                    .commands
+                    .iter()
+                    .all(|cmd| matches!(cmd, Command::Index(index) if index.online))
+        }
+        _ => false,
+    }
+}
+
+// Mirrors the typed origins of MSSQL batch-only steps without compiling the
+// common ordinary plan twice. If the compiler gains a batch origin, add it here.
+pub(crate) fn may_emit_mssql_batch(op: &SchemaOp) -> bool {
+    let batch_command = |cmd: &Command| match cmd {
+        Command::DropColumns(_) => true,
+        Command::Index(index) => index.if_not_exists,
+        _ => false,
+    };
+    match op {
+        SchemaOp::CreateView(_) | SchemaOp::CreateSchema(_) => true,
+        SchemaOp::CreateIndex(index) => index.index.if_not_exists,
+        SchemaOp::CreateTable(create) => {
+            create.blueprint.options.if_not_exists
+                || create.blueprint.commands.iter().any(batch_command)
+        }
+        SchemaOp::AlterTable(alter) => alter.blueprint.commands.iter().any(batch_command),
         _ => false,
     }
 }

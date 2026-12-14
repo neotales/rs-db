@@ -73,6 +73,12 @@ async fn setup_schema(pool: &LibsqlPoolProvider) -> Result<bool, DbError> {
 ```
 
 Interrupted commits report an unknown outcome. Do not automatically retry them.
+Trusted scripts independently reject executable `PRAGMA`, `ATTACH`, and `DETACH` tokens,
+and `load_extension(...)` calls (including quoted function names), at preflight and dispatch.
+Matching text inside literals, comments, or larger identifiers is allowed, as are non-call
+`load_extension` identifiers and `CREATE TABLE`/`INSERT INTO` table targets. Other ambiguous
+`load_extension(...)` contexts are conservatively refused: this is a lexical directive guard,
+not a SQL authorization parser.
 See the [transaction guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) for interactive transactions.
 
 ## Licence

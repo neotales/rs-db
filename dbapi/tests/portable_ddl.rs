@@ -521,8 +521,15 @@ macro_rules! mock_ddl_methods {
         fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
             neotales_dbapi::trusted_sql::preflight(sql, Dialect::Mssql)
         }
-        fn execute_async<'a>(&'a mut self, _: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
-            Box::pin(async { panic!("MSSQL generated DDL uses isolated submissions") })
+        fn execute_async<'a>(&'a mut self, sql: &'a str, _: QueryOptions) -> DbFuture<'a, u64> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                state.events.push(sql.to_owned());
+                if state.fail_add && sql.contains(" add constraint ") {
+                    return Err(DbError::new(ErrorKind::Constraint));
+                }
+                Ok(0)
+            })
         }
         fn fetch_async<'a>(
             &'a mut self,

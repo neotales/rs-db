@@ -192,6 +192,7 @@ impl FromSql for String {
 }
 
 impl<T: FromSql + 'static> FromSql for Vec<T> {
+    #[allow(unsafe_code)] // SAFETY: the transmute is guarded by exact TypeId checks and a one-byte element size assertion.
     fn from_sql(type_: &Type, value: Value) -> Result<Self> {
         let subtype = match type_ {
             Type::Array(x) => x,

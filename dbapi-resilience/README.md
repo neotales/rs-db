@@ -46,6 +46,9 @@ assert_eq!(
 ```
 
 **Wrap an existing pool.** The serverless preset includes an acquire retry budget for SQL Server wakeups.
+The wrapper acquires sessions and dispatches execute/fetch through them, bypassing those
+method overrides on the wrapped pool. Place custom policy and telemetry at the acquired
+session boundary when they must apply.
 
 ```rust,no_run
 use neotales_dbapi::Pool;
@@ -67,7 +70,9 @@ even if a custom classifier requests it. `AttemptFailed::will_retry` records cla
 and replay-safety intent, not a guaranteed sleep or another dispatch; cancellation or
 the remaining budget can prevent both.
 
-Never replay an uncertain commit. `run_tx_resilient` retries whole eligible transactions, not isolated statements inside a transaction.
+Never replay an uncertain commit or unresolved rollback. `run_tx_resilient` retries whole
+eligible transactions, not isolated statements inside a transaction. Its closure must be
+safe to replay in full, including non-database side effects that rollback cannot undo.
 Disable the default `tokio` feature only when supplying your own sleeper, timer, and random source.
 
 ## Licence

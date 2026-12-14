@@ -2956,7 +2956,8 @@ pub fn preflight_trusted_script(sql: &str) -> Result<(), DbError> {
     let mut validated = String::with_capacity(sql.len());
     let mut copied = 0;
     for statement in &scan.statements {
-        if is_drop_default_statement(sql[statement.start..statement.end].trim_end()) {
+        let statement_sql = sql[statement.start..statement.end].trim_end();
+        if is_drop_default_statement(statement_sql) || is_guarded_create_schema(statement_sql) {
             validated.push_str(&sql[copied..statement.start]);
             validated.push_str("SELECT 1");
             copied = statement.end;
@@ -2996,6 +2997,21 @@ pub fn preflight_trusted_script(sql: &str) -> Result<(), DbError> {
         return Ok(());
     }
     check_batch_start(sql, &scan)
+}
+
+// Re-rendering from the validated comparison name proves both identifiers
+// match and rejects extra clauses, nested execution, and noncanonical escaping.
+fn is_guarded_create_schema(statement: &str) -> bool {
+    let Some(arguments) =
+        statement.strip_prefix(neotales_dbapi::schema::CREATE_SCHEMA_GUARD_PREFIX)
+    else {
+        return false;
+    };
+    let Some((name, _)) = parse_unicode_literal(arguments) else {
+        return false;
+    };
+    neotales_dbapi::query::Ident::new(name.clone()).is_ok()
+        && statement == neotales_dbapi::schema::guarded_create_schema(&name)
 }
 
 // A critical parser: only the shared fixed template may bypass the general EXEC rejection.
@@ -3998,6 +4014,26 @@ mod tests {
     }
 
     #[test]
+    fn guarded_schema_exception_accepts_only_canonical_matching_identifiers() {
+        for name in ["tenant", "quo'te", "brack]et", "semi;colon"] {
+            let sql = neotales_dbapi::schema::guarded_create_schema(name);
+            assert!(super::preflight_trusted_script(&sql).is_ok(), "{name:?}");
+        }
+        let good = neotales_dbapi::schema::guarded_create_schema("tenant");
+        for sql in [
+            good.replace("[tenant]", "[other]"),
+            good.replace("[tenant]", "[tenant]]"),
+            format!("{good}; EXEC dbo.proc"),
+            format!("{good} EXEC dbo.proc"),
+            good.replace("[tenant]", "[tenant]; EXEC dbo.proc--"),
+            "EXEC(N'SELECT 1')".to_owned(),
+            "EXEC sys.sp_executesql N'SELECT 1'".to_owned(),
+        ] {
+            assert!(super::preflight_trusted_script(&sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn preflight_trusted_script_rejects_without_dispatch() {
         assert!(super::preflight_trusted_script("SELECT 1").is_ok());
         assert!(super::preflight_trusted_script("CREATE TABLE dbo.x (id int)").is_ok());
@@ -4475,7 +4511,9 @@ mod wp1_tests {
             .to_migration_scripts_with_options(Dialect::Mssql, &options)
             .unwrap();
         let down = down.unwrap();
-        super::preflight_trusted_script(&down).unwrap();
+        for batch in neotales_dbapi::sql_server_batches::split_batches(&down).unwrap() {
+            super::preflight_trusted_script(batch).unwrap();
+        }
         assert_eq!(
             down.matches(neotales_dbapi::schema::DROP_DEFAULT_PREFIX)
                 .count(),
@@ -4504,9 +4542,12 @@ mod wp1_tests {
         ] {
             assert!(super::preflight_trusted_script(&format!("{prefix}{arguments}")).is_err());
         }
+        let altered = down.replace("DECLARE @ddl", "DECLARE @evil");
         assert!(
-            super::preflight_trusted_script(&down.replace("DECLARE @ddl", "DECLARE @evil"))
-                .is_err()
+            neotales_dbapi::sql_server_batches::split_batches(&altered)
+                .unwrap()
+                .iter()
+                .any(|batch| super::preflight_trusted_script(batch).is_err())
         );
         assert!(
             super::preflight_trusted_script(&format!("{prefix}N'[t]', N'c'; EXEC other")).is_err()

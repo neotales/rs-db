@@ -1,5 +1,5 @@
 //! Regression coverage for provider dispatch and invalidation paths.
-use neotales_dbapi::{ErrorKind, Pool, QueryOptions, RowLimit, TxOptions};
+use neotales_dbapi::{ErrorKind, Pool, QueryOptions, QuerySetting, RowLimit, TxOptions};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 
 #[tokio::test]
@@ -87,6 +87,73 @@ async fn direct_fetch_all_matches_reader_in_session_and_transaction() {
         .kind();
     assert_eq!(direct, reader);
     tx.rollback_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn pool_direct_fetch_all_preserves_option_and_result_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("pool.db")))
+        .await
+        .unwrap();
+    assert!(
+        pool.fetch_all_async("SELECT 1 WHERE 0", QueryOptions::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        pool.fetch_all_async("SELECT 1 AS x", QueryOptions::new())
+            .await
+            .unwrap()[0]
+            .get::<i64>("x")
+            .unwrap(),
+        1
+    );
+    let limit = RowLimit::new(1, 64).unwrap();
+    assert_eq!(
+        pool.fetch_all_async(
+            "SELECT 1 UNION ALL SELECT 2",
+            QueryOptions::new().limit(limit),
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Overflow
+    );
+    let byte_limited = QueryOptions::new().limit(RowLimit::new(10, 1).unwrap());
+    let direct_bytes = pool
+        .fetch_all_async("SELECT 'more than one byte'", byte_limited.clone())
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    let reader_bytes = pool
+        .fetch_async("SELECT 'more than one byte'", byte_limited)
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct_bytes, reader_bytes);
+    let late = "SELECT CASE WHEN x = 2 THEN abs(-9223372036854775808) ELSE x END AS x FROM (SELECT 1 AS x UNION ALL SELECT 2)";
+    let direct_error = pool
+        .fetch_all_async(late, QueryOptions::new())
+        .await
+        .unwrap_err()
+        .kind();
+    let reader_error = pool
+        .fetch_async(late, QueryOptions::new())
+        .await
+        .err()
+        .unwrap()
+        .kind();
+    assert_eq!(direct_error, reader_error);
+    assert_eq!(
+        pool.fetch_all_async("SELECT 1", QueryOptions::new().telemetry(QuerySetting::On),)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![deny(unsafe_code)]
 //! Internal, remote-only libSQL fork. See `PROVENANCE.md` for source and scope.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]

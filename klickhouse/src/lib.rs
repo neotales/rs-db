@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![deny(unsafe_code)]
 
 /// Clickhouse major version
 pub const VERSION_MAJOR: u64 = 22;

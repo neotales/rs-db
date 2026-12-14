@@ -1,5 +1,17 @@
 # Migrating from 0.0.0-alpha.5 to 0.1.0
 
+## Accepted legacy `time` compatibility
+
+The fork and conformance harness intentionally retain `with-time-0_2` for the
+0.1 compatibility line. The pinned upstream
+`tokio-postgres/conformance/tests/test/types/mod.rs` references this feature;
+removing it while retaining that source would break the conformance feature
+matrix. This is an explicit compatibility acceptance, not a preference for the
+legacy integration.
+
+Sunset: remove `with-time-0_2` from the driver and harness, and refresh locks
+once the pinned upstream conformance suite no longer references the feature.
+
 The 0.1 API freeze deliberately breaks exhaustive alpha-era matches and public
 record literals. This document describes the target 0.1 contract; the freeze
 preparation itself retains workspace versions at `0.0.0-alpha.5`.

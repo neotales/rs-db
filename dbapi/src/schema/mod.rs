@@ -57,7 +57,7 @@ pub use inspect::{
 };
 pub use local::{LocalSchema, LocalSchemaChange};
 #[doc(hidden)]
-pub use mssql::DROP_DEFAULT_PREFIX;
+pub use mssql::{CREATE_SCHEMA_GUARD_PREFIX, DROP_DEFAULT_PREFIX, guarded_create_schema};
 
 /// Opt-in rendering defaults. Explicit qualifiers always take precedence.
 #[derive(Clone, Debug, Default)]
@@ -110,6 +110,11 @@ pub mod prelude {
 
 /// Ordered collection of schema operations that renders deterministically per [`Dialect`] and can
 /// automatically synthesize reversible `down` plans.
+///
+/// PostgreSQL online indexes execute outside a transaction and an online-only plan
+/// is not atomic. Split online indexes from all other operations into separate
+/// plans; mixed plans are rejected before checkout or dispatch. MSSQL raw SQL
+/// cannot be compiled or executed through this API: use explicit [`DialectSql`] for batches.
 #[derive(Clone, Default)]
 pub struct SchemaPlan {
     ops: Vec<SchemaOp>,
@@ -264,6 +269,7 @@ impl SchemaPlan {
                                 .filter_map(|s| match s {
                                     Step::Trusted(step) => Some(step.sql),
                                     Step::Sql(sql) => Some(sql),
+                                    Step::Raw(sql) | Step::Batch(sql) => Some(*sql),
                                     Step::Sqlite(_) => None,
                                 })
                                 .collect(),
@@ -281,6 +287,7 @@ impl SchemaPlan {
                             .into_iter()
                             .filter_map(|step| match step {
                                 compile::Step::Sql(sql) => Some(sql),
+                                compile::Step::Raw(sql) | compile::Step::Batch(sql) => Some(*sql),
                                 compile::Step::Trusted(step) => Some(step.sql),
                                 compile::Step::Sqlite(_) => None,
                             })
@@ -324,7 +331,10 @@ impl SchemaPlan {
         self.ops.len()
     }
 
-    /// Compiles every operation in order into individual SQL statements for `dialect`.
+    /// Compiles every operation in order into ordered SQL submissions for `dialect`.
+    ///
+    /// A submission is not necessarily a single statement: explicitly trusted native units and
+    /// isolated SQL Server batches retain their internal statement boundaries.
     ///
     /// # Errors
     /// Returns [`ErrorKind::InvalidArgument`] or [`ErrorKind::Unsupported`] if any operation is
@@ -381,28 +391,38 @@ impl SchemaPlan {
     ) -> Result<String, (usize, DbError)> {
         let framed = self.ops.iter().any(|op| {
             matches!(op, SchemaOp::DialectSql(_))
-                || (dialect == Dialect::Mssql && matches!(op, SchemaOp::CreateView(_)))
+                || (dialect == Dialect::Mssql && compile::may_emit_mssql_batch(op))
         });
+        if !framed {
+            let mut statements = Vec::new();
+            for (index, op) in self.ops.iter().enumerate() {
+                statements.extend(
+                    compile::render_sql_only_with_options(dialect, op, options)
+                        .map_err(|err| (index, err))?,
+                );
+            }
+            return Ok(join_sql_script(&statements));
+        }
         let mut steps = Vec::new();
         for (index, op) in self.ops.iter().enumerate() {
             let compiled =
                 compile::plan_with_options(dialect, op, options).map_err(|err| (index, err))?;
             steps.extend(compiled.into_iter().map(|step| (index, step)));
         }
-        let isolated = (dialect == Dialect::Mssql
-            && self
-                .ops
-                .iter()
-                .any(|op| matches!(op, SchemaOp::CreateView(_))))
-            || steps.iter().any(|(_, s)| {
-                matches!(
-                    s,
-                    Step::Trusted(step) if step.batch_isolated
-                )
+        let isolated = dialect == Dialect::Mssql
+            && steps.iter().any(|(_, s)| match s {
+                Step::Batch(_) => true,
+                Step::Trusted(step) => step.batch_isolated,
+                _ => false,
             });
         if isolated {
             for (index, step) in &steps {
-                if let Step::Sql(sql) = step {
+                let sql = match step {
+                    Step::Sql(sql) => Some(sql.as_str()),
+                    Step::Raw(sql) | Step::Batch(sql) => Some(sql.as_str()),
+                    _ => None,
+                };
+                if let Some(sql) = sql {
                     let batches = crate::sql_server_batches::split_batches(sql)
                         .map_err(|_| (*index, DbError::new(ErrorKind::InvalidArgument)))?;
                     // Adding trusted neighbors must not promote RawSql into a GO script.
@@ -415,31 +435,29 @@ impl SchemaPlan {
         let statements = steps
             .into_iter()
             .map(|(index, step)| match step {
-                Step::Sql(sql) => Ok((index, sql)),
-                Step::Trusted(step) => Ok((index, step.sql)),
+                Step::Sql(sql) => Ok((index, sql, false)),
+                Step::Raw(sql) | Step::Batch(sql) => Ok((index, *sql, false)),
+                Step::Trusted(step) => Ok((index, step.sql, true)),
                 Step::Sqlite(_) => Err((index, DbError::new(ErrorKind::Unsupported))),
             })
             .collect::<Result<Vec<_>, _>>()?;
         if isolated {
             return Ok(statements
                 .into_iter()
-                .map(|(_, sql)| sql)
+                .map(|(_, sql, _)| sql)
                 .collect::<Vec<_>>()
                 .join("\nGO\n"));
-        }
-        if !framed {
-            return Ok(join_sql_script(
-                &statements
-                    .into_iter()
-                    .map(|(_, sql)| sql)
-                    .collect::<Vec<_>>(),
-            ));
         }
         // A newline before the terminator prevents a trailing line comment swallowing it.
         Ok(statements
             .into_iter()
-            .map(|(index, sql)| {
-                crate::trusted_sql::terminate(&sql, dialect).map_err(|err| (index, err))
+            .map(|(index, sql, trusted)| {
+                if trusted {
+                    // DialectBranch already validated this exact unit during compilation.
+                    Ok(format!("{sql}\n;"))
+                } else {
+                    crate::trusted_sql::terminate(&sql, dialect).map_err(|err| (index, err))
+                }
             })
             .collect::<Result<Vec<_>, _>>()?
             .join("\n"))
@@ -809,6 +827,9 @@ impl SchemaBuilder {
     }
 
     /// Appends a raw DDL statement string.
+    ///
+    /// MSSQL compilation rejects raw statements, including offline previews and
+    /// migrations. Use [`DialectSql`] to opt into trusted batch execution.
     #[must_use]
     pub fn raw(mut self, sql: impl Into<String>) -> Self {
         self.ops.push(SchemaOp::RawSql(sql.into()));
@@ -1373,6 +1394,36 @@ fn join_sql_script(statements: &[String]) -> String {
     out
 }
 
+// A cleanup failure cannot downgrade an already uncertain operation. The guard
+// remains armed whenever cleanup fails, independently of the returned error.
+fn rollback_failure(err: DbError, rollback: DbError) -> DbError {
+    if matches!(
+        err.kind(),
+        ErrorKind::CommitOutcomeUnknown | ErrorKind::WriteOutcomeUnknown
+    ) {
+        err
+    } else {
+        rollback.with_kind(ErrorKind::WriteOutcomeUnknown)
+    }
+}
+
+// Concurrent indexes cannot run in a transaction. Do not silently take native
+// submissions out of their normal transaction; callers must split the plans.
+fn reject_mixed_postgres_online(
+    dialect: Dialect,
+    ops: &[SchemaOp],
+    _steps: &[Step],
+) -> Result<(), DbError> {
+    if dialect == Dialect::Postgres && ops.iter().any(requires_non_transactional_postgres) {
+        for op in ops {
+            if !compile::postgres_online_only(op) && !compile::plan(dialect, op)?.is_empty() {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn execute_ops_on_session(
     session: &mut dyn Session,
     dialect: Dialect,
@@ -1387,12 +1438,14 @@ async fn execute_ops_on_pool(pool: &dyn Pool, ops: &[SchemaOp]) -> Result<(), Db
         .dialect()
         .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
     let steps = compile::plan_ops(dialect, ops)?;
+    reject_mixed_postgres_online(dialect, ops, &steps)?;
     if steps.is_empty() {
         return Ok(());
     }
-    if steps.iter().any(|s| {
-        matches!(s, Step::Trusted(_)) || (dialect == Dialect::Mssql && matches!(s, Step::Sql(_)))
-    }) && !pool.capabilities().trusted_scripts
+    if steps
+        .iter()
+        .any(|s| matches!(s, Step::Trusted(_) | Step::Batch(_)))
+        && !pool.capabilities().trusted_scripts
     {
         return Err(DbError::new(ErrorKind::Unsupported));
     }
@@ -1409,10 +1462,11 @@ async fn execute_planned_ops_on_session(
     if session.dialect() != Some(dialect) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
+    reject_mixed_postgres_online(dialect, ops, &steps)?;
     for step in &steps {
         match step {
             Step::Trusted(step) => session.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => session.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => session.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
@@ -1504,7 +1558,7 @@ async fn execute_sqlite_ops_on_session(
                 .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
             Err(err) => match tx.rollback_async().await {
                 Ok(()) => Err(err),
-                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+                Err(rollback) => Err(rollback_failure(err, rollback)),
             },
         }
     }
@@ -1514,7 +1568,7 @@ async fn execute_sqlite_ops_on_session(
 
 async fn execute_steps_on_session_sequential(
     session: &mut dyn Session,
-    dialect: Dialect,
+    _dialect: Dialect,
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
@@ -1524,14 +1578,16 @@ async fn execute_steps_on_session_sequential(
                     .execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
+            Step::Batch(sql) => {
+                session
+                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
-                if dialect == Dialect::Mssql {
-                    session
-                        .execute_trusted_script_async(sql, QueryOptions::new())
-                        .await?;
-                } else {
-                    session.execute_async(sql, QueryOptions::new()).await?;
-                }
+                session.execute_async(sql, QueryOptions::new()).await?;
+            }
+            Step::Raw(sql) => {
+                session.execute_async(sql, QueryOptions::new()).await?;
             }
             Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
         }
@@ -1548,13 +1604,14 @@ async fn execute_ops_on_tx<'s>(
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
     let steps = compile::plan_ops(dialect, ops)?;
+    reject_mixed_postgres_online(dialect, ops, &steps)?;
     if steps.is_empty() {
         return Ok(());
     }
     for step in &steps {
         match step {
             Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => tx.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
@@ -1567,7 +1624,7 @@ async fn execute_ops_on_tx<'s>(
             )
             .await?;
     }
-    run_steps_in_tx(tx, dialect, &steps).await
+    run_preflighted_steps_in_tx(tx, dialect, &steps).await
 }
 
 async fn run_steps_in_tx<'s>(
@@ -1578,23 +1635,33 @@ async fn run_steps_in_tx<'s>(
     for step in steps {
         match step {
             Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => tx.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
+    run_preflighted_steps_in_tx(tx, dialect, steps).await
+}
+
+async fn run_preflighted_steps_in_tx<'s>(
+    tx: &mut (dyn Transaction<'s> + 's),
+    _dialect: Dialect,
+    steps: &[Step],
+) -> Result<(), DbError> {
     for step in steps {
         match step {
             Step::Trusted(step) => {
                 tx.execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
+            Step::Batch(sql) => {
+                tx.execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
-                if dialect == Dialect::Mssql {
-                    tx.execute_trusted_script_async(sql, QueryOptions::new())
-                        .await?;
-                } else {
-                    tx.execute_async(sql, QueryOptions::new()).await?;
-                }
+                tx.execute_async(sql, QueryOptions::new()).await?;
+            }
+            Step::Raw(sql) => {
+                tx.execute_async(sql, QueryOptions::new()).await?;
             }
             Step::Sqlite(task) => {
                 sqlite::run_task(tx, task).await?;
@@ -1646,11 +1713,16 @@ impl<'a> SqliteFkGuard<'a> {
             .execute_async("pragma foreign_keys = on", QueryOptions::new())
             .await;
         let verified = read_sqlite_fk_pragma(self.session).await;
-        restore.map_err(|err| err.with_kind(ErrorKind::WriteOutcomeUnknown))?;
-        match verified {
-            Ok(true) => {}
-            Ok(false) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
-            Err(err) => return Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+        let cleanup = restore.and_then(|_| match verified {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+            Err(err) => Err(err),
+        });
+        if let Err(err) = cleanup {
+            return match result {
+                Err(original) => Err(original),
+                Ok(_) => Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+            };
         }
         if !matches!(
             result.as_ref().err().map(|e| e.kind()),
@@ -1705,7 +1777,7 @@ where
                         .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
                     Err(err) => match tx.rollback_async().await {
                         Ok(()) => Err(err),
-                        Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+                        Err(rollback) => Err(rollback_failure(err, rollback)),
                     },
                 }
             }

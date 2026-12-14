@@ -559,6 +559,7 @@ cfg_remote! {
 impl Database {
     /// Create a remote connection. Network requests are made lazily.
     #[allow(unreachable_patterns)]
+    #[allow(unsafe_code)] // SAFETY: audited SQLite connection calls are documented at each site below.
     pub fn connect(&self) -> Result<Connection> {
         match &self.db_type {
             #[cfg(feature = "core")]

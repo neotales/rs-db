@@ -20,6 +20,10 @@ pub type TxFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send +
 /// [`Pool`] implementation (including `Arc<dyn Pool>`).
 pub trait ResilientPoolExt: Pool {
     /// Wraps this concrete [`Pool`] into a [`ResilientPool`] using `policy`.
+    ///
+    /// Execute and fetch calls acquire a session and dispatch through it, bypassing overrides
+    /// of those methods on the wrapped pool. Put custom policy and telemetry at the acquired
+    /// session boundary if they must apply to these calls.
     #[must_use]
     fn with_resilience(self, policy: DbResiliencePolicy) -> ResilientPool
     where
@@ -35,6 +39,10 @@ pub trait ResilientPoolExt: Pool {
     /// Never retries [`ErrorKind::WriteOutcomeUnknown`](neotales_dbapi::ErrorKind::WriteOutcomeUnknown)
     /// or [`ErrorKind::CommitOutcomeUnknown`](neotales_dbapi::ErrorKind::CommitOutcomeUnknown)
     /// regardless of classifier.
+    ///
+    /// The closure must be safe to replay in its entirety, including any non-database side
+    /// effects; rolling back the transaction cannot undo those effects. An unsuccessful rollback
+    /// leaves the attempt unresolved and is never retried.
     fn run_tx_resilient<'a, T, F>(
         &'a self,
         policy: &'a DbResiliencePolicy,
@@ -52,6 +60,8 @@ pub trait ResilientPoolExt: Pool {
 
     /// Executes a transaction closure with custom error type `E`, extracting any underlying
     /// [`DbError`] via `extract_db_error` to decide retryability and circuit-breaker impact.
+    /// The closure must be replay-safe, including non-database side effects. Core-recorded
+    /// transaction uncertainty fences retries and affects settlement even if the extractor hides it.
     fn run_tx_resilient_with<'a, T, E, M, F>(
         &'a self,
         policy: &'a DbResiliencePolicy,
@@ -142,13 +152,22 @@ impl<P: Pool + ?Sized> ResilientPoolExt for P {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .start(Phase::Execute);
                                 let rollback = tx.rollback_async().await;
-                                state
+                                let mut attempt = state
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .finish(rollback.as_ref().err().copied());
-                                if let Err(unknown) = rollback
-                                    && unknown.is_outcome_unknown()
-                                {
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                attempt.finish(None);
+                                if let Err(rollback_error) = rollback {
+                                    // A failed rollback does not confirm that effects were undone.
+                                    // Preserve any stronger uncertainty already observed.
+                                    let previous = attempt.interrupted(ErrorKind::Cancelled);
+                                    let unknown = if previous.is_outcome_unknown() {
+                                        previous
+                                    } else if rollback_error.is_outcome_unknown() {
+                                        rollback_error
+                                    } else {
+                                        DbError::new(ErrorKind::WriteOutcomeUnknown)
+                                    };
+                                    attempt.finish(Some(unknown));
                                     return Err(E::from(unknown));
                                 }
                                 Err(err)
@@ -157,6 +176,20 @@ impl<P: Pool + ?Sized> ResilientPoolExt for P {
                     }
                 },
                 |error| {
+                    let recorded = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .interrupted(ErrorKind::Cancelled);
+                    if recorded.is_outcome_unknown() {
+                        policy.emit(ResilienceEvent::AttemptFailed {
+                            context: RetryContext::Transaction,
+                            kind: recorded.kind(),
+                            driver: recorded.driver().or(driver),
+                            code: recorded.driver_code(),
+                            will_retry: false,
+                        });
+                        return false;
+                    }
                     let Some(db_err) = extract_db_error(error) else {
                         return false;
                     };
@@ -188,18 +221,24 @@ impl<P: Pool + ?Sized> ResilientPoolExt for P {
                     Ok(value)
                 }
                 RetryOutcome::Failure { error, .. } => {
-                    let trips = extract_db_error(&error).is_some_and(|db_err| {
-                        if db_err.is_outcome_unknown() {
-                            true
-                        } else if known_error(db_err) {
-                            policy
-                                .classifier
-                                .classify(db_err, RetryContext::Transaction)
-                                .trips_breaker()
-                        } else {
-                            false
-                        }
-                    });
+                    let recorded_unknown = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .interrupted(ErrorKind::Cancelled)
+                        .is_outcome_unknown();
+                    let trips = recorded_unknown
+                        || extract_db_error(&error).is_some_and(|db_err| {
+                            if db_err.is_outcome_unknown() {
+                                true
+                            } else if known_error(db_err) {
+                                policy
+                                    .classifier
+                                    .classify(db_err, RetryContext::Transaction)
+                                    .trips_breaker()
+                            } else {
+                                false
+                            }
+                        });
                     if let (Some(breaker), Some(guard)) = (&policy.breaker, admission.breaker_guard)
                     {
                         policy.emit_breaker_transition(breaker.record_failure(guard, trips));

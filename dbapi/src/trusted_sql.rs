@@ -13,6 +13,166 @@ pub fn preflight(sql: &str, dialect: Dialect) -> Result<(), DbError> {
     tokens(sql, dialect)
 }
 
+/// Rejects SQLite connection directives and extension-loading calls in executable SQL tokens.
+///
+/// Directives are recognized at statement boundaries. Parenthesized names are treated as calls
+/// except for recognized `CREATE TABLE` and `INSERT`/`REPLACE INTO` targets. Other non-call
+/// contexts may be conservatively rejected. This is not SQL semantic analysis.
+///
+/// # Errors
+/// Returns `InvalidArgument` if a forbidden directive token or extension-loading call is present.
+#[doc(hidden)]
+pub fn reject_sqlite_directives(sql: &str) -> Result<(), DbError> {
+    sqlite_directives(sql, true)
+}
+
+// The core gate deliberately leaves quoted calls to the provider's stricter policy.
+#[allow(clippy::too_many_lines)]
+fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut statement_start = true;
+    let mut create = false;
+    let mut insert = false;
+    let mut table_target = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`' | b'[') => {
+                let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == close {
+                        if bytes.get(i + 1) == Some(&close) && close != b']' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                // SQLite accepts quoted identifiers as function names. A quoted
+                // load_extension call is executable, unlike its appearance in text.
+                let mut next = i;
+                skip_sqlite_trivia(bytes, &mut next);
+                if quoted_calls
+                    && !table_target
+                    && quote != b'\''
+                    && bytes
+                        .get(start..i.saturating_sub(1))
+                        .is_some_and(|name| name.eq_ignore_ascii_case(b"load_extension"))
+                    && bytes.get(next) == Some(&b'(')
+                {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                if table_target && bytes.get(next) != Some(&b'.') {
+                    table_target = false;
+                }
+                statement_start = false;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && bytes.get(i..i + 2) != Some(b"*/") {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii() => {
+                let start = i;
+                i += 1;
+                while bytes.get(i).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii()
+                }) {
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                if statement_start
+                    && [b"pragma".as_slice(), b"attach", b"detach"]
+                        .iter()
+                        .any(|directive| word.eq_ignore_ascii_case(directive))
+                {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                let mut next = i;
+                skip_sqlite_trivia(bytes, &mut next);
+                if !table_target
+                    && word.eq_ignore_ascii_case(b"load_extension")
+                    && bytes.get(next) == Some(&b'(')
+                {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                if table_target {
+                    if ![b"if".as_slice(), b"not", b"exists"]
+                        .iter()
+                        .any(|modifier| word.eq_ignore_ascii_case(modifier))
+                        && bytes.get(next) != Some(&b'.')
+                    {
+                        table_target = false;
+                    }
+                } else if (create && word.eq_ignore_ascii_case(b"table"))
+                    || (insert && word.eq_ignore_ascii_case(b"into"))
+                {
+                    table_target = true;
+                    create = false;
+                    insert = false;
+                } else if statement_start {
+                    create = word.eq_ignore_ascii_case(b"create");
+                    insert = word.eq_ignore_ascii_case(b"insert")
+                        || word.eq_ignore_ascii_case(b"replace");
+                } else if word.eq_ignore_ascii_case(b"select") {
+                    create = false;
+                    insert = false;
+                }
+                statement_start = false;
+            }
+            b';' => {
+                statement_start = true;
+                create = false;
+                insert = false;
+                table_target = false;
+                i += 1;
+            }
+            byte if byte.is_ascii_whitespace() || (byte == b'.' && table_target) => i += 1,
+            _ => {
+                statement_start = false;
+                table_target = false;
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn skip_sqlite_trivia(bytes: &[u8], index: &mut usize) {
+    loop {
+        while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) {
+            *index += 1;
+        }
+        if bytes.get(*index..*index + 2) == Some(b"--") {
+            *index += 2;
+            while bytes.get(*index).is_some_and(|b| *b != b'\n') {
+                *index += 1;
+            }
+        } else if bytes.get(*index..*index + 2) == Some(b"/*") {
+            *index += 2;
+            while *index + 1 < bytes.len() && bytes.get(*index..*index + 2) != Some(b"*/") {
+                *index += 1;
+            }
+            *index = (*index + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+}
+
 /// Checks lexical completeness and returns a safe composable native unit.
 pub(crate) fn terminate(sql: &str, dialect: Dialect) -> Result<String, DbError> {
     tokens(sql, dialect)?;
@@ -26,6 +186,9 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
     let invalid = || DbError::new(ErrorKind::InvalidArgument);
     if sql.trim().is_empty() || sql.contains('\0') {
         return Err(invalid());
+    }
+    if is_sqlite_family(dialect) {
+        sqlite_directives(sql, false)?;
     }
     let b = sql.as_bytes();
     let mut i = 0;
@@ -74,7 +237,10 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 let mut depth = 1;
                 while i < b.len() && depth > 0 {
                     if b.get(i..i + 2) == Some(b"/*")
-                        && matches!(dialect, Dialect::Postgres | Dialect::Mssql)
+                        && matches!(
+                            dialect,
+                            Dialect::Postgres | Dialect::Mssql | Dialect::ClickHouse
+                        )
                     {
                         depth += 1;
                         i += 2;
@@ -161,8 +327,15 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
             b'$' if dialect == Dialect::Postgres => {
                 let start = i;
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
+                if b.get(i) != Some(&b'$') {
+                    if !b.get(i).is_some_and(|&byte| is_pg_ident_start(byte)) {
+                        return Err(invalid());
+                    }
+                    while i < b.len()
+                        && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80)
+                    {
+                        i += 1;
+                    }
                 }
                 if b.get(i) != Some(&b'$') {
                     return Err(invalid());
@@ -180,10 +353,19 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 }
                 i += 1;
             }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
+            c if c.is_ascii_alphabetic()
+                || c == b'_'
+                || (is_sqlite_family(dialect) && !c.is_ascii())
+                || (dialect == Dialect::Postgres && is_pg_ident_start(c)) =>
+            {
                 let start = i;
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric()
+                        || b[i] == b'_'
+                        || (is_sqlite_family(dialect) && (b[i] == b'$' || !b[i].is_ascii()))
+                        || (dialect == Dialect::Postgres && (b[i] == b'$' || b[i] >= 0x80)))
+                {
                     i += 1;
                 }
                 let word = &sql[start..i];
@@ -225,7 +407,6 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                     "ROLLBACK",
                     "ABORT",
                     "SAVEPOINT",
-                    "LOAD_EXTENSION",
                     "DELIMITER",
                     "SET_CONFIG",
                     "CONCURRENTLY",
@@ -235,13 +416,20 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 {
                     return Err(invalid());
                 }
+                if !is_sqlite_family(dialect) && is("LOAD_EXTENSION") {
+                    let mut next = i;
+                    skip_sqlite_trivia(b, &mut next);
+                    if b.get(next) == Some(&b'(') {
+                        return Err(invalid());
+                    }
+                }
                 if word
                     .get(..12)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PG_ADVISORY_"))
                 {
                     return Err(invalid());
                 }
-                if is("PRAGMA") {
+                if !is_sqlite_family(dialect) && is("PRAGMA") {
                     return Err(invalid());
                 }
                 let prefix = &words[..word_count.min(words.len())];
@@ -288,9 +476,96 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
     Ok(())
 }
 
+const fn is_sqlite_family(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::Sqlite | Dialect::LibSql | Dialect::D1)
+}
+
+const fn is_pg_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Critical lexical policy: identifiers must not be confused with executable directives.
+    #[test]
+    fn sqlite_directives_and_identifier_context() {
+        for sql in [
+            "SELECT 1 AS pragma",
+            "CREATE TABLE \"load_extension\"(id)",
+            "CREATE TABLE load_extension(id)",
+            "INSERT INTO \"load_extension\"(id) VALUES (1)",
+            "INSERT INTO main./*x*/load_extension(id) VALUES (1)",
+            "CREATE TABLE main.\"load_extension\"(id)",
+            "INSERT INTO main.\"load_extension\"(id) VALUES (1)",
+            "CREATE TABLE IF NOT EXISTS main.\"load_extension\"(id)",
+            "CREATE TABLE IF /*x*/ NOT EXISTS main.load_extension(id)",
+            "CREATE TABLE IF NOT EXISTS main.[load_extension](id)",
+        ] {
+            for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+                assert!(preflight(sql, dialect).is_ok(), "{dialect:?}: {sql}");
+            }
+            assert!(reject_sqlite_directives(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "/*x*/ PRAGMA foreign_keys=OFF",
+            "SELECT 1; /*x*/ ATTACH DATABASE 'x' AS x",
+            "DETACH DATABASE x",
+            "SELECT load_extension /*x*/ ('x')",
+            "SELECT \"load_extension\"/*x*/('unused')",
+            "SELECT [load_extension]('x')",
+            "SELECT `load_extension`('x')",
+            "CREATE TABLE t AS SELECT load_extension('x')",
+            "CREATE TABLE t (id DEFAULT (load_extension('x')))",
+            "INSERT INTO t(id) VALUES (load_extension('x'))",
+            "INSERT INTO main.\"load_extension\"(id) VALUES (\"load_extension\"('x'))",
+            "SELECT 1 WHERE load_extension('x')",
+            "SELECT * FROM load_extension('x')",
+            "SELECT * FROM \"load_extension\"('x')",
+        ] {
+            assert!(reject_sqlite_directives(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (id DEFAULT (load_extension('x')))",
+            "INSERT INTO t(id) VALUES (load_extension('x'))",
+            "SELECT 1 WHERE load_extension('x')",
+            "SELECT * FROM load_extension('x')",
+        ] {
+            for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+                assert!(preflight(sql, dialect).is_err(), "{dialect:?}: {sql}");
+            }
+        }
+        assert!(preflight("SELECT \"load_extension\"('unused')", Dialect::LibSql).is_ok());
+    }
+
+    // Critical lexical boundaries: PostgreSQL identifiers and ClickHouse nesting.
+    #[test]
+    fn identifier_dollar_quotes_and_nested_comments() {
+        for sql in [
+            "SELECT 1 AS a$$; COMMIT; -- $$",
+            "SELECT 1 AS café$$; COMMIT; -- $$",
+            "SELECT 1 AS a$tag$; ABORT; -- $tag$",
+            "SELECT $1",
+            "SELECT $123$; COMMIT; -- $123$",
+        ] {
+            assert_eq!(
+                preflight(sql, Dialect::Postgres).unwrap_err().kind(),
+                ErrorKind::InvalidArgument,
+                "{sql}"
+            );
+        }
+        assert!(preflight("SELECT 1 AS a$tag$", Dialect::Postgres).is_ok());
+        assert!(preflight("SELECT $fn$ COMMIT; $fn$", Dialect::Postgres).is_ok());
+        assert!(
+            preflight(
+                "SELECT 1; /* /* */ ' */ ; COMMIT; -- '",
+                Dialect::ClickHouse
+            )
+            .is_err()
+        );
+        assert!(preflight("SELECT 1 /* /* nested */ outer */", Dialect::ClickHouse).is_ok());
+    }
 
     #[test]
     fn rejects_security_regressions() {

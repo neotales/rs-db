@@ -292,6 +292,17 @@ async fn table_count(provider: &LibsqlPoolProvider, names: &str) -> i64 {
     .await
 }
 
+async fn catalog(provider: &LibsqlPoolProvider) -> Vec<neotales_dbapi::Row> {
+    let mut session = provider.acquire_libsql_session().await.unwrap();
+    session
+        .fetch_all_async(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master ORDER BY type, name",
+            QueryOptions::new().limit(RowLimit::new(1024, 1024 * 1024).unwrap()),
+        )
+        .await
+        .unwrap()
+}
+
 async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -326,6 +337,39 @@ async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
 async fn compiled_driver_trigger_ledger_and_rollback() {
     let (_container, provider) = authenticated_sqld().await;
     let backend = LibsqlBackend::new("driver_log").unwrap();
+    let catalog_before = catalog(&provider).await;
+    // Core compilation accepts this quoted function identifier, but libSQL's
+    // provider policy refuses the later unit. Earlier units must remain unapplied.
+    let refused = Migration::from_schema_for_dialect(
+        1,
+        "later-policy-refusal",
+        SchemaDialect::LibSql,
+        |_, builder| {
+            Ok(builder
+                .create("refusal_early", |table| {
+                    table.integer("id");
+                })
+                .dialect_sql(DialectSql::new().libsql("SELECT \"load_extension\"('unused')")))
+        },
+    )
+    .unwrap();
+    let refused_set = definitions(vec![refused]);
+    assert!(
+        backend
+            .up(&provider, "refusal", &refused_set, "fp", &["refusal_early"])
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&provider, "'refusal_early'").await, 0);
+    assert_eq!(catalog(&provider).await, catalog_before);
+    assert!(
+        backend
+            .inspect(&provider, "refusal", &refused_set, "fp")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     let migration = Migration::from_schema_for_dialect_with_down(
         1, "audit", SchemaDialect::LibSql,
         |driver, b| {

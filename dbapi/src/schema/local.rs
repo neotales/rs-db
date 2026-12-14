@@ -664,12 +664,14 @@ pub(super) async fn execute_local_ops_on_pool(
         .dialect()
         .ok_or_else(|| DbError::new(ErrorKind::Unsupported))?;
     let steps = super::compile::plan_ops(dialect, ops)?;
+    super::reject_mixed_postgres_online(dialect, ops, &steps)?;
     if steps.is_empty() {
         return Ok(());
     }
-    if steps.iter().any(|s| {
-        matches!(s, Step::Trusted(_)) || (dialect == Dialect::Mssql && matches!(s, Step::Sql(_)))
-    }) && !pool.capabilities().trusted_scripts
+    if steps
+        .iter()
+        .any(|s| matches!(s, Step::Trusted(_) | Step::Batch(_)))
+        && !pool.capabilities().trusted_scripts
     {
         return Err(DbError::new(ErrorKind::Unsupported));
     }
@@ -686,10 +688,11 @@ async fn execute_planned_local_ops_on_session(
     if session.dialect() != Some(dialect) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
+    super::reject_mixed_postgres_online(dialect, ops, &steps)?;
     for step in &steps {
         match step {
             Step::Trusted(step) => session.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => session.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => session.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
@@ -785,7 +788,7 @@ async fn execute_local_sqlite_ops_on_session(
                 .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
             Err(err) => match tx.rollback_async().await {
                 Ok(()) => Err(err),
-                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+                Err(rollback) => Err(super::rollback_failure(err, rollback)),
             },
         }
     }
@@ -795,7 +798,7 @@ async fn execute_local_sqlite_ops_on_session(
 
 async fn execute_local_steps_sequential(
     session: &mut dyn local::Session,
-    dialect: Dialect,
+    _dialect: Dialect,
     steps: &[Step],
 ) -> Result<(), DbError> {
     for step in steps {
@@ -805,14 +808,16 @@ async fn execute_local_steps_sequential(
                     .execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
+            Step::Batch(sql) => {
+                session
+                    .execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
-                if dialect == Dialect::Mssql {
-                    session
-                        .execute_trusted_script_async(sql, QueryOptions::new())
-                        .await?;
-                } else {
-                    session.execute_async(sql, QueryOptions::new()).await?;
-                }
+                session.execute_async(sql, QueryOptions::new()).await?;
+            }
+            Step::Raw(sql) => {
+                session.execute_async(sql, QueryOptions::new()).await?;
             }
             Step::Sqlite(_) => return Err(DbError::new(ErrorKind::Unsupported)),
         }
@@ -829,13 +834,14 @@ pub(super) async fn execute_local_ops_on_tx<'s>(
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
     let steps = super::compile::plan_ops(dialect, ops)?;
+    super::reject_mixed_postgres_online(dialect, ops, &steps)?;
     if steps.is_empty() {
         return Ok(());
     }
     for step in &steps {
         match step {
             Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => tx.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
@@ -848,7 +854,7 @@ pub(super) async fn execute_local_ops_on_tx<'s>(
             )
             .await?;
     }
-    run_local_steps_in_tx(tx, dialect, &steps).await
+    run_preflighted_local_steps_in_tx(tx, dialect, &steps).await
 }
 
 async fn run_local_steps_in_tx<'s>(
@@ -859,23 +865,33 @@ async fn run_local_steps_in_tx<'s>(
     for step in steps {
         match step {
             Step::Trusted(step) => tx.preflight_trusted_script(&step.sql)?,
-            Step::Sql(sql) if dialect == Dialect::Mssql => tx.preflight_trusted_script(sql)?,
+            Step::Batch(sql) => tx.preflight_trusted_script(sql)?,
             _ => {}
         }
     }
+    run_preflighted_local_steps_in_tx(tx, dialect, steps).await
+}
+
+async fn run_preflighted_local_steps_in_tx<'s>(
+    tx: &mut (dyn local::Transaction<'s> + 's),
+    _dialect: Dialect,
+    steps: &[Step],
+) -> Result<(), DbError> {
     for step in steps {
         match step {
             Step::Trusted(step) => {
                 tx.execute_trusted_script_async(&step.sql, QueryOptions::new())
                     .await?;
             }
+            Step::Batch(sql) => {
+                tx.execute_trusted_script_async(sql, QueryOptions::new())
+                    .await?;
+            }
             Step::Sql(sql) => {
-                if dialect == Dialect::Mssql {
-                    tx.execute_trusted_script_async(sql, QueryOptions::new())
-                        .await?;
-                } else {
-                    tx.execute_async(sql, QueryOptions::new()).await?;
-                }
+                tx.execute_async(sql, QueryOptions::new()).await?;
+            }
+            Step::Raw(sql) => {
+                tx.execute_async(sql, QueryOptions::new()).await?;
             }
             Step::Sqlite(task) => run_local_sqlite_task(tx, task).await?,
         }
@@ -923,11 +939,16 @@ impl<'a> LocalSqliteFkGuard<'a> {
             .execute_async("pragma foreign_keys = on", QueryOptions::new())
             .await;
         let verified = read_local_sqlite_fk_pragma(self.session).await;
-        restore.map_err(|err| err.with_kind(ErrorKind::WriteOutcomeUnknown))?;
-        match verified {
-            Ok(true) => {}
-            Ok(false) => return Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
-            Err(err) => return Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+        let cleanup = restore.and_then(|_| match verified {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DbError::new(ErrorKind::WriteOutcomeUnknown)),
+            Err(err) => Err(err),
+        });
+        if let Err(err) = cleanup {
+            return match result {
+                Err(original) => Err(original),
+                Ok(_) => Err(err.with_kind(ErrorKind::WriteOutcomeUnknown)),
+            };
         }
         if !matches!(
             result.as_ref().err().map(|e| e.kind()),
@@ -1030,7 +1051,7 @@ where
                 .map_err(|err| err.with_kind(ErrorKind::CommitOutcomeUnknown)),
             Err(err) => match tx.rollback_async().await {
                 Ok(()) => Err(err),
-                Err(rollback) => Err(rollback.with_kind(ErrorKind::WriteOutcomeUnknown)),
+                Err(rollback) => Err(super::rollback_failure(err, rollback)),
             },
         }
     }

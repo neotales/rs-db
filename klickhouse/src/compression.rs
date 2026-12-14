@@ -13,6 +13,7 @@ use crate::io::ClickhouseRead;
 use crate::protocol::CompressionMethod;
 use crate::{KlickhouseError, Result};
 
+#[allow(unsafe_code)] // SAFETY: audited LZ4 FFI and Vec initialization sites have local SAFETY explanations.
 pub async fn compress_block(block: Block, revision: u64) -> Result<(Vec<u8>, usize)> {
     let mut raw = vec![];
     block.write(&mut raw, revision).await?;
@@ -42,6 +43,7 @@ pub async fn compress_block(block: Block, revision: u64) -> Result<(Vec<u8>, usi
     Ok((compressed, raw_len))
 }
 
+#[allow(unsafe_code)] // SAFETY: audited LZ4 FFI and Vec initialization sites have local SAFETY explanations.
 pub fn decompress_block(data: &[u8], decompressed_size: u32) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(decompressed_size as usize + 1);
 
@@ -160,6 +162,7 @@ impl<'a, R: ClickhouseRead + 'static> DecompressionReader<'a, R> {
 }
 
 impl<R: ClickhouseRead + 'static> AsyncRead for DecompressionReader<'_, R> {
+    #[allow(unsafe_code)] // SAFETY: the audited lifetime transmute in this private reader is explained at its unsafe site.
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

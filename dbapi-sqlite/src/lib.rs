@@ -473,6 +473,19 @@ impl Pool for SqlitePoolProvider {
             Ok(Box::new(session) as Box<dyn Session>)
         })
     }
+
+    fn fetch_all_async<'a>(
+        &'a self,
+        sql: &'a str,
+        mut options: QueryOptions,
+    ) -> DbFuture<'a, Vec<neotales_dbapi::Row>> {
+        Box::pin(async move {
+            neotales_dbapi::reject_unhandled_pool_options(&options)?;
+            options.prepare_provider(self.defaults())?;
+            let mut session = self.acquire_async().await?;
+            session.fetch_all_async(sql, options).await
+        })
+    }
 }
 
 impl sync::Pool for SqlitePoolProvider {

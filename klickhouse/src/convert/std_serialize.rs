@@ -108,6 +108,7 @@ impl ToSql for &str {
 }
 
 impl<T: ToSql + 'static> ToSql for Vec<T> {
+    #[allow(unsafe_code)] // SAFETY: the transmute is guarded by exact TypeId checks and a one-byte element size assertion.
     fn to_sql(self, type_hint: Option<&Type>) -> Result<Value> {
         let type_hint = type_hint
             .and_then(|x| x.unarray())

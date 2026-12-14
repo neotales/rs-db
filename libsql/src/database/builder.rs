@@ -168,12 +168,14 @@ cfg_core! {
         /// Using this setting is very UNSAFE and you are expected to use the libsql in adherence
         /// with the sqlite3 threadsafe rules or else you WILL create undefined behavior. Use at
         /// your own risk.
+        #[allow(unsafe_code)] // SAFETY: this opt-in API transfers SQLite threading obligations to its caller.
         pub unsafe fn skip_safety_assert(mut self, skip: bool) -> Builder<Local> {
             self.inner.skip_safety_assert = skip;
             self
         }
 
         /// Build the local database.
+        #[allow(unsafe_code)] // SAFETY: the sole unchecked open requires the caller's unsafe opt-in above.
         pub async fn build(self) -> Result<Database> {
             let db = if self.inner.path == std::path::Path::new(":memory:") {
                 let db = if !self.inner.skip_safety_assert {
@@ -325,12 +327,14 @@ cfg_replication! {
         /// Using this setting is very UNSAFE and you are expected to use the libsql in adherence
         /// with the sqlite3 threadsafe rules or else you WILL create undefined behavior. Use at
         /// your own risk.
+        #[allow(unsafe_code)] // SAFETY: this opt-in API transfers SQLite threading obligations to its caller.
         pub unsafe fn skip_safety_assert(mut self, skip: bool) -> Builder<RemoteReplica> {
             self.inner.skip_safety_assert = skip;
             self
         }
 
         /// Build the remote embedded replica database.
+        #[allow(unsafe_code)] // SAFETY: the unchecked open below requires the caller's unsafe opt-in.
         pub async fn build(self) -> Result<Database> {
             let RemoteReplica {
                 path,
@@ -458,7 +462,7 @@ cfg_replication! {
                 .await?
             } else {
                 // SAFETY: this can only be enabled via the unsafe config function
-                // `skip_safety_assert`.
+                // `skip_safety_assert`; the caller accepts SQLite's threading safety obligations.
                 unsafe  {
                     crate::local::Database::open_http_sync_internal2(
                         connector,

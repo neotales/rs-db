@@ -16,6 +16,60 @@ fn mssql_raw_sql_rejects_stacked_statements_during_preflight() {
 }
 
 #[test]
+fn mssql_raw_rejected_offline_without_promoting_to_batch() {
+    let plan = SchemaBuilder::new()
+        .create_table("items", |t| {
+            t.integer("id");
+        })
+        .raw("CREATE TABLE x (id int) DROP TABLE y")
+        .build();
+    assert_eq!(
+        plan.to_sql(Dialect::Mssql).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        plan.to_script(Dialect::Mssql).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    let (index, error) = plan
+        .compile_script_indexed(
+            Dialect::Mssql,
+            &neotales_dbapi::schema::SchemaCompileOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!((index, error.kind()), (1, ErrorKind::InvalidArgument));
+    let explicit = SchemaBuilder::new()
+        .dialect_sql(DialectSql::new().mssql("CREATE TABLE x (id int)"))
+        .build();
+    assert!(explicit.to_sql(Dialect::Mssql).is_ok());
+    assert!(explicit.to_script(Dialect::Mssql).is_ok());
+}
+
+#[test]
+fn mssql_generated_batches_are_isolated_in_scripts() {
+    let schema = SchemaBuilder::new()
+        .create_schema("tenant")
+        .create_table("items", |t| {
+            t.integer("id");
+        })
+        .build()
+        .to_script(Dialect::Mssql)
+        .unwrap();
+    assert!(
+        schema.contains("create schema [tenant]\nGO\ncreate table"),
+        "{schema}"
+    );
+    let drop_default = SchemaBuilder::new()
+        .table("items", |t| {
+            t.drop_column("value");
+        })
+        .build()
+        .to_script(Dialect::Mssql)
+        .unwrap();
+    assert!(drop_default.contains("\nGO\nalter table"), "{drop_default}");
+}
+
+#[test]
 fn empty_plan_has_no_script_for_any_dialect() {
     let plan = SchemaBuilder::new().build();
     for dialect in [
@@ -51,6 +105,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 struct Counts {
     acquire: usize,
     execute: usize,
+    batch: usize,
     fetch: usize,
     begin: usize,
     preflight: Vec<String>,
@@ -123,6 +178,9 @@ macro_rules! gates {
                     }
                     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
                         self.state.lock().unwrap().preflight.push(sql.to_owned());
+                        if !self.trusted {
+                            return Err(DbError::new(ErrorKind::Unsupported));
+                        }
                         if self.reject && sql.contains("second_table") {
                             return Err(DbError::new(ErrorKind::Unsupported));
                         }
@@ -145,6 +203,7 @@ macro_rules! gates {
                     ) -> DbFuture<'a, ()> {
                         Box::pin(async move {
                             self.state.lock().unwrap().execute += 1;
+                            self.state.lock().unwrap().batch += 1;
                             Ok(())
                         })
                     }
@@ -180,6 +239,199 @@ macro_rules! gates {
                 fn rollback_async(self: Box<Self>) -> DbFuture<'s, ()> {
                     Box::pin(async { Ok(()) })
                 }
+            }
+
+            #[test]
+            fn postgres_online_and_native_refused_before_effects() {
+                block_on(async {
+                    let mut mock = Mock::new(Dialect::Postgres);
+                    let plan = SchemaBuilder::new()
+                        .op(neotales_dbapi::schema::DropIndex::new("items", "items_idx")
+                            .concurrently())
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table first_table (id int)"),
+                        )
+                        .build();
+                    assert_eq!(
+                        execute_pool!($local, plan, mock).await.unwrap_err().kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(mock.state.lock().unwrap().acquire, 0);
+                    assert_eq!(
+                        execute_session!($local, plan, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    mock.assert_no_dispatch();
+                    let ordinary = SchemaBuilder::new()
+                        .op(neotales_dbapi::schema::DropIndex::new("items", "items_idx")
+                            .concurrently())
+                        .create_table("first_table", |t| {
+                            t.integer("id");
+                        })
+                        .build();
+                    assert_eq!(
+                        execute_pool!($local, ordinary, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(
+                        execute_session!($local, ordinary, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(mock.state.lock().unwrap().acquire, 0);
+                    mock.assert_no_dispatch();
+                    let nested = SchemaBuilder::new()
+                        .create_table("items", |t| {
+                            t.integer("id");
+                            t.index("id").online();
+                        })
+                        .build();
+                    assert_eq!(
+                        execute_pool!($local, nested, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(
+                        execute_session!($local, nested, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    mock.assert_no_dispatch();
+                });
+            }
+
+            #[test]
+            fn existing_transaction_preflights_each_unit_once() {
+                block_on(async {
+                    let mut mock = Mock::new(Dialect::Postgres);
+                    let plan = SchemaBuilder::new()
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table first_table (id int)"),
+                        )
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table second_table (id int)"),
+                        )
+                        .build();
+                    execute_tx!($local, plan, mock).await.unwrap();
+                    let state = mock.state.lock().unwrap();
+                    assert_eq!(state.preflight.len(), 2);
+                    assert_eq!(state.execute, 2);
+                });
+            }
+
+            #[test]
+            fn owned_transaction_preflights_both_boundaries() {
+                block_on(async {
+                    let mut mock = Mock::new(Dialect::Postgres);
+                    let plan = SchemaBuilder::new()
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table first_table (id int)"),
+                        )
+                        .build();
+                    execute_session!($local, plan, mock).await.unwrap();
+                    let state = mock.state.lock().unwrap();
+                    assert_eq!((state.begin, state.preflight.len(), state.batch), (1, 2, 1));
+                });
+            }
+
+            #[test]
+            fn mssql_check_replacement_is_an_owned_transaction() {
+                block_on(async {
+                    let mut mock = Mock::new(Dialect::Mssql);
+                    mock.trusted = false;
+                    let plan = SchemaBuilder::new()
+                        .table("items", |t| {
+                            t.replace_check(
+                                "ck_items",
+                                neotales_dbapi::query::prelude::col("id").gt(0),
+                            )
+                        })
+                        .build();
+                    execute_session!($local, plan, mock).await.unwrap();
+                    let state = mock.state.lock().unwrap();
+                    assert_eq!((state.begin, state.execute, state.batch), (1, 2, 0));
+                });
+            }
+
+            #[test]
+            fn mssql_view_uses_batch_and_checks_capability() {
+                block_on(async {
+                    let mut mock = Mock::new(Dialect::Mssql);
+                    let plan = SchemaBuilder::new()
+                        .op(neotales_dbapi::schema::create_view(
+                            "v",
+                            neotales_dbapi::schema::ViewBody::trusted_sql("select 1"),
+                        ))
+                        .build();
+                    let mixed = SchemaBuilder::new()
+                        .create_table("items", |t| {
+                            t.integer("id");
+                        })
+                        .op(neotales_dbapi::schema::create_view(
+                            "v",
+                            neotales_dbapi::schema::ViewBody::trusted_sql("select 1"),
+                        ))
+                        .build();
+                    mock.trusted = false;
+                    let mixed_schema = SchemaBuilder::new()
+                        .create_table("items", |t| {
+                            t.integer("id");
+                        })
+                        .create_schema("tenant")
+                        .build();
+                    assert_eq!(
+                        execute_pool!($local, mixed_schema, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::Unsupported
+                    );
+                    assert_eq!(
+                        execute_session!($local, mixed_schema, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::Unsupported
+                    );
+                    mock.assert_no_dispatch();
+                    assert_eq!(
+                        execute_pool!($local, mixed, mock).await.unwrap_err().kind(),
+                        ErrorKind::Unsupported
+                    );
+                    assert_eq!(
+                        execute_session!($local, mixed, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::Unsupported
+                    );
+                    mock.assert_no_dispatch();
+                    mock.state.lock().unwrap().preflight.clear();
+                    assert_eq!(
+                        execute_pool!($local, plan, mock).await.unwrap_err().kind(),
+                        ErrorKind::Unsupported
+                    );
+                    assert_eq!(mock.state.lock().unwrap().acquire, 0);
+                    mock.trusted = true;
+                    execute_session!($local, plan, mock).await.unwrap();
+                    let state = mock.state.lock().unwrap();
+                    assert_eq!(
+                        (state.execute, state.batch, state.preflight.len()),
+                        (1, 1, 1)
+                    );
+                });
             }
 
             #[test]
@@ -258,7 +510,7 @@ macro_rules! gates {
             }
 
             #[test]
-            fn mssql_portable_ddl_checks_capability_before_checkout() {
+            fn mssql_portable_ddl_uses_ordinary_provider_without_batch_capability() {
                 block_on(async {
                     let mut pool = Mock::new(Dialect::Mssql);
                     pool.trusted = false;
@@ -266,17 +518,15 @@ macro_rules! gates {
                         .create_table("first_table", |t| {
                             t.integer("id");
                         })
+                        .table("first_table", |t| {
+                            t.index("id");
+                        })
                         .build();
-                    assert_eq!(
-                        execute_pool!($local, plan, pool).await.unwrap_err().kind(),
-                        ErrorKind::Unsupported
-                    );
-                    assert_eq!(
-                        pool.schema().apply(&plan).await.unwrap_err().kind(),
-                        ErrorKind::Unsupported
-                    );
-                    assert_eq!(pool.state.lock().unwrap().acquire, 0);
-                    pool.assert_no_dispatch();
+                    execute_pool!($local, plan, pool).await.unwrap();
+                    pool.schema().apply(&plan).await.unwrap();
+                    let state = pool.state.lock().unwrap();
+                    assert_eq!((state.acquire, state.execute), (2, 4));
+                    assert!(state.preflight.is_empty());
                 });
             }
 
@@ -303,17 +553,17 @@ macro_rules! gates {
             }
 
             #[test]
-            fn mssql_preflights_every_ordinary_step_before_dispatch() {
+            fn late_trusted_refusal_precedes_all_dispatch() {
                 block_on(async {
-                    let mut mock = Mock::new(Dialect::Mssql);
+                    let mut mock = Mock::new(Dialect::Postgres);
                     mock.reject = true;
                     let plan = SchemaBuilder::new()
-                        .create_table("first_table", |t| {
-                            t.integer("id");
-                        })
-                        .create_table("second_table", |t| {
-                            t.integer("id");
-                        })
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table first_table (id int)"),
+                        )
+                        .dialect_sql(
+                            DialectSql::new().postgres("create table second_table (id int)"),
+                        )
                         .build();
                     assert_eq!(
                         execute_session!($local, plan, mock)
@@ -360,6 +610,29 @@ macro_rules! gates {
                         execute_tx!($local, plan, mock).await.unwrap_err().kind(),
                         ErrorKind::InvalidArgument
                     );
+                    mock.assert_no_dispatch();
+                    let mixed = SchemaBuilder::new()
+                        .create_table("first_table", |t| {
+                            t.integer("id");
+                        })
+                        .raw("CREATE TABLE x (id int) DROP TABLE second_table")
+                        .build();
+                    assert_eq!(
+                        execute_pool!($local, mixed, mock).await.unwrap_err().kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(
+                        execute_session!($local, mixed, mock)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(
+                        execute_tx!($local, mixed, mock).await.unwrap_err().kind(),
+                        ErrorKind::InvalidArgument
+                    );
+                    assert_eq!(mock.state.lock().unwrap().acquire, 0);
                     mock.assert_no_dispatch();
                 });
             }
