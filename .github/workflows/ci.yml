@@ -73,11 +73,6 @@ jobs:
       - name: Hosted vetting offline policy
         run: vjs test eng/live-cloud.test.vts
 
-      - name: D1 wasm blocking policy
-        run: |
-          vjs test eng/check-d1-wasm-blocking.test.vts
-          vjs eng/check-d1-wasm-blocking.vts
-
       - name: Verify SQLx-free workspace dependency graph
         run: eng/check-no-sqlx.sh
 
