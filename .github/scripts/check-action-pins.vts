@@ -229,7 +229,20 @@ function checkFile(file: string): number {
     if (!using || using.kind !== "scalar" || using.value !== "composite")
       throw new Error("unsupported action type");
     steps(field(runs, "steps"));
+    const actionSteps = field(runs, "steps")!;
+    if (!actionSteps.items.length) throw new Error("composite steps must be nonempty");
+    for (const step of actionSteps.items) {
+      const run = field(step, "run"), stepUses = field(step, "uses"), shell = field(step, "shell");
+      if (!!run === !!stepUses || run && (run.kind !== "scalar" || !run.value.trim() ||
+          !shell || shell.kind !== "scalar" || !shell.value.trim()) ||
+          stepUses && (stepUses.kind !== "scalar" || !stepUses.value.trim()))
+        throw new Error("composite step requires uses or run with shell");
+    }
   } else {
+    const on = field(tree, "on");
+    if (!on || on.kind === "scalar" && !on.value.trim() ||
+        on.kind === "map" && !on.entries.length || on.kind === "seq" && !on.items.length)
+      throw new Error("workflow on must be nonempty");
     const jobs = field(tree, "jobs");
     if (!jobs || jobs.kind !== "map" || !jobs.entries.length) throw new Error("workflow jobs must be a nonempty mapping");
     for (const entry of jobs.entries) {
@@ -238,7 +251,29 @@ function checkFile(file: string): number {
       const jobSteps = field(entry.value, "steps");
       if (uses) {
         if (uses.kind !== "scalar" || jobSteps) throw new Error("reusable job must have scalar uses and no steps");
-      } else steps(jobSteps);
+      } else {
+        const runner = field(entry.value, "runs-on");
+        const validRunnerObject = runner?.kind === "map" && runner.entries.length > 0 &&
+          runner.entries.every(item => {
+            if (item.key === "group") return item.value.kind === "scalar" && !!item.value.value.trim();
+            if (item.key === "labels") return item.value.kind === "scalar" && !!item.value.value.trim() ||
+              item.value.kind === "seq" && item.value.items.length > 0 &&
+                item.value.items.every(label => label.kind === "scalar" && !!label.value.trim());
+            return false;
+          });
+        if (!runner || !(runner.kind === "scalar" && !!runner.value.trim()) &&
+            !(runner.kind === "seq" && runner.items.length > 0 && runner.items.every(item => item.kind === "scalar" && !!item.value.trim())) &&
+            !validRunnerObject)
+          throw new Error("ordinary job requires a valid runs-on");
+        steps(jobSteps);
+        if (!jobSteps!.items.length) throw new Error("steps must be nonempty");
+        for (const step of jobSteps!.items) {
+          const run = field(step, "run"), stepUses = field(step, "uses");
+          if (!!run === !!stepUses || run && (run.kind !== "scalar" || !run.value.trim()) ||
+              stepUses && (stepUses.kind !== "scalar" || !stepUses.value.trim()))
+            throw new Error("each step requires exactly one nonempty run or uses");
+        }
+      }
     }
   }
   let pins = 0;

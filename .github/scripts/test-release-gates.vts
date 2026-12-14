@@ -61,6 +61,25 @@ jobs:
 `, 0);
   const valid = workflow(pin);
   fixture("valid workflow control", valid, 0);
+  fixture("missing trigger", valid.replace("on: push\n", ""), 1);
+  fixture("missing runner", valid.replace("    runs-on: ubuntu-latest\n", ""), 1);
+  fixture("group-only runner", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      group: hosted"), 0);
+  fixture("labels-only runner scalar", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      labels: linux"), 0);
+  fixture("labels-only runner sequence", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      labels: [linux, x64]"), 0);
+  fixture("group and labels runner", valid.replace("runs-on: ubuntu-latest",
+    "runs-on:\n      group: hosted\n      labels: [linux, x64]"), 0);
+  fixture("top-level runner sequence", valid.replace("runs-on: ubuntu-latest", "runs-on: [linux, x64]"), 0);
+  for (const [label, runner] of [
+    ["empty group", "group: ''"], ["empty labels scalar", "labels: ''"],
+    ["empty labels sequence", "labels: []"], ["malformed labels sequence", "labels: [linux, '']"],
+    ["empty group with labels", "group: ''\n      labels: linux"], ["unknown runner key", "other: linux"],
+  ] as const)
+    fixture(`invalid runner object ${label}`, valid.replace("runs-on: ubuntu-latest", `runs-on:\n      ${runner}`), 1);
+  fixture("empty steps", valid.replace(`    steps:\n      ${pin}`, `    steps: []\n    # retained pin elsewhere\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      ${pin}`), 1);
+  fixture("step neither run nor uses", workflow(`- name: empty\n- ${pin.slice(2)}`), 1);
+  fixture("step both run and uses", workflow(`- run: echo hi\n  uses: actions/checkout@${sha} # v7\n- ${pin.slice(2)}`), 1);
+  fixture("empty run", workflow(`- run: ''\n- ${pin.slice(2)}`), 1);
+  fixture("empty uses", workflow(`- uses: ''\n- ${pin.slice(2)}`), 1);
   fixture("quoted uses", workflow(`- "uses": "actions/checkout@${sha}" # v7`), 0);
   fixture("block scalar and quoted hash", workflow(`- run: |-\n    echo "uses: fake@v1 # harmless"\n${pin}`), 0);
   fixture("CRLF", valid.replace(/\n/g, "\r\n"), 0);
@@ -107,9 +126,20 @@ jobs:
   fixture("bare CR cannot hide float", workflow(`${pin}\n- uses: actions/cache@v4`).replace(/\n/g, "\r"));
   writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@${sha} # v7\n`);
   rmSync(join(yaml, "fixture.yml"));
+  writeFileSync(join(yaml, "fixture.yml"), valid);
   check("composite action", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
   writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n`);
   check("composite floating action", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - run: echo valid\n      shell: bash\n    - uses: actions/checkout@${sha} # v7\n`);
+  check("composite run with shell", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  for (const [label, step] of [["composite neither", "- name: empty"], ["composite both", `- run: echo hi\n      uses: actions/checkout@${sha} # v7`],
+    ["composite run without shell", "- run: echo hi"]] as const) {
+    writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    ${step}\n    - uses: actions/checkout@${sha} # v7\n`);
+    check(label, ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  }
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps: []\n`);
+  check("composite empty steps", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  rmSync(join(yaml, "fixture.yml"));
   rmSync(join(yaml, "action.yml"));
   check("empty YAML directory", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
   writeFileSync(join(yaml, "fixture.yml"), workflow("- run: echo no-actions"));
@@ -133,6 +163,11 @@ jobs:
   const baseVersion = data.packages[0]?.version;
   if (typeof baseVersion !== "string" || data.packages.some(pkg => pkg.version !== baseVersion))
     throw new Error("workspace version mismatch");
+  const simulatedVersion = baseVersion === "0.1.0" ? "0.1.1" : "0.1.0";
+  if (simulatedVersion === baseVersion) throw new Error("simulated version must differ from candidate");
+  const graduatedRun = process.env.RELEASE_GATES_GRADUATED === "1";
+  if (graduatedRun && baseVersion !== "0.1.0")
+    throw new Error(`graduated gate requires baseVersion 0.1.0, got ${baseVersion}`);
   if (data.packages.length !== 24 || new Set(data.packages.map(p => p.name)).size !== PACKAGES.length ||
       !PACKAGES.every(name => data.packages.some(p => p.name === name))) throw new Error("package set mismatch");
   count++;
@@ -165,9 +200,21 @@ jobs:
     ["wrong name", JSON.stringify({ ...record, name: "wrong" }), 1],
     ["wrong version", JSON.stringify({ ...record, vers: "0.2.0" }), 1],
     ["wrong checksum", JSON.stringify({ ...record, cksum: "c".repeat(64) }), 1],
+    ["malformed version fatal", JSON.stringify({ ...record, vers: "v0.1.0" }), 1],
+    ["trailing newline version fatal", JSON.stringify({ ...record, vers: "0.1.0\n" }), 1],
   ] as const) {
     writeFileSync(index, content);
-    check(`sparse ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected, indexEnv);
+    check(`sparse ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected,
+      label.includes("malformed version") || label.includes("trailing newline version")
+        ? { ...indexEnv, INDEX_ALLOW_ABSENT: "1" } : indexEnv);
+  }
+  writeFileSync(index, JSON.stringify({ ...record, vers: "0.1.0-rc.1+build.7" }));
+  check("valid prerelease/build nonmatch is absent", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  for (const version of ["01.1.0", "0.1.0-rc.01"]) {
+    writeFileSync(index, JSON.stringify({ ...record, vers: version }));
+    check(`invalid SemVer ${version}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+      { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
   }
   writeFileSync(index, JSON.stringify(record));
   const exactDigest = command(["vjs", ".github/scripts/verify-sparse-index.vts"], indexEnv);
@@ -196,6 +243,12 @@ jobs:
     check(`sparse status ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected,
       { ...indexEnv, SPARSE_HTTP_STATUS: status, INDEX_PATH: index, INDEX_ALLOW_ABSENT: "1" });
   }
+  writeFileSync(index, JSON.stringify({ ...record, vers: "9.9.9" }));
+  check("valid nonmatching SemVer is absent", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  writeFileSync(index, `${JSON.stringify(record)}\n${JSON.stringify({ ...record, vers: "not-semver" })}`);
+  check("invalid unrelated record is fatal", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
 
   const planResult = command(["vjs", ".github/scripts/publish-plan.vts"]);
   if (!planResult.success) throw new Error(`publish plan: ${planResult.errorText()}`);
@@ -236,8 +289,10 @@ jobs:
   }
   for (const path of locks) copyFileSync(join(root, path), join(copy, path));
   copyFileSync(join(root, "eng/version-consistency.vts"), join(copy, "eng/version-consistency.vts"));
-  for (const name of ["manifest-version", "verify-sparse-index", "publish-plan"])
+  for (const name of ["manifest-version", "verify-sparse-index", "publish-plan", "check-release-tag",
+    "check-action-pins", "test-release-gates"])
     copyFileSync(join(root, `.github/scripts/${name}.vts`), join(copy, `.github/scripts/${name}.vts`));
+  copyFileSync(join(root, ".github/scripts/lib/yaml12.vts"), join(copy, ".github/scripts/lib/yaml12.vts"));
   mkdirSync(join(copy, "eng/lib"), { recursive: true });
   for (const name of ["package-preflight", "toml"])
     copyFileSync(join(root, `eng/lib/${name}.vts`), join(copy, `eng/lib/${name}.vts`));
@@ -464,7 +519,7 @@ if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
   const finalOriginal = readFileSync(finalManifest, "utf8");
   writeFileSync(finalManifest, `${finalOriginal}\n[invalid\n`);
   const beforeInvalid = manifests.map(path => readFileSync(join(copy, path), "utf8"));
-  check("malformed final manifest rejects before writes", ["vjs", "eng/version-consistency.vts"], 1, { VERSION_SET: "0.1.0" }, copy);
+  check("malformed final manifest rejects before writes", ["vjs", "eng/version-consistency.vts"], 1, { VERSION_SET: simulatedVersion }, copy);
   if (manifests.some((path, i) => readFileSync(join(copy, path), "utf8") !== beforeInvalid[i]))
     throw new Error("invalid final manifest caused partial writes");
   writeFileSync(finalManifest, finalOriginal);
@@ -498,16 +553,16 @@ if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
       writeFileSync(full, updated);
     }
   }
-  check("simulate 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: "0.1.0" }, copy);
-  writeMetadata("0.1.0");
+  check(`simulate ${simulatedVersion}`, ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: simulatedVersion }, copy);
+  writeMetadata(simulatedVersion);
   const stale = command(["vjs", "eng/version-consistency.vts"], { ...versionEnv, VERSION_SET: "" }, copy);
   if (stale.code !== 1 || locks.some(path => !stale.errorText().includes(path)))
     throw new Error(`all five stale locks must fail: ${stale.text()}${stale.errorText()}`);
   count++;
-  refreshLocks("0.1.0");
-  check("verify simulated 0.1.0", ["vjs", "eng/version-consistency.vts"], 0, { ...versionEnv, VERSION_SET: "" }, copy);
+  refreshLocks(simulatedVersion);
+  check(`verify simulated ${simulatedVersion}`, ["vjs", "eng/version-consistency.vts"], 0, { ...versionEnv, VERSION_SET: "" }, copy);
   // Run the fixed tag script against the disposable manifests.
-  check("simulated exact tag", ["vjs", join(root, ".github/scripts/check-release-tag.vts")], 0, { TAG: "v0.1.0" }, copy);
+  check("simulated exact tag", ["vjs", join(root, ".github/scripts/check-release-tag.vts")], 0, { TAG: `v${simulatedVersion}` }, copy);
   check("round trip original version", ["vjs", "eng/version-consistency.vts"], 0, { VERSION_SET: baseVersion }, copy);
   refreshLocks(baseVersion);
   writeMetadata(baseVersion);
@@ -533,8 +588,31 @@ if [ "$FIXTURE_SCENARIO" = transport ]; then exit 22; fi
     if (readFileSync(join(copy, relative), "utf8") !== readFileSync(pkg.manifest_path, "utf8"))
       throw new Error(`round trip changed ${relative}`);
   }
-  count++;
-  console.log(`release gates: ${count} fixtures passed (24 manifest probes; 0.1.0 round trip)`);
+  if (!graduatedRun) {
+    // Make a self-contained, actual 0.1.0 source checkout and run this entire
+    // suite once there. The guard only prevents creating another child.
+    check("prepare graduated checkout", ["vjs", "eng/version-consistency.vts"], 0,
+      { VERSION_SET: "0.1.0" }, copy);
+    refreshLocks("0.1.0");
+    writeMetadata("0.1.0");
+    check("graduated checkout gate", ["vjs", "eng/version-consistency.vts"], 0,
+      { ...versionEnv, VERSION_SET: "" }, copy);
+    check("graduated checkout tag", ["vjs", ".github/scripts/check-release-tag.vts"], 0,
+      { TAG: "v0.1.0" }, copy);
+    check("graduated checkout local git init", ["git", "init", "-q"], 0, {}, copy);
+    check("graduated checkout stage", ["git", "add", "."], 0, {}, copy);
+    check("graduated checkout commit", ["git", "-c", "user.name=fixture", "-c",
+      "user.email=fixture@example.invalid", "commit", "-qm", "disposable fixture"], 0, {}, copy);
+    const nested = command(["vjs", ".github/scripts/test-release-gates.vts"],
+      { RELEASE_GATES_GRADUATED: "1" }, copy);
+    const nestedSummary = nested.text().trim();
+    if (nested.code !== 0 || !nestedSummary.includes("graduated baseVersion 0.1.0") ||
+        !/^release gates: \d+ fixtures passed/m.test(nestedSummary))
+      throw new Error(`full graduated release-gate suite failed or omitted summary:\n${nestedSummary}${nested.errorText()}`);
+    count++;
+    console.log(`graduated checkout: ${nestedSummary}`);
+  }
+  console.log(`release gates: ${count} fixtures passed (24 manifest probes; ${graduatedRun ? "graduated baseVersion 0.1.0" : "simulated and nested full 0.1.0 graduation"})`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

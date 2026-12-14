@@ -22,6 +22,9 @@ try {
           typeof entry.yanked !== "boolean" || typeof entry.cksum !== "string" ||
           !/^[0-9a-f]{64}$/.test(entry.cksum))
         throw new Error(`invalid sparse-index record shape on line ${index + 1}`);
+      const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(entry.vers);
+      if (!semver || semver[0] !== entry.vers)
+        throw new Error(`invalid sparse-index SemVer on line ${index + 1}`);
       if (entry.name !== PACKAGE) throw new Error(`unexpected sparse-index package on line ${index + 1}`);
       return entry;
     });

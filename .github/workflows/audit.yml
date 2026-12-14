@@ -71,13 +71,14 @@ jobs:
       - name: Install cargo-audit 0.22.2
         run: cargo install cargo-audit --version 0.22.2 --locked
 
-      # `cargo audit` reads no config file. Every advisory ignore lives in
-      # deny.toml with its reason and delete condition, and is repeated here as
-      # `--ignore`. The list is deliberately short: an unmaintained
-      # testcontainers dependency and chrono/chrono-tz in the ClickHouse
-      # timezone fork.
+      # `cargo audit` reads no config file. Applicable deny.toml exceptions
+      # are repeated here as `--ignore`. The list is deliberately short:
+      # an unmaintained testcontainers dependency and chrono/chrono-tz in
+      # the ClickHouse timezone fork.
       # chrono-tz has no maintained drop-in timezone database API; remove its
-      # exception when that fork migrates (same rationale as deny.toml).
+      # exception when that fork migrates or maintenance resumes. This is
+      # audit-only: deny's unmaintained = "transitive" excludes chrono-tz,
+      # a direct dependency of the klickhouse workspace member.
       # Do not add another to make a red build green.
       - name: Check all five lockfiles against the advisory database
         run: |
