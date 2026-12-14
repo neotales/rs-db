@@ -35,6 +35,8 @@ async fn migrate(pool: &LibsqlPoolProvider) -> Result<(), Box<dyn std::error::Er
 ```
 
 An `Ok` result confirms the scripts and ledger committed. Never automatically replay an uncertain commit.
+Every supplied script in the requested direction is policy-checked before any wire request,
+including definitions not selected by remote history or rollback count.
 Declare every managed object so a new module rejects listed pre-existing tables.
 Static compilation cannot inspect indexes affected by column changes; supply explicit down SQL when automatic rollback is unavailable.
 Ledger reads have a 65,536-row and 16 MiB encoded-byte ceiling.

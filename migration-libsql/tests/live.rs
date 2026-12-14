@@ -9,13 +9,13 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use neotales_dbapi::{QueryOptions, RowLimit, Session};
+use neotales_dbapi::{Pool, QueryOptions, RowLimit, Session};
 use neotales_dbapi_libsql::{LibsqlConfig, LibsqlPoolProvider};
 use neotales_migration::schema::*;
 use neotales_migration::{FlattenManifest, Migration, Migrations};
@@ -78,24 +78,85 @@ fn start_sqld_with_key(public_key: Option<&str>) -> Container {
     container
 }
 
-async fn loopback_proxy(target: SocketAddr) -> u16 {
+struct CountingProxy {
+    port: u16,
+    connections: Arc<AtomicUsize>,
+    bytes: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CountingProxy {
+    fn reset(&self) {
+        self.connections.store(0, Ordering::SeqCst);
+        self.bytes.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CountingProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn loopback_proxy(target: SocketAddr) -> CountingProxy {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("loopback proxy listener");
     let port = listener.local_addr().expect("proxy address").port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+    let connections = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn({
+        let connections = connections.clone();
+        let bytes = bytes.clone();
+        async move {
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut inbound, _)) = accepted else { break };
+                        connections.fetch_add(1, Ordering::SeqCst);
+                        let bytes = bytes.clone();
+                        clients.spawn(async move {
+                            if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                                let (mut ir, mut iw) = inbound.split();
+                                let (mut or, mut ow) = outbound.split();
+                                let up_bytes = bytes.clone();
+                                let down_bytes = bytes.clone();
+                                let up = async {
+                                    let mut buf = [0; 8192];
+                                    loop {
+                                        let n = ir.read(&mut buf).await?;
+                                        if n == 0 { break; }
+                                        ow.write_all(&buf[..n]).await?;
+                                        up_bytes.fetch_add(n, Ordering::SeqCst);
+                                    }
+                                    ow.shutdown().await
+                                };
+                                let down = async {
+                                    let mut buf = [0; 8192];
+                                    loop {
+                                        let n = or.read(&mut buf).await?;
+                                        if n == 0 { break; }
+                                        iw.write_all(&buf[..n]).await?;
+                                        down_bytes.fetch_add(n, Ordering::SeqCst);
+                                    }
+                                    iw.shutdown().await
+                                };
+                                let _ = tokio::join!(up, down);
+                            }
+                        });
+                    }
+                    Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 }
-            });
+            }
         }
     });
-    port
+    CountingProxy {
+        port,
+        connections,
+        bytes,
+        task,
+    }
 }
 
 // Drop the response to one dispatched COMMIT. The ledger, not the transport
@@ -303,7 +364,7 @@ async fn catalog(provider: &LibsqlPoolProvider) -> Vec<neotales_dbapi::Row> {
         .unwrap()
 }
 
-async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
+async fn authenticated_sqld() -> (Container, CountingProxy, LibsqlPoolProvider, String) {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -315,7 +376,8 @@ async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
     let valid = fixture_jwt(&key, now + 3600);
     let expired = fixture_jwt(&key, now.saturating_sub(3600));
     let container = start_sqld_with_key(Some(&public_key));
-    let port = loopback_proxy(bridge_address(&container)).await;
+    let proxy = loopback_proxy(bridge_address(&container)).await;
+    let port = proxy.port;
     let provider = connect_with_token(port, &valid).await;
     // The ready server must reject both absent and expired JWTs before the ledger test.
     for token in ["", expired.as_str()] {
@@ -327,7 +389,7 @@ async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
             "sqld accepted an invalid credential"
         );
     }
-    (container, provider)
+    (container, proxy, provider, valid)
 }
 
 #[tokio::test]
@@ -335,33 +397,120 @@ async fn authenticated_sqld() -> (Container, LibsqlPoolProvider) {
 // Keep the ordered ledger lifecycle and its assertions in one fixture.
 #[allow(clippy::too_many_lines)]
 async fn compiled_driver_trigger_ledger_and_rollback() {
-    let (_container, provider) = authenticated_sqld().await;
+    let (container, _proxy, provider, valid) = authenticated_sqld().await;
     let backend = LibsqlBackend::new("driver_log").unwrap();
+    backend
+        .up(
+            &provider,
+            "baseline",
+            &definitions(vec![m(1, "baseline", "baseline_table")]),
+            "baseline-fp",
+            &["baseline_table"],
+        )
+        .await
+        .unwrap();
     let catalog_before = catalog(&provider).await;
-    // Core compilation accepts this quoted function identifier, but libSQL's
-    // provider policy refuses the later unit. Earlier units must remain unapplied.
-    let refused = Migration::from_schema_for_dialect(
+    let ledger_before = {
+        let mut session = provider.acquire_libsql_session().await.unwrap();
+        session.fetch_all_async("SELECT module,version,checksum,fingerprint,barrier,barrier_checksum FROM driver_log ORDER BY module,version", QueryOptions::new().limit(RowLimit::new(1024, 1024 * 1024).unwrap())).await.unwrap()
+    };
+    let metadata_before = {
+        let mut session = provider.acquire_libsql_session().await.unwrap();
+        session.fetch_all_async("SELECT module,fingerprint,barrier,barrier_checksum,applied_count,head_version,head_checksum FROM driver_log_modules ORDER BY module", QueryOptions::new().limit(RowLimit::new(1024, 1024 * 1024).unwrap())).await.unwrap()
+    };
+    // A separate fresh pool/proxy isolates dispatches from baseline setup.
+    let refused_proxy = loopback_proxy(bridge_address(&container)).await;
+    let probe = connect_with_token(refused_proxy.port, &valid).await;
+    let _ = catalog(&probe).await;
+    assert!(refused_proxy.connections.load(Ordering::SeqCst) > 0);
+    assert!(refused_proxy.bytes.load(Ordering::SeqCst) > 0);
+    probe.wait_for_cleanup_async().await.unwrap();
+    drop(probe);
+    let refused_provider = connect_with_token(refused_proxy.port, &valid).await;
+    refused_proxy.reset();
+    // New schema compilation rejects this forbidden native SQL. Persisted/legacy
+    // compiled artifacts still require the provider's pre-dispatch guard.
+    assert!(
+        Migration::from_schema_for_dialect(
+            1,
+            "later-policy-refusal",
+            SchemaDialect::LibSql,
+            |_, builder| {
+                Ok(builder
+                    .create("refusal_early", |table| {
+                        table.integer("id");
+                    })
+                    .dialect_sql(DialectSql::new().libsql("SELECT \"load_extension\"('unused')")))
+            },
+        )
+        .is_err()
+    );
+    let valid_unit = Migration::from_schema_for_dialect(
         1,
         "later-policy-refusal",
         SchemaDialect::LibSql,
         |_, builder| {
-            Ok(builder
-                .create("refusal_early", |table| {
-                    table.integer("id");
-                })
-                .dialect_sql(DialectSql::new().libsql("SELECT \"load_extension\"('unused')")))
+            Ok(builder.create("refusal_early", |table| {
+                table.integer("id");
+            }))
         },
+    )
+    .unwrap();
+    let refused = Migration::new(
+        1,
+        "later-policy-refusal",
+        format!(
+            "{}\nSELECT \"load_extension\"('unused');",
+            valid_unit.up_sql()
+        ),
+        Some(format!(
+            "{}\nEXPLAIN PRAGMA foreign_keys = OFF;",
+            valid_unit.down_sql().unwrap()
+        )),
     )
     .unwrap();
     let refused_set = definitions(vec![refused]);
     assert!(
         backend
-            .up(&provider, "refusal", &refused_set, "fp", &["refusal_early"])
+            .up(
+                &refused_provider,
+                "refusal",
+                &refused_set,
+                "fp",
+                &["refusal_early"]
+            )
             .await
             .is_err()
     );
+    assert_eq!(refused_proxy.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(refused_proxy.bytes.load(Ordering::SeqCst), 0);
+    assert!(
+        backend
+            .down(
+                &refused_provider,
+                "refusal",
+                &refused_set,
+                "fp",
+                1,
+                &["refusal_early"]
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(refused_proxy.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(refused_proxy.bytes.load(Ordering::SeqCst), 0);
     assert_eq!(table_count(&provider, "'refusal_early'").await, 0);
     assert_eq!(catalog(&provider).await, catalog_before);
+    let ledger_after = {
+        let mut session = provider.acquire_libsql_session().await.unwrap();
+        session.fetch_all_async("SELECT module,version,checksum,fingerprint,barrier,barrier_checksum FROM driver_log ORDER BY module,version", QueryOptions::new().limit(RowLimit::new(1024, 1024 * 1024).unwrap())).await.unwrap()
+    };
+    assert_eq!(ledger_after, ledger_before);
+    let metadata_after = {
+        let mut session = provider.acquire_libsql_session().await.unwrap();
+        session.fetch_all_async("SELECT module,fingerprint,barrier,barrier_checksum,applied_count,head_version,head_checksum FROM driver_log_modules ORDER BY module", QueryOptions::new().limit(RowLimit::new(1024, 1024 * 1024).unwrap())).await.unwrap()
+    };
+    assert_eq!(metadata_after, metadata_before);
     assert!(
         backend
             .inspect(&provider, "refusal", &refused_set, "fp")
@@ -484,8 +633,8 @@ async fn compiled_driver_trigger_ledger_and_rollback() {
 async fn lost_commit_response_requires_head_reconciliation() {
     let container = start_sqld();
     let address = bridge_address(&container);
-    let normal_port = loopback_proxy(address).await;
-    let provider = connect(normal_port).await;
+    let proxy = loopback_proxy(address).await;
+    let provider = connect(proxy.port).await;
     let backend = LibsqlBackend::new("reconcile_log").unwrap();
     let migrations = definitions(vec![
         m(1, "first", "reconcile_first"),
@@ -574,7 +723,8 @@ async fn lost_commit_response_requires_head_reconciliation() {
 async fn cancelled_commit_requires_full_history_reconciliation() {
     let container = start_sqld();
     let address = bridge_address(&container);
-    let provider = connect(loopback_proxy(address).await).await;
+    let proxy = loopback_proxy(address).await;
+    let provider = connect(proxy.port).await;
     let backend = LibsqlBackend::new("cancel_log").unwrap();
     let migrations = definitions(vec![
         m(1, "first", "cancel_first"),
@@ -637,7 +787,8 @@ async fn cancelled_commit_requires_full_history_reconciliation() {
 #[ignore = "requires Docker; run tests/live.sh"]
 async fn existing_ledger_triggers_are_not_an_ownership_check() {
     let container = start_sqld();
-    let provider = connect(loopback_proxy(bridge_address(&container)).await).await;
+    let proxy = loopback_proxy(bridge_address(&container)).await;
+    let provider = connect(proxy.port).await;
     let backend = LibsqlBackend::new("trusted_log").unwrap();
     let first = definitions(vec![m(1, "first", "owned_first")]);
     backend
@@ -661,8 +812,8 @@ async fn existing_ledger_triggers_are_not_an_ownership_check() {
 #[allow(clippy::too_many_lines)]
 async fn sqld_migration_contract() {
     let container = start_sqld();
-    let port = loopback_proxy(bridge_address(&container)).await;
-    let provider = connect(port).await;
+    let proxy = loopback_proxy(bridge_address(&container)).await;
+    let provider = connect(proxy.port).await;
     let backend = LibsqlBackend::new("migration_log").unwrap();
     script(&provider, "CREATE TABLE partial_ledger (module TEXT)").await;
     let partial = LibsqlBackend::new("partial_ledger").unwrap();

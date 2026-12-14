@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 use neotales_dbapi::{
-    DbError, DbType, ImmediateTransaction, Parameter, QueryOptions, Row, RowLimit, Transaction,
-    Value,
+    DbError, DbType, ImmediateTransaction, Parameter, QueryOptions, Row, RowLimit, Session,
+    Transaction, Value,
 };
 use neotales_dbapi_libsql::LibsqlPoolProvider;
 use neotales_migration::{
@@ -354,6 +354,8 @@ impl LibsqlBackend {
     /// Returns a sanitized error on invalid history, conflicting objects, planning,
     /// database, or commit failure. Reconcile the ledger after an uncertain commit.
     /// Existing ledger tables must satisfy the ownership/schema/trigger preconditions on [`Self`].
+    /// Every supplied up script is policy-checked before any wire request, including scripts
+    /// already applied; dispatch rechecks the selected plans inside the transaction.
     pub async fn up(
         &self,
         provider: &LibsqlPoolProvider,
@@ -366,6 +368,13 @@ impl LibsqlBackend {
             .acquire_libsql_session()
             .await
             .map_err(|_| Error::Database)?;
+        // Planning needs remote history, but policy refusal must precede even BEGIN.
+        // Validate the whole supplied direction without weakening the dispatch-time gate.
+        for migration in migrations.as_slice() {
+            session
+                .preflight_trusted_script(migration.up_sql())
+                .map_err(|_| Error::Database)?;
+        }
         let mut tx = session
             .begin_immediate_async()
             .await
@@ -502,6 +511,8 @@ impl LibsqlBackend {
     /// # Errors
     /// Returns a sanitized error on invalid history, conflicting objects, planning,
     /// database, or commit failure. Reconcile the ledger after an uncertain commit.
+    /// Every supplied down script is policy-checked before any wire request, even when
+    /// not selected by `count`; dispatch rechecks the selected plans inside the transaction.
     pub async fn down(
         &self,
         provider: &LibsqlPoolProvider,
@@ -515,6 +526,13 @@ impl LibsqlBackend {
             .acquire_libsql_session()
             .await
             .map_err(|_| Error::Database)?;
+        for migration in migrations.as_slice() {
+            if let Some(sql) = migration.down_sql() {
+                session
+                    .preflight_trusted_script(sql)
+                    .map_err(|_| Error::Database)?;
+            }
+        }
         let mut tx = session
             .begin_immediate_async()
             .await

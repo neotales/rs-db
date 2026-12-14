@@ -46,6 +46,7 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
     let mut table_target = false;
     while i < bytes.len() {
         match bytes[i] {
+            0xEF if is_sqlite_bom(bytes, i) => i += 3,
             quote @ (b'\'' | b'"' | b'`' | b'[') => {
                 let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
                 let start = i + 1;
@@ -97,9 +98,11 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
             byte if byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii() => {
                 let start = i;
                 i += 1;
-                while bytes.get(i).is_some_and(|b| {
-                    b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii()
-                }) {
+                while !is_sqlite_bom(bytes, i)
+                    && bytes.get(i).is_some_and(|b| {
+                        b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii()
+                    })
+                {
                     i += 1;
                 }
                 let word = &bytes[start..i];
@@ -179,8 +182,9 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
 
 fn skip_sqlite_trivia(bytes: &[u8], index: &mut usize) {
     loop {
-        while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) {
-            *index += 1;
+        while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) || is_sqlite_bom(bytes, *index)
+        {
+            *index += if is_sqlite_bom(bytes, *index) { 3 } else { 1 };
         }
         if bytes.get(*index..*index + 2) == Some(b"--") {
             *index += 2;
@@ -197,6 +201,11 @@ fn skip_sqlite_trivia(bytes: &[u8], index: &mut usize) {
             break;
         }
     }
+}
+
+// SQLite's CC_BOM token is TK_SPACE, including between otherwise adjacent words.
+fn is_sqlite_bom(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index..index + 3) == Some(b"\xEF\xBB\xBF")
 }
 
 /// Checks lexical completeness and returns a safe composable native unit.
@@ -225,6 +234,7 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
     let mut code = false;
     while i < b.len() {
         match b[i] {
+            0xEF if is_sqlite_family(dialect) && is_sqlite_bom(b, i) => i += 3,
             c if c.is_ascii_whitespace() => {
                 i += 1;
             }
@@ -387,6 +397,7 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 let start = i;
                 i += 1;
                 while i < b.len()
+                    && !(is_sqlite_family(dialect) && is_sqlite_bom(b, i))
                     && (b[i].is_ascii_alphanumeric()
                         || b[i] == b'_'
                         || (is_sqlite_family(dialect) && (b[i] == b'$' || !b[i].is_ascii()))
@@ -513,6 +524,51 @@ const fn is_pg_ident_start(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Critical lexical policy: SQLite's BOM is trivia only outside quoted tokens/comments.
+    #[test]
+    fn sqlite_bom_trivia() {
+        for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
+            for sql in [
+                "\u{FEFF}PRAGMA foreign_keys = OFF",
+                "SELECT 1; \u{FEFF}PRAGMA synchronous = OFF",
+                "EXPLAIN\u{FEFF}PRAGMA foreign_keys = OFF",
+                "EXPLAIN \u{FEFF}QUERY \u{FEFF}PLAN \u{FEFF}PRAGMA writable_schema = ON",
+                "\u{FEFF}COMMIT",
+                "\u{FEFF}ATTACH 'x' AS y",
+                "\u{FEFF}DETACH y",
+                "\u{FEFF}load_extension('x')",
+                "SELECT load_extension\u{FEFF}('x')",
+                "SELECT \"load_extension\"\u{FEFF}('x')",
+                "SELECT `load_extension`\u{FEFF}/*c*/('x')",
+                "SELECT [load_extension]/*c*/\u{FEFF}('x')",
+                "SELECT 1;\u{FEFF}\u{FEFF}COMMIT",
+            ] {
+                assert_eq!(
+                    preflight(sql, dialect).unwrap_err().kind(),
+                    ErrorKind::InvalidArgument,
+                    "{dialect:?}: {sql}"
+                );
+                if !sql.contains("COMMIT") {
+                    assert!(reject_sqlite_directives(sql).is_err(), "{sql}");
+                }
+            }
+            for sql in [
+                "SELECT '\u{FEFF}PRAGMA' AS ok",
+                "SELECT 1 AS ok -- \u{FEFF}PRAGMA",
+                "SELECT 1 /* \u{FEFF}PRAGMA */",
+                "SELECT 1 AS \"\u{FEFF}PRAGMA\"",
+                "SELECT 1 AS [\u{FEFF}PRAGMA]",
+                "SELECT 1 AS `\u{FEFF}PRAGMA`",
+                "SELECT \"load_extension\u{FEFF}\"('x')",
+                "SELECT \u{FEFF}1",
+            ] {
+                assert!(preflight(sql, dialect).is_ok(), "{dialect:?}: {sql}");
+                assert!(reject_sqlite_directives(sql).is_ok(), "{sql}");
+            }
+            assert!(preflight("\u{FEFF}", dialect).is_err());
+        }
+    }
 
     // Critical lexical policy: identifiers must not be confused with executable directives.
     #[test]

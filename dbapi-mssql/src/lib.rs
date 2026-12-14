@@ -2805,31 +2805,53 @@ fn check_create_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
         }
         return parser.finish_statement();
     }
-    let _ = parser.take_word("unique");
-    if parser.take_word("index") {
+    let spatial = parser.take_word("spatial");
+    let index_keyword = if spatial {
+        parser.take_word("index")
+    } else {
+        let _ = parser.take_word("unique");
+        parser.take_word("index")
+    };
+    if !index_keyword {
+        return Err(unsupported());
+    }
+    parser.identifier()?;
+    if !parser.take_word("on") {
+        return Err(unsupported());
+    }
+    parser.object()?;
+    parser.expect(RestrictedToken::Open)?;
+    if spatial {
+        // Only the compiler's single spatial column, with no ordinary-index tails.
         parser.identifier()?;
-        if !parser.take_word("on") {
-            return Err(unsupported());
+        parser.expect(RestrictedToken::Close)?;
+        return parser.finish_statement();
+    }
+    loop {
+        parser.identifier()?;
+        let _ = parser.take_word("asc") || parser.take_word("desc");
+        if !parser.take(RestrictedToken::Comma) {
+            break;
         }
-        parser.object()?;
+    }
+    parser.expect(RestrictedToken::Close)?;
+    if parser.take_word("include") {
         parser.expect(RestrictedToken::Open)?;
         loop {
             parser.identifier()?;
-            let _ = parser.take_word("asc") || parser.take_word("desc");
             if !parser.take(RestrictedToken::Comma) {
                 break;
             }
         }
         parser.expect(RestrictedToken::Close)?;
-        if parser.take_word("where") {
-            parser.predicate()?;
-        }
-        if parser.take_word("on") {
-            parser.identifier()?;
-        }
-        return parser.finish_statement();
     }
-    Err(unsupported())
+    if parser.take_word("where") {
+        parser.predicate()?;
+    }
+    if parser.take_word("on") {
+        parser.identifier()?;
+    }
+    parser.finish_statement()
 }
 
 fn check_drop_ddl(parser: &mut RestrictedParser<'_>) -> Result<(), DbError> {
@@ -4468,6 +4490,7 @@ mod tests {
         for ddl in [
             "CREATE TABLE [dbo].[users] ([id] BIGINT PRIMARY KEY, [name] NVARCHAR(255) NOT NULL)",
             "CREATE UNIQUE INDEX [idx_users_email] ON [dbo].[users] ([email])",
+            "CREATE INDEX [idx_users_email] ON [dbo].[users] ([email]) INCLUDE ([name])",
             "CREATE SCHEMA [app]",
             "ALTER TABLE [dbo].[users] ADD [bio] NVARCHAR(MAX) NULL",
             "ALTER TABLE [dbo].[users] DROP COLUMN [bio]",
@@ -4476,6 +4499,26 @@ mod tests {
             "TRUNCATE TABLE [dbo].[users]",
         ] {
             assert!(super::check_single_write(ddl).is_ok(), "{ddl}");
+        }
+
+        for rejected in [
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b]); EXEC other",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b],)",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b]) INCLUDE ([c])",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ()",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b] DESC)",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b]) DROP TABLE [t]",
+            "CREATE INDEX [i] ON [t] ([a]) INCLUDE ([b]) WHERE [a] = 1; DELETE FROM [t]",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g]) INCLUDE ([b])",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g]) WHERE 1=1",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g], [h])",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g] DESC)",
+            "CREATE SPATIAL INDEX [i] ON [t] ()",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g]); EXEC other",
+            "CREATE SPATIAL INDEX [i] ON [t] ([g]) ON [other]",
+            "CREATE UNIQUE SPATIAL INDEX [i] ON [t] ([g])",
+        ] {
+            assert!(super::check_single_write(rejected).is_err(), "{rejected}");
         }
 
         for rejected in [
@@ -4488,6 +4531,47 @@ mod tests {
             "EXEC sp_executesql N'SELECT 1'",
         ] {
             assert!(super::check_single_write(rejected).is_err(), "{rejected}");
+        }
+    }
+
+    // Critical private DDL grammar must accept the schema compiler's complete index family.
+    #[test]
+    fn generated_mssql_index_ddl_is_accepted_with_exact_supported_tails() {
+        use neotales_dbapi::Dialect;
+        use neotales_dbapi::query::prelude::col;
+        use neotales_dbapi::schema::SchemaBuilder;
+
+        let plan = SchemaBuilder::new()
+            .create("places", |table| {
+                table.id();
+                table.string("email");
+                table.string("name");
+                table.index(["email"]);
+                table.unique(["email"]);
+                table.index(["email"]).where_expr(col("email").ne(""));
+                table.unique(["email"]).where_expr(col("email").ne(""));
+                table.index(["email"]).include(["name"]);
+                table.unique(["email"]).include(["name"]);
+                table
+                    .index(["email"])
+                    .include(["name"])
+                    .where_expr(col("email").ne(""));
+                table
+                    .unique(["email"])
+                    .include(["name"])
+                    .where_expr(col("email").ne(""));
+                table.spatial_index("location");
+            })
+            .build();
+        let sql = plan.to_script(Dialect::Mssql).unwrap();
+        for statement in sql
+            .split(';')
+            .filter(|statement| !statement.trim().is_empty())
+        {
+            assert!(
+                super::check_single_write(statement).is_ok(),
+                "generated statement rejected: {statement}"
+            );
         }
     }
 }

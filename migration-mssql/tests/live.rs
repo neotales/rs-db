@@ -11,7 +11,7 @@ use std::{
 use futures_util::TryStreamExt as _;
 use neotales_dbapi::query::prelude::col;
 use neotales_dbapi::schema::ViewBody;
-use neotales_dbapi::{ErrorKind, Pool, QueryOptions, Row, RowLimit};
+use neotales_dbapi::{ErrorKind, Pool, PoolQueryExt, QueryOptions, Row, RowLimit};
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 use neotales_migration::schema::{DialectBranch, DialectSql};
 use neotales_migration::{Migration, Migrations, SchemaDialect, SchemaMigration, SchemaMigrations};
@@ -191,10 +191,41 @@ async fn mssql_migration_contract() {
     concurrent_up_serializes_on_transaction_lock(&provider).await;
     cancellation_releases_lock_without_partial_state(&provider).await;
     preflight_prevents_sequence_side_effect(&provider).await;
+    covering_index_migration_applies(&provider).await;
     modified_ledger_default_is_rejected(&provider).await;
     barrier_and_unregistered_down_are_preflighted(&provider).await;
     unowned_partial_and_binding_mismatch(&provider).await;
     provider.close().await;
+}
+
+async fn covering_index_migration_applies(provider: &MssqlPoolProvider) {
+    let app = table("covering");
+    // Exercise ordinary compiled schema dispatch, not the trusted-script batch escape hatch.
+    provider
+        .schema()
+        .create(app.as_str(), |table| {
+            table.integer("id");
+            table.string("label").length(80);
+            table.string("payload").length(80);
+            table
+                .index(["label"])
+                .name(format!("ix_{app}_label"))
+                .include(["payload"]);
+        })
+        .await
+        .expect("generated covering index through ordinary provider dispatch");
+    let rows = query(
+        provider,
+        &format!(
+            "SELECT c.name, ic.is_included_column FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE i.object_id = OBJECT_ID(N'dbo.{app}') AND i.name = N'ix_{app}_label' ORDER BY ic.is_included_column, ic.index_column_id"
+        ),
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<String>("name").unwrap(), "label");
+    assert!(!rows[0].get::<bool>("is_included_column").unwrap());
+    assert_eq!(rows[1].get::<String>("name").unwrap(), "payload");
+    assert!(rows[1].get::<bool>("is_included_column").unwrap());
 }
 
 #[tokio::test]

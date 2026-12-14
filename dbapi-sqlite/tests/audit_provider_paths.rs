@@ -164,6 +164,16 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         .unwrap();
     let mut session = pool.acquire_async().await.unwrap();
     for sql in [
+        "\u{FEFF}PRAGMA foreign_keys = OFF",
+        "SELECT 1; \u{FEFF}PRAGMA synchronous = OFF",
+        "EXPLAIN \u{FEFF}PRAGMA foreign_keys = OFF",
+        "EXPLAIN \u{FEFF}QUERY \u{FEFF}PLAN \u{FEFF}PRAGMA writable_schema = ON",
+        "\u{FEFF}COMMIT",
+        "\u{FEFF}ATTACH 'x' AS y",
+        "\u{FEFF}DETACH y",
+        "\u{FEFF}load_extension('x')",
+        "SELECT load_extension\u{FEFF}('x')",
+        "SELECT \"load_extension\"\u{FEFF}('x')",
         "EXPLAIN PRAGMA foreign_keys = OFF",
         "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
         "SELECT 1; EXPLAIN PRAGMA synchronous = OFF",
@@ -202,6 +212,9 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         .unwrap();
     assert!(rows.is_empty());
     for sql in [
+        "SELECT '\u{FEFF}PRAGMA' AS ok",
+        "SELECT 1 AS ok -- \u{FEFF}PRAGMA",
+        "SELECT 1 AS \"\u{FEFF}PRAGMA\"",
         "EXPLAIN SELECT 1 AS pragma",
         "EXPLAIN QUERY PLAN SELECT 1 AS attach",
         "CREATE TABLE \"load_extension\" (id INTEGER)",
