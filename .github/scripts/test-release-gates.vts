@@ -63,6 +63,8 @@ jobs:
   fixture("valid workflow control", valid, 0);
   fixture("missing trigger", valid.replace("on: push\n", ""), 1);
   fixture("unknown scalar trigger", valid.replace("on: push", "on: bogus_event"), 1);
+  fixture("PR conversation comment trigger rejected", valid.replace("on: push", "on: pull_request_comment"), 1);
+  fixture("image version mapping trigger accepted", valid.replace("on: push", "on:\n  image_version:"), 0);
   fixture("unknown sequence trigger", valid.replace("on: push", "on: [push, bogus_event]"), 1);
   fixture("unknown mapping trigger", valid.replace("on: push", "on:\n  push:\n  bogus_event:"), 1);
   fixture("valid sequence triggers", valid.replace("on: push", "on: [push, workflow_dispatch]"), 0);
