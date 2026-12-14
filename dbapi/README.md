@@ -29,7 +29,7 @@ use neotales_dbapi::schema::prelude::*;
 let plan = SchemaBuilder::new()
     .create("items", |t| {
         t.integer("quantity");
-        t.check("positive_quantity", col("quantity").gt(0));
+        t.add_check("positive_quantity", col("quantity").gt(0));
     })
     .create_view("positive_items",
         Select::new().from("items").select(["quantity"]).where_expr(col("quantity").gt(0)))
@@ -40,23 +40,31 @@ assert!(sql.contains("positive_items"));
 # Ok::<(), DbError>(())
 ```
 
-**Select exact dialect values and trusted SQL.** Exact branches override family branches. Missing branches return `Unsupported`.
+**Preview multi-dialect DDL and select trusted SQL.** Exact branches override family branches, then `.default(value)` supplies an explicit fallback. Missing branches return `Unsupported`, not a silent skip.
 
 ```rust
-use neotales_dbapi::{DbError, Dialect, DialectSwitch};
+use neotales_dbapi::{DbError, Dialect as SchemaDialect, DialectSwitch};
 use neotales_dbapi::schema::prelude::*;
 
 let size = DialectSwitch::new().sqlite_family(100).postgres(500)
-    .select(Dialect::Sqlite)?;
+    .select(SchemaDialect::Sqlite)?;
 assert_eq!(size, 100);
 let plan = SchemaBuilder::new()
     .dialect_sql(DialectSql::new()
         .sqlite_family("CREATE TABLE tags (id INTEGER PRIMARY KEY)")
         .postgres("CREATE TABLE tags (id BIGINT PRIMARY KEY)"))
     .build();
-assert!(plan.to_script(Dialect::Postgres)?.contains("BIGINT"));
+let preview = plan.preview(SchemaDialect::Postgres, &SchemaCompileOptions::default())?;
+assert_eq!(preview.operations.len(), 1);
+assert!(plan.to_script(SchemaDialect::Postgres)?.contains("BIGINT"));
 # Ok::<(), DbError>(())
 ```
+
+Use `DialectSwitch::new()` and `DialectSql::new()` for empty selectors; their consuming
+`.default(...)` method sets the fallback slot. A preview classifies operations offline;
+it does not guarantee server acceptance or provider permission.
+`t.add_check(...)` and `t.replace_check(...)` return `()`, so use separate statements
+inside table closures rather than chaining them.
 
 `DialectSql` is not an untrusted-SQL sandbox. Bind user input in queries.
 Schema support depends on the provider and operation; unsupported DDL fails closed.

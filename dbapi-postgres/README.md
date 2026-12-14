@@ -16,7 +16,7 @@ cargo add neotales-dbapi neotales-dbapi-postgres
 
 ## What you can do 🔧
 
-**Open a verified-TLS pool and query typed rows.** `VerifiedTls` validates the server certificate chain and hostname against DER trust roots, and `PoolOptions` bounds open connections and statement cancellation grace.
+**Open a verified-TLS pool and query typed rows.** `VerifiedTls` validates the server certificate chain and hostname against DER trust roots, and `PoolOptions` bounds open connections and statement cancellation grace. The query assumes an existing `users(id, email, active)` table.
 
 ```rust,no_run
 use std::time::Duration;
@@ -43,7 +43,11 @@ async fn fetch_users(root_der: &[u8]) -> Result<Vec<(i64, String)>, Box<dyn std:
 }
 ```
 
-**Define tables, pgvector extensions, and indexes in Rust.** `.schema()` executes blueprints directly inside transactions (or non-transactionally for `CONCURRENTLY` indexes).
+**Define tables, pgvector extensions, and indexes in Rust.** `.schema()` executes
+blueprints inside transactions, except for `CONCURRENTLY` indexes.
+The table guard does not guard separately emitted indexes, so this setup is not
+repeatable as a whole. Install pgvector on the server and grant the role permission
+to create the extension first. An existing `posts` table must match the definition.
 
 ```rust,no_run
 use neotales_dbapi::schema::prelude::*;
@@ -66,6 +70,9 @@ async fn setup_schema(pool: &PostgresPool) -> Result<bool, DbError> {
     pool.schema().has_table("posts").await
 }
 ```
+
+`DropFunction` signatures should use canonical types such as `pg_catalog.int4`, not quoted
+`integer`.
 
 An unconfirmed `COMMIT` returns `CommitOutcomeUnknown`. Do not automatically retry it.
 See the [transaction guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) for transaction helpers.

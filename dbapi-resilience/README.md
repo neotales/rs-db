@@ -56,6 +56,17 @@ fn wrap(pool: impl Pool + 'static) -> ResilientPool {
 }
 ```
 
+Presets do not replay unmarked fetches, including `RETURNING` writes. Opt in per call
+with `ReplaySafety::ExplicitlyReplaySafe`, or set `retry_fetches_by_default(true)` only
+if every fetch through that pool is safe to repeat. SQL shape does not prove replay safety.
+Unmarked writes qualify only for enabled, proven pre-dispatch acquisition refusals.
+
+Cancellation or timeout during a pending execute or fetch reports `WriteOutcomeUnknown`;
+an interrupted pending commit reports `CommitOutcomeUnknown`. Neither grants replay,
+even if a custom classifier requests it. `AttemptFailed::will_retry` records classifier
+and replay-safety intent, not a guaranteed sleep or another dispatch; cancellation or
+the remaining budget can prevent both.
+
 Never replay an uncertain commit. `run_tx_resilient` retries whole eligible transactions, not isolated statements inside a transaction.
 Disable the default `tokio` feature only when supplying your own sleeper, timer, and random source.
 

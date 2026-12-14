@@ -16,7 +16,7 @@ cargo add neotales-dbapi neotales-dbapi-libsql
 
 ## What you can do 🔧
 
-**Connect over verified TLS and bind SQLite parameters.** `LibsqlConfig::remote` accepts `libsql://` and `https://` endpoints only and keeps driver types out of the public API.
+**Connect over verified TLS and bind SQLite parameters.** `LibsqlConfig::remote` accepts `libsql://` and `https://` endpoints only and keeps driver types out of the public API. The query assumes an existing `users(id, name)` table.
 
 ```rust,no_run
 use std::time::Duration;
@@ -42,7 +42,10 @@ async fn fetch_names() -> Result<Vec<String>, DbError> {
 }
 ```
 
-**Define tables and run transactional rebuilds on remote libSQL.** Complex column edits rebuild inside a transaction using `PRAGMA defer_foreign_keys = on` and post-rebuild `PRAGMA foreign_key_check`.
+**Define tables and run transactional rebuilds on remote libSQL.** Complex column
+edits rebuild inside a transaction with `PRAGMA defer_foreign_keys = on` and a
+post-rebuild `PRAGMA foreign_key_check`. The table guard does not guard the
+separately emitted index. The later alter is one-shot, so do not rerun this setup unchanged.
 
 ```rust,no_run
 use neotales_dbapi::schema::prelude::*;

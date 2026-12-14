@@ -43,7 +43,11 @@ async fn query_users() -> Result<Vec<String>, DbError> {
 }
 ```
 
-**Compile schemas and execute `CREATE`, `DROP`, and `INSERT` without inventing row counts.** Trait `execute_async`, transactions, and `ALTER` fail closed with `Unsupported`, while `ClickHouseSession::execute_no_count` executes single `CREATE`, `DROP`, or `INSERT` statements until `EndOfStream` and `pool.schema()` reads tables, columns, and views.
+**Execute DDL without row counts.** Trait `execute_async`, transactions, and `ALTER`
+return `Unsupported`. `ClickHouseSession::execute_no_count` runs supported single
+`CREATE`, `DROP`, or `INSERT` statements through `EndOfStream`.
+`pool.schema()` inspects tables, columns, and ordinary views.
+The portable view builder refuses materialization.
 
 ```rust,no_run
 use neotales_dbapi::schema::prelude::*;

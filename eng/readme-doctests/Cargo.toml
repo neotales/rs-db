@@ -12,3 +12,5 @@ publish = false
 [dependencies]
 neotales-dbapi = { path = "../../dbapi", features = ["macros", "model-macros"] }
 neotales-dbapi-macros = { path = "../../dbapi-macros" }
+neotales-migration = { path = "../../migration" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }

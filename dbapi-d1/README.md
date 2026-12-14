@@ -14,11 +14,21 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-dbapi neotales-dbapi-d1
 ```
 
+Add the Worker's direct dependency to `Cargo.toml`:
+
+```toml
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "=0.9.0", features = ["d1"], default-features = false }
+```
+
 `D1Pool` compiles on `wasm32-unknown-unknown` only. Value, paging, and schema compilation work on any host target.
 
 ## What you can do 🔧
 
-**Compile Cloudflare D1 blueprint schemas offline.** `D1Pool::acquire_async` fails closed with `Unsupported` because D1 lacks DBAPI session isolation, so compile `Dialect::D1` scripts and apply them through Wrangler or `execute_uncertain_async`.
+**Compile Cloudflare D1 blueprint schemas offline.** `D1Pool::acquire_async` returns
+`Unsupported` because D1 lacks DBAPI session isolation. Trusted native scripts
+render offline only. Apply schema scripts through Wrangler.
+`execute_uncertain_async` dispatches one write, not a script.
 
 ```rust,no_run,standalone_crate
 use neotales_dbapi::schema::SchemaBuilder;
@@ -35,15 +45,17 @@ fn d1_ddl() -> Result<String, DbError> {
         .to_script(Dialect::D1)
 }
 
-assert!(d1_ddl()?.contains("events"));
-# Ok::<(), DbError>(())
+fn check_ddl() -> Result<(), DbError> {
+    assert!(d1_ddl()?.contains("events"));
+    Ok(())
+}
 ```
 
-**Dispatch uncertain writes and atomic batches inside a Worker.** Dropping a future or receiving `WriteOutcomeUnknown` leaves the write outcome unknown, and integers outside JavaScript's safe range are rejected before dispatch.
+**Dispatch uncertain writes and atomic batches inside a Worker.** The `worker` crate dependency is direct because the example imports its `Env` type. Dropping a future or receiving `WriteOutcomeUnknown` leaves the write outcome unknown, and integers outside JavaScript's safe range are rejected before dispatch.
 
 ```rust,no_run,standalone_crate
-# #[cfg(target_arch = "wasm32")]
-# mod worker_example {
+#[cfg(target_arch = "wasm32")]
+mod worker_example {
 use neotales_dbapi::{DbError, DbType, Parameter, Value};
 use neotales_dbapi_d1::{D1BatchStatement, D1Pool};
 use worker::Env;
@@ -59,7 +71,7 @@ async fn record_events(env: &Env, body: &str) -> Result<Vec<u64>, DbError> {
     ];
     pool.batch_uncertain_async(batch).await
 }
-# }
+}
 ```
 
 **Verify the Worker build without a live binding.**

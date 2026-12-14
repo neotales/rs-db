@@ -43,7 +43,7 @@ async fn fetch_names() -> Result<Vec<String>, DbError> {
 }
 ```
 
-**Define T-SQL tables, filtered indexes, and schemas in Rust.** Note that `dbapi-mssql` blocks `sp_rename` on live sessions unless called through an explicit trusted batch.
+**Define T-SQL tables, filtered indexes, and schemas in Rust.** The referenced `authors(id)` table and key must exist before this setup runs. `sp_rename` is blocked on ordinary sessions and in trusted batches.
 
 ```rust,no_run
 use neotales_dbapi::query::prelude::col;

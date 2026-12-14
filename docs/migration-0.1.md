@@ -99,10 +99,162 @@ down definition (including the original view body for replacements), or mark the
 migration irreversible. Named CHECK replacement and typed trigger/function drops also
 require explicit down definitions.
 
-These intentional changes alter migration checksums when regenerating guarded
-creates or MSSQL plans containing view creation (`GO` batch isolation). Keep
-already-applied migration definitions immutable; use new versions for changes.
+Guarded index alterations and anonymous added primary keys no longer get guessed
+down operations: the compiler cannot prove that a pre-existing object belongs to
+the migration. A single such alteration makes the whole inferred down plan `None`,
+even alongside reversible operations. A named added primary key carries its exact
+constraint identity in both directions; an anonymous one has no inferred inverse.
+PostgreSQL table rename no longer renames a conventional-looking
+index as a side effect. Request an index rename explicitly when intended.
+These intentional corrections can change generated SQL
+and checksums. Keep already-applied definitions immutable; use new versions for
+changes.
 
-`CreateView::columns` is unsupported on ClickHouse: the pinned 24.8 fixture
-requires typed column definitions, not the portable name-only alias list.
-Use an explicit native branch when typed ClickHouse view properties are needed.
+### Preserve historical migration bytes
+
+Do not regenerate an already-applied alpha migration with the corrected schema
+compiler. Preserve its exact `up` bytes, exact `down` bytes, and whether `down`
+was present at all. Construct the historical entry with `Migration::new`, then
+append a new version. The compatibility test's literal SQL and checksums are
+captured fixtures; do not regenerate them from the current compiler. For
+example, the single-view fixture is exactly:
+
+```rust
+use neotales_migration::{Applied, Migration, Migrations, PersistedHistory};
+use rusqlite::{Connection, params};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let historical = Migration::new(
+        1,
+        "single",
+        "create view [head] as SELECT [id] FROM [source];",
+        Some("drop view if exists [head];".to_owned()),
+    )?;
+    assert_eq!(
+        historical.checksum(),
+        "eb7d3cb1df990ae869750e69a61494a52b86c27ee5d223cea90eb4e5c3e43c42"
+    );
+    // Seed only the historical identity: this SQL belongs to MSSQL, not SQLite.
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE history (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL);")?;
+    db.execute(
+        "INSERT INTO history (version, checksum) VALUES (?1, ?2)",
+        params![1_i64, historical.checksum()],
+    )?;
+    let read_history = |db: &Connection| -> rusqlite::Result<PersistedHistory> {
+        let mut statement = db.prepare("SELECT version, checksum FROM history ORDER BY version")?;
+        let applied = statement.query_map([], |row| {
+            let version: i64 = row.get(0)?;
+            Ok(Applied {
+                version: u64::try_from(version)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, version))?,
+                checksum: row.get(1)?,
+            })
+        })?.collect::<Result<Vec<_>, _>>()?;
+        Ok(PersistedHistory { applied, binding_fingerprint: "app-v1".into(), barrier: None })
+    };
+    let ledger = read_history(&db)?;
+    let next = Migration::new(
+        2, "appended", "CREATE TABLE appended_v2 (id INTEGER);", None,
+    )?;
+    let suite = Migrations::new(vec![historical, next.clone()])?;
+    let state = suite.validate_persisted(&ledger)?;
+    let pending = suite.plan_up(&state, "app-v1")?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].version, 2);
+    // Apply only the appended version and record its identity atomically.
+    let tx = db.transaction()?;
+    tx.execute_batch(&pending[0].sql)?;
+    tx.execute(
+        "INSERT INTO history (version, checksum) VALUES (?1, ?2)",
+        params![2_i64, next.checksum()],
+    )?;
+    tx.commit()?;
+    let ledger = read_history(&db)?;
+    assert_eq!(ledger.applied.len(), 2);
+    let state = suite.validate_persisted(&ledger)?;
+    assert!(suite.plan_up(&state, "app-v1")?.is_empty());
+    Ok(())
+}
+```
+
+The deployed fixture source is [`migration/tests/alpha_compat.rs`](../migration/tests/alpha_compat.rs).
+Run this example through `cargo test --manifest-path eng/readme-doctests/Cargo.toml --doc --locked`.
+The harness supplies `rusqlite` 0.43 with `bundled` for the isolated ledger fixture.
+The checksum distinguishes `Some(down)` from `None`. A regenerated definition is drift, not an
+upgrade. Keep the old version and append a new `Migration::new(...)` entry.
+Represent a migration that originally had no down script with `None` (not
+`Some("")`) and preserve that choice permanently.
+
+## Third-party provider requirements
+
+Third-party Send and local `Session` and `Transaction` implementations must implement
+`preflight_trusted_script` for the trusted SQL they support. The default returns
+`Unsupported`, even if `execute_trusted_script_async` is implemented. Validation must
+have no effects and enforce the same restrictions as execution, including refusal
+of transaction-control SQL. Wrappers must forward preflight to the actual provider.
+Schema planning
+preflights trusted submissions (and generated MSSQL batches) before dispatch,
+but a custom provider that accepts everything bypasses the provider safety
+boundary. If a SQLite rebuild temporarily changes foreign-key state, the
+implementation must restore and verify the previous mode on every exit,
+including begin failure. Opt in through `supports_schema_session_invalidation()`
+only when `invalidate_schema_session()` can permanently refuse reuse synchronously
+and infallibly, including after cancellation. Otherwise the FK-off interval is
+refused. Lost cleanup quarantines the lease; transaction implementations must also
+clean up or discard interrupted work before reuse.
+
+ClickHouse supports ordinary views, not `CreateView::materialized()`;
+materialized-view creation is explicitly refused. `CreateView::columns(...)`
+is also unsupported there. `DialectSql` can render explicit native SQL offline,
+but does not enable generic ClickHouse script execution.
+
+## Extensible public shapes
+
+The 0.1 freeze marks expandable records and owned enums `#[non_exhaustive]`.
+Among them are `ClickHouseTelemetry`, `RelationBudget`, `IndexColumn`, query
+`OrderBy`, `JoinClause`, and `Cte`, plus tokio-postgres `TransactionStatus`,
+`CommandTag`, and `BatchCompletion`, and
+klickhouse `QueryEvent` / `NativeParameter`. External code should construct
+records through their constructors/setters where available, use `..` in
+patterns, and include wildcard match arms. `tokio-postgres` drops the
+`with-eui48-0_4` feature; use `with-eui48-1` if that integration is needed.
+
+## Replay and interruption outcomes
+
+Resilience presets no longer implicitly replay unmarked fetches, including writes
+with `RETURNING`. Use `ReplaySafety::ExplicitlyReplaySafe` per call, or opt in with
+`retry_fetches_by_default(true)` only when every fetch through the pool is safe to
+repeat. There is no SQL-shape inference. Unmarked writes qualify only for enabled,
+proven pre-dispatch acquisition refusals.
+
+Cancellation or timeout during pending execute or fetch dispatch reports
+`WriteOutcomeUnknown`; interrupted pending commit reports `CommitOutcomeUnknown`.
+Unknown effects never grant replay, even through a custom classifier.
+`AttemptFailed::will_retry` reports classifier and replay-safety intent, not a
+guaranteed sleep or retry. Cancellation or the remaining budget can prevent both.
+
+## Select all eight exact targets
+
+`SchemaDialect` is the shared eight-target schema dialect, not the migration
+template `Dialect`. Exact slots override family slots; `.default(value)` is an
+explicit fallback slot. Start empty with `new()`. An unknown target (`None`) never
+selects the fallback, and an unconfigured known target returns `Unsupported`.
+
+```rust
+use neotales_migration::SchemaDialect;
+use neotales_migration::schema::DialectSwitch;
+
+let label = DialectSwitch::new()
+    .sqlite("sqlite")
+    .libsql("libsql")
+    .d1("d1")
+    .postgres("postgres")
+    .mysql("mysql")
+    .mariadb("mariadb")
+    .mssql("mssql")
+    .clickhouse("clickhouse")
+    .select(SchemaDialect::Postgres)?;
+assert_eq!(label, "postgres");
+# Ok::<(), neotales_dbapi::DbError>(())
+```

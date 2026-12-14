@@ -37,6 +37,9 @@ assert!(sql.contains("email"));
 **Execute typed queries and migrations.** Start with the
 [query guide](https://github.com/neotales/rs-db/blob/dev/docs/query-builder.md) or
 [schema and migration guide](https://github.com/neotales/rs-db/blob/dev/docs/schema-builder.md).
+For alpha consumers, read the
+[0.1.0 graduation notes](https://github.com/neotales/rs-db/blob/dev/docs/migration-0.1.md)
+before regenerating migrations or changing retry policies.
 D1 supports explicit uncertain writes on wasm, not isolated DBAPI sessions.
 
 ### Crates
@@ -55,11 +58,13 @@ Fixture-free checks need no database credentials.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --workspace --exclude neotales-dbapi-d1 --all-targets --locked
+cargo test --workspace --exclude neotales-dbapi-d1 --exclude neotales-dbapi-postgres --all-targets --locked
+cargo test -p neotales-dbapi-postgres --lib --locked
 eng/test-doctests.sh all
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ```
 
+PostgreSQL integration tests, including `pool_reset_research`, require a disposable server.
 See the [cloud vetting runbook](https://github.com/neotales/rs-db/blob/dev/docs/live-cloud-testing.md)
 for separately enabled hosted checks.
 

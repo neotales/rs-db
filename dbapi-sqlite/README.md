@@ -38,7 +38,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-**Alter tables with transactional rebuilds.** Complex column changes rebuild the table while preserving rows and indexes.
+**Alter tables with transactional rebuilds.** Complex column changes preserve rows
+and retained indexes. Rebuilds refuse tables with trigger programs.
+The session restores and verifies prior foreign-key enforcement after cleanup.
+Lost cleanup quarantines the session, including when cancellation interrupts the rebuild.
 See the [schema guide](https://github.com/neotales/rs-db/blob/dev/docs/schema-builder.md) for supported changes and inspection.
 
 SQLite is bundled by default. Disable `bundled` to link a system SQLite library.
