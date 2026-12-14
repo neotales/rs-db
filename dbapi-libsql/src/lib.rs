@@ -1538,6 +1538,14 @@ mod tests {
         let pool = lazy_pool().await;
         let mut session = pool.acquire_libsql_session().await.unwrap();
         for sql in [
+            "EXPLAIN PRAGMA foreign_keys = OFF",
+            "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
+            "SELECT 1; EXPLAIN PRAGMA synchronous = OFF",
+            "EXPLAIN ATTACH 'x' AS y",
+            "EXPLAIN QUERY PLAN DETACH y",
+            "SELECT \"load_extension\"('x')",
+            "SELECT [load_extension]('x')",
+            "SELECT `load_extension`('x')",
             "PRAGMA foreign_keys=OFF",
             "ATTACH 'other' AS other",
             "DETACH other",
@@ -1548,16 +1556,27 @@ mod tests {
             "SELECT [load_extension]('missing')",
             "SELECT 1; -- '\r\nCOMMIT",
         ] {
-            assert!(session.preflight_trusted_script(sql).is_err(), "{sql}");
-            assert!(
+            assert_eq!(
+                session.preflight_trusted_script(sql).unwrap_err().kind(),
+                ErrorKind::InvalidArgument,
+                "{sql}"
+            );
+            assert_eq!(
                 session
                     .execute_trusted_script_async(sql, QueryOptions::new())
                     .await
-                    .is_err(),
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument,
                 "{sql}"
             );
         }
         for sql in [
+            "EXPLAIN SELECT 1 AS pragma",
+            "EXPLAIN QUERY PLAN SELECT 1 AS attach",
+            "CREATE TABLE \"load_extension\" (id INTEGER)",
+            "INSERT INTO main.\"load_extension\" (id) VALUES (1)",
+            "SELECT \"load_extension\" FROM t",
             "SELECT 'pragma; attach; detach; load_extension'",
             "SELECT pragma_value, attach_count, detach_name, load_extension_status FROM t",
             "-- PRAGMA foreign_keys=OFF\nSELECT 1",

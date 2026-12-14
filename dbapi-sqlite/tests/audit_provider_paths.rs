@@ -164,18 +164,32 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         .unwrap();
     let mut session = pool.acquire_async().await.unwrap();
     for sql in [
+        "EXPLAIN PRAGMA foreign_keys = OFF",
+        "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
+        "SELECT 1; EXPLAIN PRAGMA synchronous = OFF",
+        "EXPLAIN ATTACH 'x' AS y",
+        "EXPLAIN QUERY PLAN DETACH y",
+        "SELECT \"load_extension\"('x')",
+        "SELECT [load_extension]('x')",
+        "SELECT `load_extension`('x')",
         "CREATE TABLE should_not_exist(x); PRAGMA foreign_keys=OFF",
         "CREATE TABLE should_not_exist(x); -- '\r\nCOMMIT",
         "SELECT load_extension('missing')",
         "ATTACH 'other' AS other",
         "DETACH other",
     ] {
-        assert!(session.preflight_trusted_script(sql).is_err(), "{sql}");
-        assert!(
+        assert_eq!(
+            session.preflight_trusted_script(sql).unwrap_err().kind(),
+            ErrorKind::InvalidArgument,
+            "{sql}"
+        );
+        assert_eq!(
             session
                 .execute_trusted_script_async(sql, QueryOptions::new())
                 .await
-                .is_err(),
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument,
             "{sql}"
         );
     }
@@ -187,6 +201,28 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         .await
         .unwrap();
     assert!(rows.is_empty());
+    for sql in [
+        "EXPLAIN SELECT 1 AS pragma",
+        "EXPLAIN QUERY PLAN SELECT 1 AS attach",
+        "CREATE TABLE \"load_extension\" (id INTEGER)",
+        "INSERT INTO main.\"load_extension\" (id) VALUES (1)",
+        "SELECT \"load_extension\" FROM \"load_extension\"",
+    ] {
+        assert!(session.preflight_trusted_script(sql).is_ok(), "{sql}");
+        session
+            .execute_trusted_script_async(sql, QueryOptions::new())
+            .await
+            .unwrap();
+    }
+    let rows = session
+        .fetch_all_async(
+            "SELECT id FROM main.\"load_extension\"",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64>("id").unwrap(), 1);
 }
 
 #[tokio::test]

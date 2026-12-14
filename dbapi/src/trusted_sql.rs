@@ -15,7 +15,8 @@ pub fn preflight(sql: &str, dialect: Dialect) -> Result<(), DbError> {
 
 /// Rejects SQLite connection directives and extension-loading calls in executable SQL tokens.
 ///
-/// Directives are recognized at statement boundaries. Parenthesized names are treated as calls
+/// Directives are recognized at statement boundaries, including after `EXPLAIN` prefixes.
+/// Parenthesized names are treated as calls
 /// except for recognized `CREATE TABLE` and `INSERT`/`REPLACE INTO` targets. Other non-call
 /// contexts may be conservatively rejected. This is not SQL semantic analysis.
 ///
@@ -26,12 +27,20 @@ pub fn reject_sqlite_directives(sql: &str) -> Result<(), DbError> {
     sqlite_directives(sql, true)
 }
 
-// The core gate deliberately leaves quoted calls to the provider's stricter policy.
+#[derive(Clone, Copy)]
+enum SqlitePrefix {
+    Start,
+    AfterExplain,
+    AfterExplainQuery,
+    AfterExplainQueryPlan,
+    Body,
+}
+
 #[allow(clippy::too_many_lines)]
 fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
     let bytes = sql.as_bytes();
     let mut i = 0;
-    let mut statement_start = true;
+    let mut prefix = SqlitePrefix::Start;
     let mut create = false;
     let mut insert = false;
     let mut table_target = false;
@@ -70,7 +79,7 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
                 if table_target && bytes.get(next) != Some(&b'.') {
                     table_target = false;
                 }
-                statement_start = false;
+                prefix = SqlitePrefix::Body;
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i += 2;
@@ -94,7 +103,13 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
                     i += 1;
                 }
                 let word = &bytes[start..i];
-                if statement_start
+                let command_start = matches!(
+                    prefix,
+                    SqlitePrefix::Start
+                        | SqlitePrefix::AfterExplain
+                        | SqlitePrefix::AfterExplainQueryPlan
+                );
+                if command_start
                     && [b"pragma".as_slice(), b"attach", b"detach"]
                         .iter()
                         .any(|directive| word.eq_ignore_ascii_case(directive))
@@ -123,7 +138,7 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
                     table_target = true;
                     create = false;
                     insert = false;
-                } else if statement_start {
+                } else if command_start {
                     create = word.eq_ignore_ascii_case(b"create");
                     insert = word.eq_ignore_ascii_case(b"insert")
                         || word.eq_ignore_ascii_case(b"replace");
@@ -131,10 +146,21 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
                     create = false;
                     insert = false;
                 }
-                statement_start = false;
+                prefix = match prefix {
+                    SqlitePrefix::Start if word.eq_ignore_ascii_case(b"explain") => {
+                        SqlitePrefix::AfterExplain
+                    }
+                    SqlitePrefix::AfterExplain if word.eq_ignore_ascii_case(b"query") => {
+                        SqlitePrefix::AfterExplainQuery
+                    }
+                    SqlitePrefix::AfterExplainQuery if word.eq_ignore_ascii_case(b"plan") => {
+                        SqlitePrefix::AfterExplainQueryPlan
+                    }
+                    _ => SqlitePrefix::Body,
+                };
             }
             b';' => {
-                statement_start = true;
+                prefix = SqlitePrefix::Start;
                 create = false;
                 insert = false;
                 table_target = false;
@@ -142,7 +168,7 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
             }
             byte if byte.is_ascii_whitespace() || (byte == b'.' && table_target) => i += 1,
             _ => {
-                statement_start = false;
+                prefix = SqlitePrefix::Body;
                 table_target = false;
                 i += 1;
             }
@@ -188,7 +214,7 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
         return Err(invalid());
     }
     if is_sqlite_family(dialect) {
-        sqlite_directives(sql, false)?;
+        sqlite_directives(sql, true)?;
     }
     let b = sql.as_bytes();
     let mut i = 0;
@@ -493,6 +519,14 @@ mod tests {
     fn sqlite_directives_and_identifier_context() {
         for sql in [
             "SELECT 1 AS pragma",
+            "EXPLAIN SELECT 1 AS pragma",
+            "EXPLAIN QUERY PLAN SELECT 1 AS attach",
+            "EXPLAIN /*c*/ QUERY --c\n PLAN SELECT 1 AS detach",
+            "SELECT \"load_extension\" FROM t",
+            "CREATE TABLE \"load_extension\" (id INTEGER)",
+            "INSERT INTO main.\"load_extension\" (id) VALUES (1)",
+            "EXPLAIN CREATE TABLE \"load_extension\" (id INTEGER)",
+            "EXPLAIN QUERY PLAN INSERT INTO main.\"load_extension\" (id) VALUES (1)",
             "CREATE TABLE \"load_extension\"(id)",
             "CREATE TABLE load_extension(id)",
             "INSERT INTO \"load_extension\"(id) VALUES (1)",
@@ -510,10 +544,17 @@ mod tests {
         }
         for sql in [
             "/*x*/ PRAGMA foreign_keys=OFF",
+            "EXPLAIN PRAGMA foreign_keys = OFF",
+            "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
+            "SELECT 1; EXPLAIN PRAGMA synchronous = OFF",
+            "EXPLAIN ATTACH 'x' AS y",
+            "EXPLAIN QUERY PLAN DETACH y",
+            "explain --c\n query /*c*/ plan --c\n pragma foreign_keys = OFF",
             "SELECT 1; /*x*/ ATTACH DATABASE 'x' AS x",
             "DETACH DATABASE x",
             "SELECT load_extension /*x*/ ('x')",
             "SELECT \"load_extension\"/*x*/('unused')",
+            "SELECT \"load_extension\"('x')",
             "SELECT [load_extension]('x')",
             "SELECT `load_extension`('x')",
             "CREATE TABLE t AS SELECT load_extension('x')",
@@ -524,19 +565,25 @@ mod tests {
             "SELECT * FROM load_extension('x')",
             "SELECT * FROM \"load_extension\"('x')",
         ] {
-            assert!(reject_sqlite_directives(sql).is_err(), "{sql}");
-        }
-        for sql in [
-            "CREATE TABLE t (id DEFAULT (load_extension('x')))",
-            "INSERT INTO t(id) VALUES (load_extension('x'))",
-            "SELECT 1 WHERE load_extension('x')",
-            "SELECT * FROM load_extension('x')",
-        ] {
+            assert_eq!(
+                reject_sqlite_directives(sql).unwrap_err().kind(),
+                ErrorKind::InvalidArgument,
+                "{sql}"
+            );
             for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
-                assert!(preflight(sql, dialect).is_err(), "{dialect:?}: {sql}");
+                assert_eq!(
+                    preflight(sql, dialect).unwrap_err().kind(),
+                    ErrorKind::InvalidArgument,
+                    "{dialect:?}: {sql}"
+                );
             }
         }
-        assert!(preflight("SELECT \"load_extension\"('unused')", Dialect::LibSql).is_ok());
+        assert_eq!(
+            preflight("SELECT \"load_extension\"('unused')", Dialect::LibSql)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
     }
 
     // Critical lexical boundaries: PostgreSQL identifiers and ClickHouse nesting.
