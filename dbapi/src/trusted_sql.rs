@@ -98,11 +98,9 @@ fn sqlite_directives(sql: &str, quoted_calls: bool) -> Result<(), DbError> {
             byte if byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii() => {
                 let start = i;
                 i += 1;
-                while !is_sqlite_bom(bytes, i)
-                    && bytes.get(i).is_some_and(|b| {
-                        b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii()
-                    })
-                {
+                while bytes.get(i).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii()
+                }) {
                     i += 1;
                 }
                 let word = &bytes[start..i];
@@ -203,7 +201,7 @@ fn skip_sqlite_trivia(bytes: &[u8], index: &mut usize) {
     }
 }
 
-// SQLite's CC_BOM token is TK_SPACE, including between otherwise adjacent words.
+// SQLite's CC_BOM is TK_SPACE only at token starts; IdChar consumes internal BOMs.
 fn is_sqlite_bom(bytes: &[u8], index: usize) -> bool {
     bytes.get(index..index + 3) == Some(b"\xEF\xBB\xBF")
 }
@@ -397,7 +395,6 @@ fn tokens(sql: &str, dialect: Dialect) -> Result<(), DbError> {
                 let start = i;
                 i += 1;
                 while i < b.len()
-                    && !(is_sqlite_family(dialect) && is_sqlite_bom(b, i))
                     && (b[i].is_ascii_alphanumeric()
                         || b[i] == b'_'
                         || (is_sqlite_family(dialect) && (b[i] == b'$' || !b[i].is_ascii()))
@@ -525,20 +522,19 @@ const fn is_pg_ident_start(byte: u8) -> bool {
 mod tests {
     use super::*;
 
-    // Critical lexical policy: SQLite's BOM is trivia only outside quoted tokens/comments.
+    // Critical lexical policy: SQLite's BOM is trivia only at token starts.
     #[test]
     fn sqlite_bom_trivia() {
         for dialect in [Dialect::Sqlite, Dialect::LibSql, Dialect::D1] {
             for sql in [
                 "\u{FEFF}PRAGMA foreign_keys = OFF",
                 "SELECT 1; \u{FEFF}PRAGMA synchronous = OFF",
-                "EXPLAIN\u{FEFF}PRAGMA foreign_keys = OFF",
+                "EXPLAIN \u{FEFF}PRAGMA foreign_keys = OFF",
                 "EXPLAIN \u{FEFF}QUERY \u{FEFF}PLAN \u{FEFF}PRAGMA writable_schema = ON",
                 "\u{FEFF}COMMIT",
                 "\u{FEFF}ATTACH 'x' AS y",
                 "\u{FEFF}DETACH y",
                 "\u{FEFF}load_extension('x')",
-                "SELECT load_extension\u{FEFF}('x')",
                 "SELECT \"load_extension\"\u{FEFF}('x')",
                 "SELECT `load_extension`\u{FEFF}/*c*/('x')",
                 "SELECT [load_extension]/*c*/\u{FEFF}('x')",
@@ -554,6 +550,10 @@ mod tests {
                 }
             }
             for sql in [
+                "SELECT 1 AS commit\u{FEFF}suffix",
+                "SELECT 1 AS pragma\u{FEFF}col",
+                "SELECT 1 AS attach\u{FEFF}id",
+                "SELECT load_extension\u{FEFF}('x')",
                 "SELECT '\u{FEFF}PRAGMA' AS ok",
                 "SELECT 1 AS ok -- \u{FEFF}PRAGMA",
                 "SELECT 1 /* \u{FEFF}PRAGMA */",

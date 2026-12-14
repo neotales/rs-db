@@ -1546,7 +1546,6 @@ mod tests {
             "\u{FEFF}ATTACH 'x' AS y",
             "\u{FEFF}DETACH y",
             "\u{FEFF}load_extension('x')",
-            "SELECT load_extension\u{FEFF}('x')",
             "SELECT \"load_extension\"\u{FEFF}('x')",
             "EXPLAIN PRAGMA foreign_keys = OFF",
             "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
@@ -1582,6 +1581,10 @@ mod tests {
             );
         }
         for sql in [
+            "SELECT load_extension\u{FEFF}('x')",
+            "SELECT 1 AS commit\u{FEFF}suffix",
+            "SELECT 1 AS pragma\u{FEFF}col",
+            "SELECT 1 AS attach\u{FEFF}id",
             "SELECT '\u{FEFF}PRAGMA' AS ok",
             "SELECT 1 AS ok -- \u{FEFF}PRAGMA",
             "SELECT 1 AS \"\u{FEFF}PRAGMA\"",

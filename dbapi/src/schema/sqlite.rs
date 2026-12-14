@@ -816,7 +816,8 @@ fn next_token(sql: &str, from: usize) -> Option<(usize, usize)> {
 
 fn skip_ws_and_comments(sql: &str, mut from: usize) -> usize {
     loop {
-        let rest = sql[from..].trim_start();
+        let rest =
+            sql[from..].trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
         from = sql.len() - rest.len();
         if let Some(rest_after_dash) = rest.strip_prefix("--") {
             from += 2 + rest_after_dash
@@ -843,5 +844,23 @@ fn unquote_token(token: &str) -> String {
         }
         '[' if token.len() >= 2 => token[1..token.len() - 1].to_owned(),
         _ => token.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_ws_and_comments;
+
+    // Private lexical helper: BOM trivia can alternate with whitespace and comments.
+    #[test]
+    fn skip_ws_and_comments_with_leading_bom() {
+        for trivia in [
+            "\u{FEFF}",
+            "\u{FEFF} \t/* comment */\u{FEFF}-- comment\n \u{FEFF}",
+        ] {
+            let sql = format!("{trivia}SELECT");
+            assert_eq!(&sql[skip_ws_and_comments(&sql, 0)..], "SELECT");
+            assert_eq!(skip_ws_and_comments(trivia, 0), trivia.len());
+        }
     }
 }

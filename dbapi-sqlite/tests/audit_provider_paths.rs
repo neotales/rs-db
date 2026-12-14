@@ -172,7 +172,6 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         "\u{FEFF}ATTACH 'x' AS y",
         "\u{FEFF}DETACH y",
         "\u{FEFF}load_extension('x')",
-        "SELECT load_extension\u{FEFF}('x')",
         "SELECT \"load_extension\"\u{FEFF}('x')",
         "EXPLAIN PRAGMA foreign_keys = OFF",
         "EXPLAIN /*c*/ QUERY PLAN PRAGMA writable_schema = ON",
@@ -211,7 +210,16 @@ async fn trusted_scripts_are_rechecked_at_dispatch() {
         .await
         .unwrap();
     assert!(rows.is_empty());
+    // The BOM continues the function name, so this is not load_extension.
+    assert!(
+        session
+            .preflight_trusted_script("SELECT load_extension\u{FEFF}('x')")
+            .is_ok()
+    );
     for sql in [
+        "SELECT 1 AS commit\u{FEFF}suffix",
+        "SELECT 1 AS pragma\u{FEFF}col",
+        "SELECT 1 AS attach\u{FEFF}id",
         "SELECT '\u{FEFF}PRAGMA' AS ok",
         "SELECT 1 AS ok -- \u{FEFF}PRAGMA",
         "SELECT 1 AS \"\u{FEFF}PRAGMA\"",
