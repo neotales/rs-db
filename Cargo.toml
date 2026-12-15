@@ -47,15 +47,15 @@ authors = ["x0craft"]
 bytes = "1"
 futures-core = "0.3"
 futures-util = "0.3"
-getrandom = "0.4"
-neotales-resilience = "0.1.0"
-neotales-retry = "0.1.0"
-rcgen = { version = "0.14.10", features = ["zeroize", "x509-parser"] }
-serde_json = "1.0"
+getrandom = ">=0.3, <0.5"
+neotales-resilience = "0.1"
+neotales-retry = "0.1"
+rcgen = { version = "0.14.2", features = ["zeroize", "x509-parser"] }
+serde_json = "1.0.157"
 sha2 = "0.11"
-tempfile = "3.24"
-thiserror = "2.0"
-tokio = { version = "1.47", features = ["macros", "rt", "sync", "time"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1.22", features = ["macros", "rt", "sync", "time"] }
 url = "2.5.9"
 zeroize = { version = "1.9.2", features = ["derive"] }
 

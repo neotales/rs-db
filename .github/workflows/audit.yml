@@ -81,8 +81,7 @@ jobs:
 
       # `cargo audit` reads no config file. Applicable deny.toml exceptions
       # are repeated here as `--ignore`. The list is deliberately short:
-      # an unmaintained testcontainers dependency and chrono/chrono-tz in
-      # the ClickHouse timezone fork.
+      # chrono/chrono-tz in the ClickHouse timezone fork.
       # chrono-tz has no maintained drop-in timezone database API; remove its
       # exception when that fork migrates or maintenance resumes. This is
       # audit-only: deny's unmaintained = "transitive" excludes chrono-tz,
@@ -99,7 +98,6 @@ jobs:
             eng/readme-doctests/Cargo.lock; do
             cargo audit --file "$lockfile" \
               --deny yanked \
-              --ignore RUSTSEC-2026-0440 \
               --ignore RUSTSEC-2026-0543 \
               --ignore RUSTSEC-2026-0555
           done

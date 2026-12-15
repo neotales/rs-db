@@ -98,7 +98,6 @@ jobs:
             eng/readme-doctests/Cargo.lock; do
             cargo audit --file "$lockfile" \
               --deny yanked \
-              --ignore RUSTSEC-2026-0440 \
               --ignore RUSTSEC-2026-0543 \
               --ignore RUSTSEC-2026-0555
           done

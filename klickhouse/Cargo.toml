@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "neotales-klickhouse"
-version = "0.1.1"
+version = "0.1.2"
 authors.workspace = true
 build = "build.rs"
 autolib = false
@@ -94,7 +94,7 @@ default-features = false
 version = "0.10"
 
 [dependencies.cityhash-rs]
-version = "1.0"
+version = "1"
 
 [dependencies.compiler-tools]
 version = "0.2"
@@ -112,52 +112,52 @@ version = "0.7"
 optional = true
 
 [dependencies.half]
-version = "2.7"
+version = "2"
 optional = true
 
 [dependencies.indexmap]
-version = "2.13"
+version = "2"
 
 [dependencies.klickhouse_derive]
-version = "=0.15.0"
+version = "0.15"
 optional = true
 
 [dependencies.log]
 version = "0.4"
 
 [dependencies.lz4]
-version = "1.28"
+version = "1.25"
 optional = true
 
 [dependencies.paste]
-version = "1.0"
+version = "1"
 
 [dependencies.refinery-core]
 version = "0.9"
 optional = true
 
 [dependencies.rust_decimal]
-version = "1.40"
+version = "1.15"
 optional = true
 
 [dependencies.rustls-pki-types]
-version = "1.14"
+version = "1.9"
 optional = true
 
 [dependencies.serde]
-version = "1.0"
+version = "1"
 features = ["derive"]
 optional = true
 
 [dependencies.serde_json]
-version = "1.0"
+version = "1.0.157"
 optional = true
 
 [dependencies.thiserror]
-version = "2.0"
+version = "2"
 
 [dependencies.time]
-version = "0.3"
+version = "0.3.47"
 features = [
     "parsing",
     "formatting",
@@ -165,7 +165,7 @@ features = [
 optional = true
 
 [dependencies.tokio]
-version = "1.50"
+version = "1.38"
 features = [
     "io-util",
     "net",
@@ -183,17 +183,17 @@ features = ["ring", "tls12"]
 version = "0.1"
 
 [dependencies.uuid]
-version = "1.22"
+version = "1"
 features = ["v4"]
 
 [dependencies.zeroize]
-version = "1.9.2"
+workspace = true
 
 [dev-dependencies.env_logger]
 version = "0.11"
 
 [dev-dependencies.tokio]
-version = "1.50"
+version = "1.38"
 features = ["rt-multi-thread", "time"]
 
 [build-dependencies.rustc_version]

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "neotales-tokio-postgres"
-version = "0.1.1"
+version = "0.1.2"
 authors.workspace = true
 # The conformance harness is a separate detached workspace with its own lockfile.
 exclude = ["conformance"]
@@ -83,10 +83,10 @@ version = "0.1"
 workspace = true
 
 [dependencies.byteorder]
-version = "1.0"
+version = "1"
 
 [dependencies.bytes]
-version = "1.11"
+version = "1"
 
 [dependencies.fallible-iterator]
 version = "0.2"
@@ -104,22 +104,22 @@ default-features = false
 version = "0.12"
 
 [dependencies.percent-encoding]
-version = "2.0"
+version = "2"
 
 [dependencies.phf]
 version = "0.13"
 
 [dependencies.pin-project-lite]
-version = "0.2.11"
+version = "0.2"
 
 [dependencies.postgres-protocol]
-version = "0.6.12"
+version = "0.6.9"
 
 [dependencies.postgres-types]
-version = "0.2.14"
+version = "0.2.13"
 
 [dependencies.rand]
-version = "0.10.0"
+version = "0.10"
 
 [dependencies.tokio]
 version = "1.27"
@@ -130,7 +130,7 @@ version = "0.7"
 features = ["codec"]
 
 [dependencies.whoami]
-version = "2.0.1"
+version = "2"
 
 [dev-dependencies.tokio]
 version = "1.27"

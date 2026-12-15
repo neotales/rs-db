@@ -13,7 +13,8 @@ fn sqlite_error(kind: ErrorKind) -> DbError {
 /// Maps a rusqlite error without retaining any driver text.
 pub(crate) fn map_sqlite_error(error: &SqliteError) -> DbError {
     if let Some(sqlite) = error.sqlite_error() {
-        return map_sqlite_code(sqlite.code, sqlite.extended_code);
+        #[allow(clippy::useless_conversion)] // rusqlite <0.44 uses i32, >=0.44 uses NonZero<i32>
+        return map_sqlite_code(sqlite.code, i32::from(sqlite.extended_code));
     }
     match error {
         SqliteError::FromSqlConversionFailure(..)

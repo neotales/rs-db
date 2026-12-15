@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration-libsql"
 description = "Transactional remote libSQL/Turso backend for neotales-migration"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,13 +14,13 @@ keywords = ["database", "sql", "libsql", "migration"]
 categories = ["database", "asynchronous"]
 
 [dependencies]
-neotales-migration = { path = "../migration", version = "=0.1.1" }
-neotales-dbapi = { path = "../dbapi", version = "=0.1.1" }
-neotales-dbapi-libsql = { path = "../dbapi-libsql", version = "=0.1.1" }
+neotales-migration = { path = "../migration", version = "=0.1.2" }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.2" }
+neotales-dbapi-libsql = { path = "../dbapi-libsql", version = "=0.1.2" }
 thiserror.workspace = true
 
 [dev-dependencies]
-base64 = "0.23"
+base64 = ">=0.22, <0.24"
 ring = "0.17"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 

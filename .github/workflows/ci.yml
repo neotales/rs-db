@@ -162,6 +162,16 @@ jobs:
             --no-deps
           cargo doc -p neotales-dbapi --all-features --no-deps
 
+      - name: Verify rusqlite lower bound
+        run: |
+          set -euo pipefail
+          lock_backup=$(mktemp)
+          cp Cargo.lock "$lock_backup"
+          trap 'cp "$lock_backup" Cargo.lock && rm -f "$lock_backup"' EXIT
+          cargo update -p rusqlite --precise 0.41.0
+          cargo clippy -p neotales-dbapi-sqlite -p neotales-migration-sqlite -p neotales-migration --all-targets --no-deps --locked -- -D warnings
+          cargo test -p neotales-dbapi-sqlite -p neotales-migration-sqlite -p neotales-migration --all-targets --locked
+
   d1-wasm:
     name: d1 wasm compile and codec tests
     runs-on: ubuntu-24.04

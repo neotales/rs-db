@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration-sqlite"
 description = "Transactional SQLite backend for neotales-migration"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,15 +14,15 @@ keywords = ["database", "sql", "sqlite", "migration"]
 categories = ["database", "asynchronous"]
 
 [dependencies]
-neotales-migration = { path = "../migration", version = "=0.1.1" }
-neotales-dbapi = { path = "../dbapi", version = "=0.1.1" }
-neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.1" }
+neotales-migration = { path = "../migration", version = "=0.1.2" }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.2" }
+neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.2" }
 thiserror.workspace = true
 
 [dev-dependencies]
-neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.1" }
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-tempfile = "3.24"
+neotales-dbapi-sqlite = { path = "../dbapi-sqlite", version = "=0.1.2" }
+rusqlite = { version = ">=0.41, <0.45", default-features = false, features = ["bundled"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

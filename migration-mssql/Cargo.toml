@@ -1,7 +1,7 @@
 [package]
 name = "neotales-migration-mssql"
 description = "Transactional SQL Server migrations over quiet dbapi and transaction-owned application locks"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,17 +14,17 @@ keywords = ["database", "sql", "mssql", "migration"]
 categories = ["database", "asynchronous"]
 
 [dependencies]
-neotales-dbapi = { path = "../dbapi", version = "=0.1.1" }
-neotales-dbapi-mssql = { path = "../dbapi-mssql", version = "=0.1.1" }
-neotales-migration = { path = "../migration", version = "=0.1.1" }
+neotales-dbapi = { path = "../dbapi", version = "=0.1.2" }
+neotales-dbapi-mssql = { path = "../dbapi-mssql", version = "=0.1.2" }
+neotales-migration = { path = "../migration", version = "=0.1.2" }
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
 getrandom.workspace = true
-testcontainers = "=0.28.0"
-tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
+testcontainers = "0.29"
+tiberius = { version = "0.13", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 

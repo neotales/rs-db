@@ -14,6 +14,6 @@ crate-type = ["cdylib"]
 [dependencies]
 neotales-dbapi = { path = "../../dbapi", features = ["model-macros"] }
 neotales-dbapi-d1 = { path = ".." }
-worker = { version = "=0.9.0", default-features = false, features = ["d1"] }
+worker = { version = "0.9", default-features = false, features = ["d1"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"

@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-14
+
+### Changed
+
+- Broaden `rusqlite` requirement to `">=0.41, <0.45"` across `neotales-dbapi-sqlite`,
+  `neotales-migration`, `neotales-migration-sqlite`, and `eng/readme-doctests` (with
+  `i32::from(sqlite.extended_code)` supporting both `0.41`–`0.43` `i32` and `0.44`
+  `NonZero<i32>`), preventing `links = "sqlite3"` version conflicts with downstream crates.
+- Eliminate exact `=` pins on third-party dependencies: `worker = "0.9"`,
+  `serde-wasm-bindgen = "0.6"`, `wasm-bindgen-test = "0.3"` in `neotales-dbapi-d1` and its
+  D1 harnesses; `klickhouse_derive = "0.15"` in `neotales-klickhouse`; and upgrade
+  dev-only `testcontainers` from `"=0.28.0"` to `"0.29"` (resolving `0.29.2`), removing the
+  deprecated `astral-tokio-tar` transitive dependency (`RUSTSEC-2026-0440`).
+- Add empirically verified bounded `0.x` ranges for `tower` (`">=0.4, <0.6"` in
+  `neotales-libsql`), `base64` (`">=0.22, <0.24"` in `neotales-libsql`,
+  `neotales-dbapi-libsql`, and `neotales-migration-libsql`), and `getrandom`
+  (`">=0.3, <0.5"` in `[workspace.dependencies]`).
+- Relax arbitrary non-security minor/patch dependency floors across `[workspace.dependencies]`
+  and member manifests (`tokio = "1.22"` workspace-wide, `"1.27"` in `neotales-tokio-postgres`,
+  `"1.38"` in `neotales-klickhouse`; `rcgen = "0.14.2"`, `lz4 = "1.25"`, `rust_decimal = "1.15"`,
+  `rustls-pki-types = "1.12"` in TLS/ClickHouse providers and `"1.9"` in `neotales-klickhouse`,
+  `postgres-protocol = "0.6.9"`, `postgres-types = "0.2.13"`, `tokio-postgres = "0.7.5"`,
+  `tempfile = "3"`, `thiserror = "2"`, `tiberius = "0.13"`, `libsql-hrana = "0.10"`,
+  `async-stream = "0.3"`, `bitflags = "2"`, `neotales-resilience = "0.1"`,
+  `neotales-retry = "0.1"`) while preserving RustSec and soundness floors (`zeroize = "1.9.2"`,
+  `url = "2.5.9"`, `serde_json = "1.0.157"`, `rustix = "1.1.6"`, `rustls = "0.23.46"`,
+  `time = "0.3.47"`).
+
 ## [0.1.1] - 2026-12-14
 
 ### Fixed
@@ -105,5 +133,6 @@ This release graduates all 24 workspace crates from `0.0.0-alpha.5` to the
   implement effect-free `preflight_trusted_script` and, where supporting
   FK-off rebuilds, the documented session-invalidation hooks.
 
+[0.1.2]: https://github.com/neotales/rs-db/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/neotales/rs-db/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/neotales/rs-db/compare/v0.0.0-alpha.5...v0.1.0

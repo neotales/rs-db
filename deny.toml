@@ -26,10 +26,6 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  # testcontainers 0.28.0 is the newest release and depends on
-  # astral-tokio-tar, which Astral deprecated in November 2026. This is a
-  # dev-dependency of live lanes. Delete when testcontainers moves off it.
-  { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is a dev-only dependency of testcontainers 0.28.0, the newest release" },
   # chrono is a hard dependency of chrono-tz in the klickhouse fork's timezone
   # support, and is also behind `neotales-dbapi`'s non-default `chrono` feature.
   # There is no maintained drop-in with the same tz database API.
